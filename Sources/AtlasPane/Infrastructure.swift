@@ -1,0 +1,152 @@
+import AppKit
+import Carbon
+import AtlasPaneCore
+
+enum Command: UInt32,CaseIterable {
+    case windows=1, launcher, layout, left, right, top, bottom, maximize, restore, nextDisplay, previousDisplay, windowsBack
+    var placement:Placement? {
+        switch self {
+        case .left:return .left;case .right:return .right;case .top:return .top;case .bottom:return .bottom
+        case .maximize:return .maximize;case .restore:return .restore;case .nextDisplay:return .nextDisplay
+        case .previousDisplay:return .previousDisplay;default:return nil
+        }
+    }
+}
+struct Shortcut {
+    let command:Command,key:UInt32,modifiers:UInt32
+}
+final class HotKeys {
+    private var handler:EventHandlerRef?
+    private var keys:[EventHotKeyRef]=[]
+    private let onPress:(Command)->Void
+    init(onPress:@escaping(Command)->Void){self.onPress=onPress}
+    deinit{stop()}
+    @discardableResult func start(alternative:Bool)->Int {
+        stop()
+        var spec=EventTypeSpec(eventClass:OSType(kEventClassKeyboard),eventKind:UInt32(kEventHotKeyPressed))
+        let code=InstallEventHandler(GetApplicationEventTarget(),{ _,event,userData in
+            guard let data=userData,let event else{return OSStatus(eventNotHandledErr)}
+            var id=EventHotKeyID(signature:0,id:0)
+            let status=GetEventParameter(event,EventParamName(kEventParamDirectObject),EventParamType(typeEventHotKeyID),
+                                         nil,MemoryLayout<EventHotKeyID>.size,nil,&id)
+            guard status==noErr,id.signature==0x4154504E,let command=Command(rawValue:id.id) else{return OSStatus(eventNotHandledErr)}
+            let owner=Unmanaged<HotKeys>.fromOpaque(data).takeUnretainedValue()
+            DispatchQueue.main.async{owner.onPress(command)}
+            return noErr
+        },1,&spec,Unmanaged.passUnretained(self).toOpaque(),&handler)
+        guard code==noErr else{return Command.allCases.count}
+        let opt=UInt32(optionKey), ctrl=UInt32(controlKey), cmd=UInt32(cmdKey), shift=UInt32(shiftKey)
+        let shortcutList:[Shortcut]=[
+            .init(command:.windows,key:UInt32(kVK_Tab),modifiers:alternative ? ctrl|opt : opt),
+            .init(command:.windowsBack,key:UInt32(kVK_Tab),modifiers:(alternative ? ctrl|opt : opt)|shift),
+            .init(command:.launcher,key:UInt32(kVK_Space),modifiers:ctrl|opt),
+            .init(command:.layout,key:UInt32(kVK_ANSI_L),modifiers:ctrl|opt),
+            .init(command:.left,key:UInt32(kVK_LeftArrow),modifiers:ctrl|opt),
+            .init(command:.right,key:UInt32(kVK_RightArrow),modifiers:ctrl|opt),
+            .init(command:.top,key:UInt32(kVK_UpArrow),modifiers:ctrl|opt),
+            .init(command:.bottom,key:UInt32(kVK_DownArrow),modifiers:ctrl|opt),
+            .init(command:.maximize,key:UInt32(kVK_Return),modifiers:ctrl|opt),
+            .init(command:.restore,key:UInt32(kVK_Delete),modifiers:ctrl|opt),
+            .init(command:.nextDisplay,key:UInt32(kVK_RightArrow),modifiers:ctrl|opt|cmd),
+            .init(command:.previousDisplay,key:UInt32(kVK_LeftArrow),modifiers:ctrl|opt|cmd)]
+        for s in shortcutList {
+            var ref:EventHotKeyRef?
+            let id=EventHotKeyID(signature:0x4154504E,id:s.command.rawValue)
+            if RegisterEventHotKey(s.key,s.modifiers,id,GetApplicationEventTarget(),0,&ref)==noErr,let ref {
+                keys.append(ref)
+            }
+        }
+        return shortcutList.count-keys.count
+    }
+    func stop(){
+        for key in keys{UnregisterEventHotKey(key)};keys.removeAll()
+        if let handler{RemoveEventHandler(handler);self.handler=nil}
+    }
+}
+
+@MainActor final class DragSnap {
+    private var monitor:Any?
+    private var down:CGPoint?
+    private var candidate:(WindowEntry,CGRect)?
+    private let engine:WindowEngine
+    var gap:CGFloat=0
+    init(engine:WindowEngine){self.engine=engine}
+    func configure(enabled:Bool) {
+        stop()
+        guard enabled,WindowEngine.trusted else{return}
+        monitor=NSEvent.addGlobalMonitorForEvents(matching:[.leftMouseDown,.leftMouseDragged,.leftMouseUp]) { [weak self] event in
+            // AppKit delivers event monitor callbacks on the main thread.
+            MainActor.assumeIsolated {self?.handle(event)}
+        }
+    }
+    func stop() {if let monitor {NSEvent.removeMonitor(monitor)};monitor=nil;down=nil;candidate=nil}
+    private func handle(_ event:NSEvent) {
+        let pointer=WindowEngine.pointer()
+        switch event.type {
+        case .leftMouseDown:down=pointer;candidate=nil
+        case .leftMouseDragged:
+            guard candidate==nil,let start=down,hypot(pointer.x-start.x,pointer.y-start.y)>10 else{return}
+            guard let e=engine.focused(),let w=e.element,let frame=AX.frame(w),!e.fullscreen,!e.minimized,
+                  // Restrict to a titlebar-originating movement, not content,
+                  // window controls, or resize handles. Opt-in only.
+                  start.x>frame.minX+88,start.x<frame.maxX-12,start.y>frame.minY-30,start.y<frame.minY+44 else{
+                down=nil;return
+            }
+            candidate=(e,frame)
+        case .leftMouseUp:
+            defer{down=nil;candidate=nil}
+            guard let (e,before)=candidate,let w=e.element,let after=AX.frame(w),
+                  hypot(after.minX-before.minX,after.minY-before.minY)>4,
+                  abs(after.width-before.width)<6,abs(after.height-before.height)<6 else{return}
+            let displays=WindowEngine.displayFrames
+            guard let i=displays.firstIndex(where:{$0.insetBy(dx:-14,dy:-14).contains(pointer)}),
+                  let action=Geometry.snap(at:pointer,display:displays[i]) else{return}
+            _=engine.place(e,action,gap:gap,displayIndex:i)
+        default:break
+        }
+    }
+}
+
+enum AppCatalog {
+    static func scan()->[AppEntry] {
+        let fm=FileManager.default
+        let roots=[URL(fileURLWithPath:"/Applications",isDirectory:true),
+                   URL(fileURLWithPath:"/System/Applications",isDirectory:true),
+                   fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications",isDirectory:true)]
+        var result:[AppEntry]=[];var seen=Set<String>()
+        func walk(_ root:URL,depth:Int) {
+            guard depth<=2,result.count<1200,
+                  let urls=try? fm.contentsOfDirectory(at:root,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey],options:[.skipsHiddenFiles]) else{return}
+            for u in urls where result.count<1200 {
+                if u.pathExtension.lowercased()=="app" {
+                    let canonical=u.resolvingSymlinksInPath().standardizedFileURL.path
+                    guard seen.insert(canonical).inserted,let bundle=Bundle(url:u) else{continue}
+                    let localized=bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String
+                    let name=localized ?? bundle.object(forInfoDictionaryKey:"CFBundleDisplayName") as? String ??
+                        bundle.object(forInfoDictionaryKey:"CFBundleName") as? String ?? u.deletingPathExtension().lastPathComponent
+                    result.append(AppEntry(path:canonical,name:name,bundleID:bundle.bundleIdentifier ?? ""))
+                } else if depth<2,u.pathExtension.isEmpty,
+                          let values=try? u.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey]),
+                          values.isDirectory==true,values.isSymbolicLink != true {
+                    walk(u,depth:depth+1)
+                }
+            }
+        }
+        for root in roots{walk(root,depth:0)}
+        return result
+    }
+}
+
+@MainActor final class IconCache {
+    private let cache=NSCache<NSString,NSImage>()
+    init(){cache.countLimit=96;cache.totalCostLimit=12*1024*1024}
+    func icon(path:String?,bundleID:String?=nil,fixtureSymbol:String="app.fill")->NSImage {
+        guard let path else{return NSImage(systemSymbolName:fixtureSymbol,accessibilityDescription:nil) ?? NSImage(size:NSSize(width:48,height:48))}
+        if let i=cache.object(forKey:path as NSString){return i}
+        let source=NSWorkspace.shared.icon(forFile:path)
+        let image=NSImage(size:NSSize(width:64,height:64),flipped:false){rect in source.draw(in:rect);return true}
+        cache.setObject(image,forKey:path as NSString,cost:64*64*4)
+        return image
+    }
+    func clear(){cache.removeAllObjects()}
+}

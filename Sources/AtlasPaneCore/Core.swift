@@ -1,0 +1,151 @@
+import Foundation
+
+public struct FractionFrame: Codable, Equatable, Hashable {
+    public let x, y, width, height: Double
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x; self.y = y; self.width = width; self.height = height
+    }
+    public var valid: Bool {
+        [x, y, width, height].allSatisfy(\.isFinite) && x >= 0 && y >= 0 &&
+        width > 0 && height > 0 && x + width <= 1.000001 && y + height <= 1.000001
+    }
+    public func frame(in area: CGRect, gap: CGFloat = 0) -> CGRect? {
+        guard valid, area.width > 0, area.height > 0, gap.isFinite, gap >= 0 else { return nil }
+        let raw = CGRect(x: area.minX + area.width * x,
+                         y: area.minY + area.height * y,
+                         width: area.width * width, height: area.height * height)
+        let result = raw.insetBy(dx: min(gap / 2, raw.width / 4), dy: min(gap / 2, raw.height / 4)).integral
+        return result.intersection(area)
+    }
+    public static func from(_ frame: CGRect, in area: CGRect) -> FractionFrame? {
+        let f = frame.intersection(area)
+        guard !f.isNull, f.width > 0, f.height > 0, area.width > 0, area.height > 0 else { return nil }
+        return .init(x: (f.minX - area.minX) / area.width, y: (f.minY - area.minY) / area.height,
+                     width: f.width / area.width, height: f.height / area.height)
+    }
+}
+public enum Placement: String, CaseIterable, Codable, Identifiable {
+    case left, right, top, bottom, upperLeft, upperRight, lowerLeft, lowerRight
+    case leftThird, middleThird, rightThird, leftTwoThirds, rightTwoThirds, center, maximize
+    case nextDisplay, previousDisplay, restore
+    public var id: String { rawValue }
+    public var fraction: FractionFrame? {
+        switch self {
+        case .left: return .init(x: 0, y: 0, width: 0.5, height: 1)
+        case .right: return .init(x: 0.5, y: 0, width: 0.5, height: 1)
+        case .top: return .init(x: 0, y: 0, width: 1, height: 0.5)
+        case .bottom: return .init(x: 0, y: 0.5, width: 1, height: 0.5)
+        case .upperLeft: return .init(x: 0, y: 0, width: 0.5, height: 0.5)
+        case .upperRight: return .init(x: 0.5, y: 0, width: 0.5, height: 0.5)
+        case .lowerLeft: return .init(x: 0, y: 0.5, width: 0.5, height: 0.5)
+        case .lowerRight: return .init(x: 0.5, y: 0.5, width: 0.5, height: 0.5)
+        case .leftThird: return .init(x: 0, y: 0, width: 1.0 / 3, height: 1)
+        case .middleThird: return .init(x: 1.0 / 3, y: 0, width: 1.0 / 3, height: 1)
+        case .rightThird: return .init(x: 2.0 / 3, y: 0, width: 1.0 / 3, height: 1)
+        case .leftTwoThirds: return .init(x: 0, y: 0, width: 2.0 / 3, height: 1)
+        case .rightTwoThirds: return .init(x: 1.0 / 3, y: 0, width: 2.0 / 3, height: 1)
+        case .center: return .init(x: 0.15, y: 0.15, width: 0.7, height: 0.7)
+        case .maximize: return .init(x: 0, y: 0, width: 1, height: 1)
+        default: return nil
+        }
+    }
+    public static var grid: [Placement] { allCases.filter { $0.fraction != nil } }
+}
+public enum Geometry {
+    // All points used by the window engine have y increasing downward, including
+    // display rects. Convert from AppKit only at the API boundary.
+    public static func screenIndex(for rect: CGRect, areas: [CGRect]) -> Int? {
+        guard !areas.isEmpty else { return nil }
+        let intersections = areas.map { a -> CGFloat in
+            let f = a.intersection(rect)
+            return f.isNull ? 0 : f.width * f.height
+        }
+        if let best = intersections.indices.max(by: { intersections[$0] < intersections[$1] }),
+           intersections[best] > 0 { return best }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        return areas.indices.min { a, b in
+            hypot(areas[a].midX-center.x, areas[a].midY-center.y) <
+            hypot(areas[b].midX-center.x, areas[b].midY-center.y)
+        }
+    }
+    public static func clamp(_ rect: CGRect, to area: CGRect) -> CGRect {
+        let w = min(max(rect.width, 1), area.width), h = min(max(rect.height, 1), area.height)
+        return .init(x: min(max(rect.minX, area.minX), area.maxX-w),
+                     y: min(max(rect.minY, area.minY), area.maxY-h), width: w, height: h)
+    }
+    public static func snap(at point: CGPoint, display: CGRect, threshold: CGFloat = 14) -> Placement? {
+        guard display.insetBy(dx: -threshold, dy: -threshold).contains(point) else { return nil }
+        let left = abs(point.x-display.minX) <= threshold, right = abs(point.x-display.maxX) <= threshold
+        let top = abs(point.y-display.minY) <= threshold, bottom = abs(point.y-display.maxY) <= threshold
+        if left && top { return .upperLeft }; if right && top { return .upperRight }
+        if left && bottom { return .lowerLeft }; if right && bottom { return .lowerRight }
+        if left { return .left }; if right { return .right }
+        if top { return .maximize }; if bottom { return .bottom }
+        return nil
+    }
+    public static func next(_ index: Int, count: Int, reverse: Bool) -> Int? {
+        guard count > 1, (0..<count).contains(index) else { return nil }
+        return (index + count + (reverse ? -1 : 1)) % count
+    }
+}
+public enum Search {
+    public static func matches(_ query: String, fields: [String]) -> Bool {
+        let terms = query.split(whereSeparator: \.isWhitespace)
+        return terms.allSatisfy { t in
+            fields.contains { $0.range(of: String(t), options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+        }
+    }
+}
+public struct AppEntry: Codable, Hashable, Identifiable {
+    public let path: String, name: String, bundleID: String
+    public var id: String { path }
+    public init(path: String, name: String, bundleID: String) {
+        self.path = path; self.name = name; self.bundleID = bundleID
+    }
+}
+public struct Organizer: Codable, Equatable {
+    public var favorites: Set<String> = []
+    public var hidden: Set<String> = []
+    public var folders: [String: String] = [:] // stable app path -> folder name
+    public var aliases: [String: String] = [:]
+    public var order: [String] = []
+    public init() {}
+    public func name(_ app: AppEntry) -> String { aliases[app.id] ?? app.name }
+    public func entries(_ entries: [AppEntry], query: String, folder: String?, showHidden: Bool = false) -> [AppEntry] {
+        var rank: [String: Int] = [:]
+        for (i, id) in order.enumerated() where rank[id] == nil { rank[id] = i }
+        return entries.filter { e in
+            (showHidden || !hidden.contains(e.id)) &&
+            (folder == nil || folders[e.id] == folder) &&
+            Search.matches(query, fields: [name(e), e.name, e.bundleID])
+        }.sorted { a, b in
+            if favorites.contains(a.id) != favorites.contains(b.id) { return favorites.contains(a.id) }
+            let ra = rank[a.id] ?? Int.max, rb = rank[b.id] ?? Int.max
+            if ra != rb { return ra < rb }
+            let cmp = name(a).localizedStandardCompare(name(b))
+            return cmp == .orderedSame ? a.id < b.id : cmp == .orderedAscending
+        }
+    }
+    public mutating func move(_ source: String, before target: String, valid: Set<String>) {
+        guard valid.contains(source), valid.contains(target), source != target else { return }
+        var seen = Set<String>()
+        order = order.filter { valid.contains($0) && seen.insert($0).inserted }
+        order += valid.subtracting(order).sorted()
+        order.removeAll { $0 == source }
+        if let i = order.firstIndex(of: target) { order.insert(source, at: i) }
+    }
+}
+public struct LayoutSlot: Codable, Equatable, Identifiable {
+    public var id = UUID()
+    public let bundleID: String, title: String
+    public let displayIndex: Int, fraction: FractionFrame
+    public let displayID: UInt32?
+    public init(bundleID: String, title: String, displayIndex: Int, fraction: FractionFrame, displayID: UInt32? = nil) {
+        self.bundleID = bundleID; self.title = title; self.displayIndex = displayIndex; self.fraction = fraction; self.displayID = displayID
+    }
+}
+public struct SavedLayout: Codable, Equatable, Identifiable {
+    public var id = UUID()
+    public let name: String, slots: [LayoutSlot]
+    public init(name: String, slots: [LayoutSlot]) { self.name = name; self.slots = slots }
+}

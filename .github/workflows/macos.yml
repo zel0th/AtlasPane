@@ -1,0 +1,41 @@
+name: AtlasPane native QA candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: atlaspane-native
+  cancel-in-progress: false
+jobs:
+  native:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Verify hosted Apple Silicon
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcodebuild -version
+          swift --version
+      - name: Build and deterministic unit tests
+        run: swift test
+      - name: Package and verify
+        run: bash scripts/package.sh
+      - name: Synthetic AppKit/SwiftUI dashboard renders
+        run: bash scripts/qa.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: atlaspane-preview-0.1.0
+          path: |
+            dist/AtlasPane-0.1.0-macOS-arm64.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: atlaspane-synthetic-screens
+          path: dist/screenshots
+          if-no-files-found: error

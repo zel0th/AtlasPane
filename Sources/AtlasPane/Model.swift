@@ -1,0 +1,286 @@
+import AppKit
+import SwiftUI
+import AtlasPaneCore
+
+enum Page:String,CaseIterable,Identifiable {case windows,layout,launcher,settings;var id:String{rawValue}}
+func L(_ en:String,_ ru:String)->String { Locale.preferredLanguages.first?.hasPrefix("ru")==true ? ru:en }
+extension Page {
+    var name:String {switch self {case .windows:return L("Windows","Окна");case .layout:return L("Arrange","Раскладка");case .launcher:return L("Apps","Приложения");case .settings:return L("Settings","Настройки")}}
+    var icon:String {switch self{case .windows:return "rectangle.on.rectangle";case .layout:return "rectangle.split.2x2";case .launcher:return "square.grid.3x3";case .settings:return "gearshape"}}
+}
+extension Placement {
+    var text:String {
+        switch self{
+        case .left:return L("Left half","Левая половина")
+        case .right:return L("Right half","Правая половина")
+        case .top:return L("Top half","Верхняя половина")
+        case .bottom:return L("Bottom half","Нижняя половина")
+        case .upperLeft:return L("Top left","Верхний левый")
+        case .upperRight:return L("Top right","Верхний правый")
+        case .lowerLeft:return L("Bottom left","Нижний левый")
+        case .lowerRight:return L("Bottom right","Нижний правый")
+        case .leftThird:return L("Left third","Левая треть")
+        case .middleThird:return L("Middle third","Средняя треть")
+        case .rightThird:return L("Right third","Правая треть")
+        case .leftTwoThirds:return L("Left two thirds","Левые две трети")
+        case .rightTwoThirds:return L("Right two thirds","Правые две трети")
+        case .center:return L("Center","По центру")
+        case .maximize:return L("Maximize","Развернуть")
+        case .nextDisplay:return L("Next display","Следующий экран")
+        case .previousDisplay:return L("Previous display","Предыдущий экран")
+        case .restore:return L("Restore size","Восстановить размер")
+        }
+    }
+}
+
+@MainActor final class AtlasModel:ObservableObject {
+    let fixture:Bool
+    private let store:UserDefaults
+    let engine=WindowEngine(), capture=ThumbnailCapture(), icons=IconCache()
+    lazy var drag=DragSnap(engine:engine)
+    @Published var page:Page = .windows
+    @Published var windows:[WindowEntry]=[]
+    @Published var selected:UUID?
+    @Published var thumbnails:[UUID:NSImage]=[:]
+    @Published var apps:[AppEntry]=[]
+    @Published var organizer=Organizer(){didSet{persist(organizer,key:"organizer")}}
+    @Published var layouts:[SavedLayout]=[]{didSet{persist(layouts,key:"layouts")}}
+    @Published var query=""
+    @Published var selectedFolder:String?=nil
+    @Published var showHidden=false
+    @Published var trusted=false
+    @Published var screenGranted=false
+    @Published var loadingWindows=false
+    @Published var loadingApps=false
+    @Published var message=""
+    @Published var compact=false
+    @Published var showMinimized=true
+    @Published var excluded=""
+    @Published var captureEnabled=false{didSet{saveSettings();syncCapture()}}
+    @Published var dragEnabled=false{didSet{saveSettings();if !fixture{drag.configure(enabled:dragEnabled)}}}
+    @Published var keysEnabled=true{didSet{saveSettings();settingsChanged?()}}
+    @Published var alternateKeys=false{didSet{saveSettings();settingsChanged?()}}
+    @Published var holdToSwitch=true{didSet{saveSettings()}}
+    @Published var gap:Double=8{didSet{saveSettings();drag.gap=gap}}
+    @Published var columns=7{didSet{saveSettings()}}
+    @Published var shortcutConflicts=0
+    @Published var customX:Double=0.1
+    @Published var customY:Double=0.1
+    @Published var customW:Double=0.8
+    @Published var customH:Double=0.8
+    var settingsChanged:(()->Void)?
+    var dismiss:(()->Void)?
+    var dismissAfterActivation:(()->Void)?
+    var windowReady:(()->Void)?
+    private var visible=false
+    private var generation=0
+    private var pendingSteps=0
+    private var desiredStartOffset=0
+    private var lastCatalog=Date.distantPast
+    private var windowQueryInFlight=false
+    private var catalogInFlight=false
+    private var observer:NSObjectProtocol?
+    init(fixture:Bool=false){
+        self.fixture=fixture
+        store=fixture ? UserDefaults(suiteName:"AtlasPane.QAFixture")! : .standard
+        if fixture {
+            self.trusted=true;self.screenGranted=true
+            self.apps=[
+                .init(path:"fixture:finder",name:"Finder",bundleID:"com.apple.finder"),
+                .init(path:"fixture:safari",name:"Safari",bundleID:"com.apple.Safari"),
+                .init(path:"fixture:terminal",name:"Terminal",bundleID:"com.apple.Terminal"),
+                .init(path:"fixture:notes",name:L("Notes","Заметки"),bundleID:"com.apple.Notes"),
+                .init(path:"fixture:calendar",name:L("Calendar","Календарь"),bundleID:"com.apple.iCal"),
+                .init(path:"fixture:mail",name:L("Mail","Почта"),bundleID:"com.apple.mail"),
+                .init(path:"fixture:maps",name:L("Maps","Карты"),bundleID:"com.apple.Maps"),
+                .init(path:"fixture:photos",name:L("Photos","Фото"),bundleID:"com.apple.Photos"),
+                .init(path:"fixture:studio",name:"Folio",bundleID:"demo.folio"),
+                .init(path:"fixture:music",name:L("Music","Музыка"),bundleID:"com.apple.Music"),
+                .init(path:"fixture:settings",name:L("System Settings","Системные настройки"),bundleID:"com.apple.SystemSettings"),
+                .init(path:"fixture:preview",name:L("Preview","Просмотр"),bundleID:"com.apple.Preview")]
+            self.windows=[
+                .init(app:nil,element:nil,appName:"Safari",bundleID:"com.apple.Safari",title:L("Design guidelines","Рекомендации по дизайну"),frame:.init(x:0,y:0,width:900,height:600)),
+                .init(app:nil,element:nil,appName:"Folio",bundleID:"demo.folio",title:L("Reading library","Библиотека"),frame:.init(x:0,y:0,width:800,height:600)),
+                .init(app:nil,element:nil,appName:"Terminal",bundleID:"com.apple.Terminal",title:"~/Projects",frame:.init(x:0,y:0,width:640,height:480)),
+                .init(app:nil,element:nil,appName:"Finder",bundleID:"com.apple.finder",title:L("Documents","Документы"),frame:nil,minimized:true)]
+            self.selected=windows.first?.id
+            for (i,w) in windows.enumerated() { thumbnails[w.id]=Self.examplePreview(index:i,title:w.title) }
+            return
+        }
+        if let d=store.data(forKey:"organizer"),let o=try? JSONDecoder().decode(Organizer.self,from:d){organizer=o}
+        if let d=store.data(forKey:"layouts"),let a=try? JSONDecoder().decode([SavedLayout].self,from:d){layouts=Array(a.prefix(40))}
+        captureEnabled=store.bool(forKey:"capture")
+        dragEnabled=store.bool(forKey:"drag")
+        keysEnabled=store.object(forKey:"keys") as? Bool ?? true
+        alternateKeys=store.bool(forKey:"alternateKeys")
+        holdToSwitch=store.object(forKey:"holdToSwitch") as? Bool ?? true
+        gap=min(max(store.object(forKey:"gap") as? Double ?? 8,0),40)
+        columns=min(max(store.object(forKey:"columns") as? Int ?? 7,4),10)
+        excluded=store.string(forKey:"excluded") ?? ""
+        compact=store.bool(forKey:"compact")
+        showMinimized=store.object(forKey:"showMinimized") as? Bool ?? true
+        refreshPermissions()
+        drag.gap=gap; drag.configure(enabled:dragEnabled)
+        observer=NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didLaunchApplicationNotification,object:nil,queue:.main){[weak self] _ in
+            Task{@MainActor [weak self] in self?.lastCatalog = .distantPast}
+        }
+    }
+    deinit{if let observer{NSWorkspace.shared.notificationCenter.removeObserver(observer)}}
+    private func persist<T:Encodable>(_ obj:T,key:String){guard !fixture,let data=try? JSONEncoder().encode(obj) else{return};store.set(data,forKey:key)}
+    func saveSettings(){
+        guard !fixture else{return}
+        store.set(captureEnabled,forKey:"capture");store.set(dragEnabled,forKey:"drag")
+        store.set(keysEnabled,forKey:"keys");store.set(alternateKeys,forKey:"alternateKeys")
+        store.set(holdToSwitch,forKey:"holdToSwitch");store.set(gap,forKey:"gap");store.set(columns,forKey:"columns")
+        store.set(excluded,forKey:"excluded");store.set(compact,forKey:"compact");store.set(showMinimized,forKey:"showMinimized")
+    }
+    func refreshPermissions(){if !fixture {trusted=WindowEngine.trusted;screenGranted=CGPreflightScreenCaptureAccess()}}
+    func requestAX(){guard !fixture else{return};WindowEngine.requestAccessibility()}
+    func requestScreen(){guard !fixture else{return};_ = CGRequestScreenCaptureAccess();refreshPermissions()}
+    var filtered:[WindowEntry] {
+        let deny=excluded.split(separator:",").map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{!$0.isEmpty}
+        return windows.filter{w in
+            (showMinimized || (!w.minimized && !w.hidden)) &&
+            !deny.contains(where:{w.bundleID.caseInsensitiveCompare($0)==.orderedSame || w.appName.caseInsensitiveCompare($0)==.orderedSame}) &&
+            Search.matches(query,fields:[w.title,w.appName,w.bundleID])
+        }
+    }
+    var appEntries:[AppEntry]{organizer.entries(apps,query:query,folder:selectedFolder,showHidden:showHidden)}
+    var folderNames:[String]{Array(Set(organizer.folders.values)).sorted()}
+    func show(_ p:Page,hotkey:Bool=false,reverse:Bool=false){
+        visible=true
+        generation+=1
+        page=p;query="";message="";refreshPermissions()
+        if fixture{return}
+        switch p{
+        case .windows: desiredStartOffset=hotkey ? (reverse ? -1:1):0;pendingSteps=0;loadWindows()
+        case .layout: desiredStartOffset=0;loadWindows()
+        case .launcher: loadApps()
+        case .settings: break
+        }
+    }
+    func pageChanged(){
+        query="";message=""
+        if fixture{return}
+        switch page{
+        case .windows,.layout:loadWindows()
+        case .launcher:capture.stop();thumbnails.removeAll();loadApps()
+        case .settings:capture.stop();thumbnails.removeAll()
+        }
+    }
+    func closePanel(){
+        visible=false;generation+=1;capture.stop()
+        if !fixture{thumbnails.removeAll();windows.removeAll();selected=nil;icons.clear()}
+        query="";pendingSteps=0
+    }
+    func loadWindows(){
+        guard !fixture,visible else{return}
+        refreshPermissions();guard trusted else{windows=[];return}
+        if windowQueryInFlight{return}
+        windowQueryInFlight=true;loadingWindows=true
+        let token=generation
+        engine.list{[weak self] rows in
+            guard let self else{return}
+            self.windowQueryInFlight=false;self.loadingWindows=false
+            guard self.visible,self.generation==token else{if self.visible && (self.page == .windows || self.page == .layout){self.loadWindows()};return}
+            self.windows=rows
+            let a=self.filtered
+            if !a.isEmpty{self.selected=a[((self.desiredStartOffset+self.pendingSteps)%a.count+a.count)%a.count].id}
+            else{self.selected=nil}
+            self.pendingSteps=0;self.desiredStartOffset=0
+            self.syncCapture();self.windowReady?()
+        }
+    }
+    func loadApps(force:Bool=false){
+        guard !fixture,!catalogInFlight else{return}
+        if !force,!apps.isEmpty,Date().timeIntervalSince(lastCatalog)<10{return}
+        catalogInFlight=true;loadingApps=true
+        DispatchQueue.global(qos:.userInitiated).async{
+            let list=AppCatalog.scan()
+            DispatchQueue.main.async{[weak self] in
+                guard let self else{return}
+                self.apps=list;self.lastCatalog=Date();self.catalogInFlight=false;self.loadingApps=false
+            }
+        }
+    }
+    func syncCapture(){
+        guard !fixture else{return}
+        capture.stop();thumbnails.removeAll()
+        guard visible,page == .windows,captureEnabled,screenGranted else{return}
+        let token=generation
+        capture.start(filtered){[weak self] id,image in
+            guard let self,self.visible,self.generation==token,self.page == .windows else{return}
+            self.thumbnails[id]=image
+        }
+    }
+    func cycle(_ delta:Int){
+        let a=filtered
+        if a.isEmpty{if loadingWindows{pendingSteps+=delta};return}
+        let current=a.firstIndex(where:{$0.id==selected}) ?? 0
+        selected=a[(current+delta%a.count+a.count)%a.count].id
+    }
+    func focusSelection(){if let w=filtered.first(where:{$0.id==selected}) ?? filtered.first{focus(w)}}
+    func focus(_ w:WindowEntry){
+        if fixture{return}
+        if engine.activate(w){dismissAfterActivation?()}else{message=L("Couldn't focus this window. Refresh or verify Accessibility.","Не удалось активировать окно. Обновите список или проверьте доступ.")}
+    }
+    func target()->WindowEntry? { windows.first(where:{$0.id==selected}) ?? engine.focused() }
+    func move(_ placement:Placement,fromHotkey:Bool=false){
+        guard !fixture else{return}
+        guard let w=(fromHotkey ? engine.focused():target()) else{message=L("No accessible target window.","Нет доступного окна.");return}
+        report(engine.place(w,placement,gap:gap))
+    }
+    func moveCustom(){
+        guard !fixture,let w=target() else{return}
+        report(engine.custom(w,.init(x:customX,y:customY,width:customW,height:customH),gap:gap))
+    }
+    func report(_ ok:Bool){message=ok ? L("Window updated.","Окно изменено.") : L("Window could not reach this position. Check access or app size constraints.","Не удалось разместить окно. Проверьте доступ и ограничения размеров приложения.")}
+    func saveLayout(_ name:String){
+        guard !fixture,layouts.count<40,!name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else{return}
+        let layout=engine.saveLayout(name:name,windows:windows)
+        guard !layout.slots.isEmpty else {message=L("No eligible windows to save.","Нет подходящих окон для сохранения.");return}
+        layouts.append(layout);message=L("Layout saved.","Раскладка сохранена.")
+    }
+    func apply(_ layout:SavedLayout) {
+        guard !fixture else{return}
+        let (moved,skipped)=engine.applyLayout(layout,entries:windows)
+        message=L("Moved: \(moved). Skipped: \(skipped).","Размещено: \(moved). Пропущено: \(skipped).")
+    }
+    func open(_ app:AppEntry){
+        guard !fixture,apps.contains(where:{$0.id==app.id}),app.path.hasSuffix(".app"),
+              FileManager.default.fileExists(atPath:app.path) else{return}
+        let config=NSWorkspace.OpenConfiguration();config.activates=true
+        NSWorkspace.shared.openApplication(at:URL(fileURLWithPath:app.path),configuration:config){[weak self] _,error in
+            Task{@MainActor [weak self] in
+                if let error{self?.message=error.localizedDescription}else{self?.dismissAfterActivation?()}
+            }
+        }
+    }
+    func moveApp(_ source:String,before target:String){
+        guard apps.contains(where:{$0.id==source}),apps.contains(where:{$0.id==target}) else{return}
+        if organizer.order.isEmpty{
+            organizer.order=organizer.entries(apps,query:"",folder:nil,showHidden:true).map(\.id)
+        }
+        organizer.move(source,before:target,valid:Set(apps.map(\.id)))
+    }
+    func favorite(_ app:AppEntry){if organizer.favorites.contains(app.id){organizer.favorites.remove(app.id)}else{organizer.favorites.insert(app.id)}}
+    func hideApp(_ app:AppEntry){if organizer.hidden.contains(app.id){organizer.hidden.remove(app.id)}else{organizer.hidden.insert(app.id)}}
+    func assign(_ app:AppEntry,folder:String){let n=folder.trimmingCharacters(in:.whitespacesAndNewlines);if n.isEmpty{organizer.folders.removeValue(forKey:app.id)}else{organizer.folders[app.id]=String(n.prefix(60))}}
+    func alias(_ app:AppEntry,name:String){let n=name.trimmingCharacters(in:.whitespacesAndNewlines);if n.isEmpty{organizer.aliases.removeValue(forKey:app.id)}else{organizer.aliases[app.id]=String(n.prefix(80))}}
+    private static func examplePreview(index:Int,title:String)->NSImage {
+        let size=NSSize(width:320,height:200)
+        return NSImage(size:size,flipped:false){rect in
+            let colors:[NSColor]=[.systemBlue,.systemIndigo,.systemTeal,.systemOrange]
+            NSColor.windowBackgroundColor.setFill();NSRectFill(rect)
+            colors[index%colors.count].withAlphaComponent(0.16).setFill()
+            NSRectFill(NSRect(x:0,y:174,width:320,height:26))
+            for x in [10.0,22,34]{NSColor.secondaryLabelColor.withAlphaComponent(0.35).setFill();NSBezierPath(ovalIn:NSRect(x:x,y:184,width:6,height:6)).fill()}
+            (title as NSString).draw(at:NSPoint(x:20,y:136),withAttributes:[.font:NSFont.systemFont(ofSize:14,weight:.semibold),.foregroundColor:NSColor.labelColor])
+            for i in 0..<5 {
+                NSColor.secondaryLabelColor.withAlphaComponent(0.16).setFill()
+                NSBezierPath(roundedRect:NSRect(x:20,y:111-Double(i)*18,width:220-Double(i%3)*25,height:7),xRadius:3,yRadius:3).fill()
+            }
+            return true
+        }
+    }
+}
