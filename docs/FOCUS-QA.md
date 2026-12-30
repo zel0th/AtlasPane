@@ -1,0 +1,9 @@
+# Disposable same-application focus diagnostic
+
+This diagnostic is deliberately separate from product behavior and has no production-code changes beyond a compile-flag-only entrypoint. It is not a global-hotkey/panel-interaction test. It builds an isolated debug binary with `ATLAS_FOCUS_QA`, two disposable bundles, and runs on a hosted Apple Silicon macOS runner. No AX trust prompts, user data, app/window inventory, global shortcut registration, or permission-setting changes are allowed.
+
+Driver verifies AX trust without prompting. It launches a target fixture containing distinct A/B windows of the same process, confirms A's actual AX focused window identity and fixture foreground PID, then brings the driver to front. The driver invokes the existing WindowEngine.activate on B and checks actual foreground PID and AXFocusedWindow CFEqual to B. If B is confirmed, the driver closes only fixture B, verifies A remains live/focused, returns itself to front and invokes the stale B entry. It reports whether the engine claimed success while A was focused, as distinct from inability to verify the result. Every setup and observation is bounded. The target has a fallback exit watchdog; no owner windows/processes are used.
+
+Run `bash scripts/focus-qa.sh` after the normal package step; the exact candidate must be compiled first. Inspect `dist/focus-report/report.json`; a process exit of 0 only means a report was written, not pass. `pass_target_focus_and_stale_refusal` is the only full pass result. `inconclusive_*` is not proof of correct behavior. `reproduced_*` requires exact fixture evidence in the report. The initial focused-window identity and foreground process must both be true. Never grant permissions automatically or weaken the checks to get a pass.
+
+Even a pass here does not verify the actual switcher UI, keyboard release or performance. These require additional exact disposable fixture interaction and measurements.

@@ -289,6 +289,9 @@ private final class WorkspacePanel:NSPanel {
 @main struct AtlasPaneMain {
     @MainActor static func main(){
         let args=CommandLine.arguments
+#if ATLAS_FOCUS_QA
+        if FocusFixture.runIfRequested(args){return}
+#endif
         let fixture=ProcessInfo.processInfo.environment["ATLAS_QA_FIXTURE"]=="1"
         let output=args.firstIndex(of:"--qa-dir").flatMap{args.indices.contains($0+1) ? args[$0+1]:nil}
         if fixture && output==nil{exit(2)}
