@@ -1,5 +1,7 @@
 name: AtlasPane native QA candidate
 on:
+  push:
+    branches: [codex/native-sdk-compile-fix]
   workflow_dispatch:
 permissions:
   contents: read
