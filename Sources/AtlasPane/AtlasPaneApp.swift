@@ -200,7 +200,7 @@ private final class WorkspacePanel:NSPanel {
                     DispatchQueue.main.asyncAfter(deadline:.now()+2){
                         self.hide(restorePrevious:false);self.model.clearProfileFixture()
                         mark("idle")
-                        DispatchQueue.main.asyncAfter(deadline:.now()+20){mark("done");exit(0)}
+                        DispatchQueue.main.asyncAfter(deadline:.now()+65){mark("done");exit(0)}
                     }
                 }
                 return
