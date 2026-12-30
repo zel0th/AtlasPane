@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ "${GITHUB_ACTIONS:-}" = true && "$(uname -m)" = arm64 ]] || {
+[[ "${GITHUB_ACTIONS:-}" = true && "${RUNNER_ENVIRONMENT:-}" = github-hosted && "$(uname -m)" = arm64 ]] || {
   echo 'Focus diagnostic requires a disposable hosted Apple Silicon runner.' >&2; exit 2;
 }
 [[ -d dist/AtlasPane.app ]] || { echo 'Build the normal package first.' >&2; exit 2; }

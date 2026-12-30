@@ -41,3 +41,14 @@ jobs:
           name: atlaspane-synthetic-screens
           path: dist/screenshots
           if-no-files-found: error
+      - name: Disposable two-window focus identity diagnostic
+        continue-on-error: true
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/focus-qa.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: atlaspane-disposable-focus-report
+          path: dist/focus-report
+          if-no-files-found: warn
