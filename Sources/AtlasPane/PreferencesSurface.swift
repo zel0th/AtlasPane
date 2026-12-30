@@ -91,6 +91,7 @@ struct PreferencesSurface:View {
     }
     private func loadSection(){
         model.message=""
+        if model.preferenceSection == .general{model.refreshLoginItem()}
         if model.preferenceSection == .layouts{model.loadWindows()}
         if model.preferenceSection == .apps{model.loadApps()}
     }
@@ -99,6 +100,13 @@ struct PreferencesSurface:View {
             HStack{Label(L("Accessibility","Универсальный доступ"),systemImage:model.trusted ? "checkmark.seal.fill":"lock.shield");Spacer();Button(L("Request","Запросить")){model.requestAX()}}
             HStack{Label(L("Screen recording (optional)","Запись экрана (необязательно)"),systemImage:model.screenGranted ? "checkmark.seal.fill":"lock.shield");Spacer();Button(L("Request","Запросить")){model.requestScreen()}}
             Button(L("Refresh permissions","Проверить разрешения")){model.refreshPermissions();model.drag.configure(enabled:model.dragEnabled)}
+        }
+        Section(L("Launch","Запуск")){
+            Toggle(L("Launch at login","Запускать при входе в систему"),isOn:Binding(get:{model.loginEnabled},set:{model.setLoginItem($0)}))
+            if model.loginNeedsApproval{
+                Text(L("Approve AtlasPane in Login Items.","Подтверди запуск AtlasPane в объектах входа.")).foregroundStyle(.secondary)
+                Button(L("Open Login Items","Открыть объекты входа")){model.openLoginItemSettings()}
+            }
         }
         Section(L("Keyboard","Клавиатура")){
             Toggle(L("Global shortcuts","Глобальные сочетания"),isOn:$model.keysEnabled)
@@ -120,12 +128,19 @@ struct PreferencesSurface:View {
         Section(L("Controls","Управление")){
             Toggle(L("Use Ctrl–Option–Tab rather than Option–Tab","Ctrl–Option–Tab вместо Option–Tab"),isOn:$model.alternateKeys)
             Toggle(L("Focus when Option is released","Переключать при отпускании Option"),isOn:$model.holdToSwitch)
+            Text(L("Turn off focus on release to keep the switcher open and search windows by name.","Отключи переключение при отпускании Option, чтобы оставить панель открытой и искать окна по названию.")).foregroundStyle(.secondary)
             Text(L("Arrow keys select windows; Return activates; Escape closes.","Стрелки выбирают окно, Return активирует, Escape закрывает.")).foregroundStyle(.secondary)
         }
     }
     @ViewBuilder private var filtersSection:some View{
         Section(L("Filter windows","Фильтрация окон")){
-            Toggle(L("List minimized and hidden windows","Показывать свёрнутые и скрытые окна"),isOn:$model.showMinimized).onChange(of:model.showMinimized){_,_ in model.saveSettings()}
+            Toggle(L("List minimized windows","Показывать свёрнутые окна"),isOn:$model.showMinimized).onChange(of:model.showMinimized){_,_ in model.saveSettings()}
+            Toggle(L("List hidden windows","Показывать скрытые окна"),isOn:$model.showHiddenWindows)
+            Toggle(L("List full-screen windows","Показывать полноэкранные окна"),isOn:$model.showFullscreenWindows)
+            Picker(L("Order","Сортировка"),selection:$model.switcherOrder){
+                Text(L("Recent","Недавние")).tag(SwitcherOrder.recent)
+                Text(L("By application","По приложениям")).tag(SwitcherOrder.application)
+            }
         }
         Section(L("Excluded applications","Исключённые приложения")){
             TextField(L("App names or bundle identifiers, separated by commas","Названия или bundle ID через запятую"),text:$model.excluded).onChange(of:model.excluded){_,_ in model.saveSettings()}

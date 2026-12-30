@@ -29,6 +29,7 @@ private final class WorkspacePanel:NSPanel {
             NSApp.setActivationPolicy(.regular)
             guard let qaPath else{NSApp.terminate(nil);return}
             model.navigate={[weak self] page in self?.show(page)}
+            guard verifyFixtureMenu() else{exit(4)}
             show(.windows)
             renderFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true))
             return
@@ -38,28 +39,7 @@ private final class WorkspacePanel:NSPanel {
         status?.button?.image=NSImage(systemSymbolName:"rectangle.on.rectangle.angled",accessibilityDescription:"AtlasPane") ?? NSImage(systemSymbolName:"rectangle.on.rectangle",accessibilityDescription:"AtlasPane")
         if status?.button?.image == nil{status?.button?.title="AP"}
         status?.button?.toolTip="AtlasPane"
-        let menu=NSMenu()
-        let groups:[[Placement]]=[
-            [.left,.right,.top,.bottom],
-            [.upperLeft,.upperRight,.lowerLeft,.lowerRight],
-            [.maximize,.center,.restore],
-            [.leftThird,.middleThird,.rightThird,.leftTwoThirds,.rightTwoThirds],
-            [.nextDisplay,.previousDisplay]]
-        for (index,group) in groups.enumerated(){
-            if index>0{menu.addItem(.separator())}
-            for p in group{
-                let item=NSMenuItem(title:p.text,action:#selector(placeFromMenu(_:)),keyEquivalent:"")
-                item.target=self;item.representedObject=p.rawValue
-                item.image=NSImage(systemSymbolName:p.menuSymbol,accessibilityDescription:nil)
-                menu.addItem(item)
-            }
-        }
-        menu.addItem(.separator())
-        add(menu,L("Save current layout…","Сохранить текущую раскладку…"),#selector(layout))
-        add(menu,L("Settings…","Настройки…"),#selector(settings))
-        menu.addItem(.separator())
-        add(menu,L("Quit AtlasPane","Выйти из AtlasPane"),#selector(quit))
-        status?.menu=menu
+        status?.menu=makeStatusMenu()
         model.navigate={[weak self] page in self?.show(page)}
         model.settingsChanged={[weak self] in self?.registerKeys()}
         model.dismiss={[weak self] in self?.hide()}
@@ -74,6 +54,57 @@ private final class WorkspacePanel:NSPanel {
         if !UserDefaults.standard.bool(forKey:"didShowFirstRun"){
             UserDefaults.standard.set(true,forKey:"didShowFirstRun");show(.settings)
         }
+    }
+    private func makeStatusMenu()->NSMenu{
+        let menu=NSMenu()
+        let groups:[[Placement]]=[
+            [.left,.right,.top,.bottom],
+            [.upperLeft,.upperRight,.lowerLeft,.lowerRight],
+            [.maximize,.center,.restore],
+            [.leftThird,.middleThird,.rightThird,.leftTwoThirds,.rightTwoThirds],
+            [.nextDisplay,.previousDisplay]]
+        for (index,group) in groups.enumerated(){
+            if index>0{menu.addItem(.separator())}
+            for p in group{
+                let item=NSMenuItem(title:p.text,action:#selector(placeFromMenu(_:)),keyEquivalent:"")
+                item.target=self;item.representedObject=p.rawValue
+                item.image=placementIcon(p)
+                menu.addItem(item)
+            }
+        }
+        menu.addItem(.separator())
+        add(menu,L("Save current layout…","Сохранить текущую раскладку…"),#selector(layout))
+        add(menu,L("Settings…","Настройки…"),#selector(settings))
+        menu.addItem(.separator())
+        add(menu,L("Quit AtlasPane","Выйти из AtlasPane"),#selector(quit))
+        return menu
+    }
+    private func placementIcon(_ placement:Placement)->NSImage?{
+        if let fraction=placement.fraction{
+            let glyph=NSImage(size:NSSize(width:19,height:14),flipped:true){rect in
+                let bounds=rect.insetBy(dx:0.7,dy:0.7)
+                NSColor.black.setStroke()
+                let outline=NSBezierPath(roundedRect:bounds,xRadius:2,yRadius:2);outline.lineWidth=1;outline.stroke()
+                let area=NSRect(x:bounds.minX+fraction.x*bounds.width,y:bounds.minY+fraction.y*bounds.height,
+                                width:fraction.width*bounds.width,height:fraction.height*bounds.height).insetBy(dx:1.5,dy:1.5)
+                NSColor.black.setFill()
+                if area.width>0 && area.height>0{NSBezierPath(roundedRect:area,xRadius:1,yRadius:1).fill()}
+                return true
+            }
+            glyph.isTemplate=true
+            return glyph
+        }
+        return NSImage(systemSymbolName:placement.menuSymbol,accessibilityDescription:nil) ?? NSImage(systemSymbolName:"rectangle",accessibilityDescription:nil)
+    }
+    private func verifyFixtureMenu()->Bool{
+        let items=makeStatusMenu().items.filter{!$0.isSeparatorItem}
+        let placements=items.compactMap{$0.representedObject as? String}
+        let actions=items.filter{$0.representedObject == nil}.map(\.title)
+        let valid=placements.count == Placement.allCases.count && Set(placements)==Set(Placement.allCases.map(\.rawValue))
+            && actions == [L("Save current layout…","Сохранить текущую раскладку…"),L("Settings…","Настройки…"),L("Quit AtlasPane","Выйти из AtlasPane")]
+            && items.filter{$0.representedObject != nil}.allSatisfy{$0.image != nil}
+        print(valid ? "Native status menu content: PASS":"Native status menu content: FAIL")
+        return valid
     }
     private func add(_ menu:NSMenu,_ title:String,_ selector:Selector){
         let item=NSMenuItem(title:title,action:selector,keyEquivalent:"");item.target=self;menu.addItem(item)
@@ -140,7 +171,7 @@ private final class WorkspacePanel:NSPanel {
         }
         let size:NSSize
         if model.page == .windows {
-            size=SwitcherGrid.panelSize(count:model.filtered.count,available:visible.size,style:model.switcherStyle)
+            size=SwitcherGrid.panelSize(count:model.filtered.count,available:visible.size,style:model.switcherStyle,searchable:!model.holdToSwitch)
         } else if model.page == .launcher {
             size=NSSize(width:min(1100,visible.width-32),height:min(740,visible.height-32))
         } else {
@@ -182,9 +213,13 @@ private final class WorkspacePanel:NSPanel {
                 case kVK_Return,kVK_ANSI_KeypadEnter:
                     if self.model.page == .windows{self.model.focusSelection();return nil}
                     if self.model.page == .launcher,let app=self.model.launchItems.compactMap({$0.app}).first,!self.model.query.isEmpty{self.model.open(app);return nil}
-                case kVK_LeftArrow,kVK_UpArrow:
+                case kVK_UpArrow:
+                    if self.model.page == .windows{self.model.cycle(-1);return nil}
+                case kVK_DownArrow:
+                    if self.model.page == .windows{self.model.cycle(1);return nil}
+                case kVK_LeftArrow:
                     if self.model.page == .windows && self.model.query.isEmpty{self.model.cycle(-1);return nil}
-                case kVK_RightArrow,kVK_DownArrow:
+                case kVK_RightArrow:
                     if self.model.page == .windows && self.model.query.isEmpty{self.model.cycle(1);return nil}
                 case kVK_Tab:
                     if self.model.page == .windows && event.modifierFlags.contains(.option){self.model.cycle(event.modifierFlags.contains(.shift) ? -1:1);return nil}
@@ -216,16 +251,25 @@ private final class WorkspacePanel:NSPanel {
         if restorePrevious,let previous=model.engine.lastFront,NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier,!previous.isTerminated{previous.activate(options:[])}
     }
     func windowWillClose(_ notification:Notification){hide()}
+    func applicationDidBecomeActive(_ notification:Notification){
+        if !fixture,isShowing,model.page == .settings,model.preferenceSection == .general{model.refreshLoginItem()}
+    }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool)->Bool{show(.launcher);return true}
     func applicationWillTerminate(_ notification:Notification){keys?.stop();removeMonitors();model.capture.stop();model.drag.stop()}
     private func renderFixture(to folder:URL){
         do{try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)}catch{exit(2)}
         var ok=true
-        let pages:[Page]=[.windows,.layout,.launcher,.settings]
+        let scenes:[(page:Page,section:PreferenceSection,name:String,keepOpen:Bool)]=[
+            (.windows,.general,"windows",false),(.windows,.general,"windows-search",true),
+            (.layout,.layouts,"layout",false),(.launcher,.launcher,"launcher",false),
+            (.settings,.general,"settings",false),(.settings,.filters,"filters",false),
+            (.settings,.launcher,"launcher-settings",false)]
         func render(_ index:Int){
-            if index==pages.count{print(ok ? "Synthetic dashboard renders: PASS":"Synthetic dashboard renders: FAIL");exit(ok ? 0:3)}
-            if pages[index] == .settings {model.preferenceSection = .general}
-            show(pages[index])
+            if index==scenes.count{print(ok ? "Synthetic surface renders: PASS":"Synthetic surface renders: FAIL");exit(ok ? 0:3)}
+            let scene=scenes[index]
+            model.holdToSwitch = !scene.keepOpen
+            if scene.page == .settings {model.preferenceSection=scene.section}
+            show(scene.page)
             DispatchQueue.main.asyncAfter(deadline:.now()+0.65){
                 guard let panel=self.panel,let view=panel.contentView else{ok=false;render(index+1);return}
                 panel.displayIfNeeded();view.layoutSubtreeIfNeeded();view.displayIfNeeded()
@@ -233,7 +277,7 @@ private final class WorkspacePanel:NSPanel {
                 if let rep=view.bitmapImageRepForCachingDisplay(in:bounds){
                     view.cacheDisplay(in:bounds,to:rep)
                     if let data=rep.representation(using:.png,properties:[:]),data.count>4096{
-                        do{try data.write(to:folder.appendingPathComponent(pages[index].rawValue+".png"),options:.atomic)}catch{ok=false}
+                        do{try data.write(to:folder.appendingPathComponent(scene.name+".png"),options:.atomic)}catch{ok=false}
                     }else{ok=false}
                 }else{ok=false}
                 render(index+1)

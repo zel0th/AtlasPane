@@ -152,5 +152,28 @@ enum AppCatalog {
         cache.setObject(image,forKey:path as NSString,cost:64*64*4)
         return image
     }
+    // Only the explicit synthetic fixture resolves a fixed set of system bundle IDs.
+    // No application inventory or user content is read by the fixture.
+    func fixturePath(bundleID:String)->String?{
+        guard bundleID.hasPrefix("com.apple.") else{return nil}
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier:bundleID)?.path
+    }
+    func fixtureSymbol(bundleID:String)->String{
+        switch bundleID {
+        case "com.apple.Terminal":return "terminal.fill"
+        case "com.apple.Safari":return "safari"
+        case "com.apple.finder":return "folder.fill"
+        case "com.apple.Notes":return "note.text"
+        case "com.apple.iCal":return "calendar"
+        case "com.apple.mail":return "envelope.fill"
+        case "com.apple.Maps":return "map.fill"
+        case "com.apple.Photos":return "photo.fill"
+        case "com.apple.Music":return "music.note"
+        case "com.apple.SystemSettings":return "gearshape.fill"
+        case "com.apple.Preview":return "photo.on.rectangle"
+        case "demo.folio":return "book.closed.fill"
+        default:return "app.fill"
+        }
+    }
     func clear(){cache.removeAllObjects()}
 }

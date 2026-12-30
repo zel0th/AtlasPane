@@ -1,6 +1,20 @@
 import Foundation
 import CoreGraphics
 
+public enum SwitcherOrder:String,CaseIterable,Codable,Hashable {
+    case recent, application
+}
+
+public struct SwitcherVisibility:Equatable {
+    public var minimized:Bool, hidden:Bool, fullscreen:Bool
+    public init(minimized:Bool=true,hidden:Bool=true,fullscreen:Bool=true){
+        self.minimized=minimized;self.hidden=hidden;self.fullscreen=fullscreen
+    }
+    public func includes(minimized:Bool,hidden:Bool,fullscreen:Bool)->Bool {
+        (!minimized || self.minimized) && (!hidden || self.hidden) && (!fullscreen || self.fullscreen)
+    }
+}
+
 public enum SwitcherStyle:String,CaseIterable,Codable,Hashable {
     case thumbnails, icons, titles
 }
@@ -15,7 +29,7 @@ public enum SwitcherGrid {
         let capacity=max(1,Int(max(0,finiteWidth-24)/ideal))
         return min(max(1,count),min(style == .icons ? 9:5,capacity))
     }
-    public static func panelSize(count:Int,available:CGSize,style:SwitcherStyle)->CGSize {
+    public static func panelSize(count:Int,available:CGSize,style:SwitcherStyle,searchable:Bool=false)->CGSize {
         let n=max(1,count)
         let maxWidth=available.width.isFinite ? max(1,available.width-48):1
         let maxHeight=available.height.isFinite ? max(1,available.height-48):1
@@ -24,7 +38,7 @@ public enum SwitcherGrid {
         let rows=(n-1)/cols+1
         let width:CGFloat=style == .titles ? 560:max(340,CGFloat(cols)*ideal+24)
         let row:CGFloat=style == .icons ? 116:(style == .titles ? 44:184)
-        return CGSize(width:min(maxWidth,width),height:min(maxHeight,min(CGFloat(rows),style == .titles ? 9:3)*row+52))
+        return CGSize(width:min(maxWidth,width),height:min(maxHeight,min(CGFloat(rows),style == .titles ? 9:3)*row+52+(searchable ? 38:0)))
     }
 }
 

@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import ImageIO
+import ServiceManagement
 import SwiftUI
 import AtlasPaneCore
 
@@ -59,6 +60,11 @@ extension Placement {
     @Published var message=""
     @Published var compact=false
     @Published var showMinimized=true
+    @Published var showHiddenWindows=true{didSet{saveSettings()}}
+    @Published var showFullscreenWindows=true{didSet{saveSettings()}}
+    @Published var switcherOrder:SwitcherOrder = .recent{didSet{saveSettings()}}
+    @Published private(set) var loginEnabled=false
+    @Published private(set) var loginNeedsApproval=false
     @Published var excluded=""
     @Published var captureEnabled=false{didSet{saveSettings();syncCapture()}}
     @Published var dragEnabled=false{didSet{saveSettings();if !fixture{drag.configure(enabled:dragEnabled)}}}
@@ -157,6 +163,9 @@ extension Placement {
         launcherDismissBlank=store.object(forKey:"launcherDismissBlank") as? Bool ?? true
         compact=store.bool(forKey:"compact")
         showMinimized=store.object(forKey:"showMinimized") as? Bool ?? true
+        showHiddenWindows=store.object(forKey:"showHiddenWindows") as? Bool ?? showMinimized
+        showFullscreenWindows=store.object(forKey:"showFullscreenWindows") as? Bool ?? true
+        switcherOrder=SwitcherOrder(rawValue:store.string(forKey:"switcherOrder") ?? "") ?? .recent
         refreshPermissions()
         drag.gap=gap; drag.configure(enabled:dragEnabled)
         observer=NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didLaunchApplicationNotification,object:nil,queue:.main){[weak self] _ in
@@ -177,17 +186,40 @@ extension Placement {
         store.set(launcherGridWidth,forKey:"launcherGridWidth");store.set(launcherOnCursorScreen,forKey:"launcherOnCursorScreen");store.set(launcherF4,forKey:"launcherF4")
         store.set(launcherSearchHidden,forKey:"launcherSearchHidden");store.set(launcherDismissBlank,forKey:"launcherDismissBlank")
         store.set(excluded,forKey:"excluded");store.set(compact,forKey:"compact");store.set(showMinimized,forKey:"showMinimized")
+        store.set(showHiddenWindows,forKey:"showHiddenWindows");store.set(showFullscreenWindows,forKey:"showFullscreenWindows");store.set(switcherOrder.rawValue,forKey:"switcherOrder")
     }
     func refreshPermissions(){if !fixture {trusted=WindowEngine.trusted;screenGranted=CGPreflightScreenCaptureAccess()}}
     func requestAX(){guard !fixture else{return};WindowEngine.requestAccessibility()}
     func requestScreen(){guard !fixture else{return};_ = CGRequestScreenCaptureAccess();refreshPermissions()}
+    func refreshLoginItem(){
+        guard !fixture else{return}
+        let status=SMAppService.mainApp.status
+        loginNeedsApproval=status == .requiresApproval
+        loginEnabled=status == .enabled || loginNeedsApproval
+    }
+    func setLoginItem(_ enabled:Bool){
+        guard !fixture else{return}
+        do {
+            if enabled {try SMAppService.mainApp.register()}
+            else {try SMAppService.mainApp.unregister()}
+            message=""
+        } catch {message=error.localizedDescription}
+        refreshLoginItem()
+    }
+    func openLoginItemSettings(){if !fixture{SMAppService.openSystemSettingsLoginItems()}}
     var filtered:[WindowEntry] {
         let deny=excluded.split(separator:",").map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{!$0.isEmpty}
-        return windows.filter{w in
-            (showMinimized || (!w.minimized && !w.hidden)) &&
+        let visibility=SwitcherVisibility(minimized:showMinimized,hidden:showHiddenWindows,fullscreen:showFullscreenWindows)
+        let result=windows.filter{w in
+            visibility.includes(minimized:w.minimized,hidden:w.hidden,fullscreen:w.fullscreen) &&
             !deny.contains(where:{w.bundleID.caseInsensitiveCompare($0) == .orderedSame || w.appName.caseInsensitiveCompare($0) == .orderedSame}) &&
             Search.matches(query,fields:[w.title,w.appName,w.bundleID])
         }
+        guard switcherOrder == .application else{return result}
+        return result.enumerated().sorted{a,b in
+            let cmp=a.element.appName.localizedStandardCompare(b.element.appName)
+            return cmp == .orderedSame ? a.offset<b.offset:cmp == .orderedAscending
+        }.map(\.element)
     }
     var appEntries:[AppEntry]{organizer.entries(apps,query:query,folder:selectedFolder,showHidden:showHidden)}
     var launchItems:[LauncherItem] {

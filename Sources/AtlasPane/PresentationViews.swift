@@ -34,10 +34,18 @@ extension Placement {
 struct WindowSwitchSurface:View {
     @ObservedObject var model:AtlasModel
     @State private var confirm:WindowEntry?
+    @FocusState private var searchFocused:Bool
     var body:some View {
         let rows=model.filtered
         GeometryReader{g in
             VStack(spacing:8){
+                if model.trusted && !model.holdToSwitch{
+                    HStack(spacing:8){
+                        Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                        TextField(L("Search windows","Поиск окон"),text:$model.query).textFieldStyle(.plain).focused($searchFocused)
+                        if !model.query.isEmpty{Button{model.query=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.plain)}
+                    }.padding(9).background(.thinMaterial,in:Capsule()).frame(maxWidth:380).onAppear{searchFocused=true}
+                }
                 if !model.trusted{
                     VStack(spacing:10){
                         Label(L("Allow window management","Разрешите управление окнами"),systemImage:"lock.shield").font(.headline)
@@ -47,7 +55,7 @@ struct WindowSwitchSurface:View {
                 }else if rows.isEmpty{
                     VStack(spacing:8){
                         if model.loadingWindows{ProgressView().controlSize(.small)}
-                        Text(model.loadingWindows ? L("Looking for windows…","Поиск окон…"):L("No windows","Нет окон"))
+                        Text(model.loadingWindows ? L("Looking for windows…","Поиск окон…"):(model.query.isEmpty ? L("No windows","Нет окон"):L("No matching windows","Нет подходящих окон")))
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 }else{
                     ScrollViewReader{proxy in
@@ -84,7 +92,7 @@ struct WindowSwitchSurface:View {
         return max(40,min(CGFloat(maxWidth),(available-24-CGFloat(columns-1)*8)/CGFloat(columns)))
     }
     private func icon(_ w:WindowEntry,size:CGFloat)->some View {
-        Image(nsImage:model.icons.icon(path:w.app?.bundleURL?.path,fixtureSymbol:"app.fill")).resizable().scaledToFit().frame(width:size,height:size)
+        Image(nsImage:model.icons.icon(path:w.app?.bundleURL?.path ?? (model.fixture ? model.icons.fixturePath(bundleID:w.bundleID):nil),fixtureSymbol:model.icons.fixtureSymbol(bundleID:w.bundleID))).resizable().scaledToFit().frame(width:size,height:size)
     }
     private func tile(_ w:WindowEntry)->some View {
         let title=w.title.isEmpty ? w.appName:w.title
@@ -157,7 +165,7 @@ struct AppLaunchSurface:View {
                             Toggle(L("Show hidden","Показать скрытые"),isOn:$model.showHidden)
                         }label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton).fixedSize()
                     }.padding(10).background(.regularMaterial,in:Capsule()).frame(maxWidth:380).padding(.top,16)
-                    if let folder=model.selectedFolder,model.query.isEmpty{Text(folder).font(.title2.weight(.semibold))}
+                    if let folder=model.selectedFolder,model.query.isEmpty{Text(folder).font(.title2.weight(.semibold)).foregroundStyle(model.wallpaper != nil ? Color.white:Color.primary).shadow(color:model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)}
                     if model.loadingApps && items.isEmpty{
                         ProgressView().frame(maxWidth:.infinity,maxHeight:.infinity)
                     }else if items.isEmpty{
@@ -202,11 +210,13 @@ struct AppLaunchSurface:View {
         }
     }
     private func icon(_ app:AppEntry,size:CGFloat)->some View{
-        let symbol=app.bundleID.contains("Terminal") ? "terminal.fill":(app.bundleID.contains("Safari") ? "safari":"app.fill")
-        return Image(nsImage:model.icons.icon(path:model.fixture ? nil:app.path,fixtureSymbol:symbol)).resizable().scaledToFit().frame(width:size,height:size)
+        let path=model.fixture ? model.icons.fixturePath(bundleID:app.bundleID):app.path
+        return Image(nsImage:model.icons.icon(path:path,fixtureSymbol:model.icons.fixtureSymbol(bundleID:app.bundleID))).resizable().scaledToFit().frame(width:size,height:size)
     }
     private func name(_ value:String)->some View{
         Text(value).font(.system(size:13,weight:.medium)).lineLimit(2).multilineTextAlignment(.center)
+            .foregroundStyle(model.wallpaper != nil ? Color.white:Color.primary)
+            .shadow(color:model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)
     }
     private func appTile(_ app:AppEntry,size:CGFloat,height:CGFloat)->some View{
         Button{model.open(app)}label:{

@@ -18,6 +18,23 @@ final class PresentationTests:XCTestCase {
         XCTAssertEqual(SwitcherGrid.columns(count:5,width:1400,style:.titles),1)
         XCTAssertLessThan(SwitcherGrid.panelSize(count:2,available:CGSize(width:1710,height:1072),style:.thumbnails).width,980)
     }
+    func testVisibilityFiltersDoNotConflateHiddenAndMinimized(){
+        let visible=SwitcherVisibility(minimized:false,hidden:true,fullscreen:false)
+        XCTAssertTrue(visible.includes(minimized:false,hidden:true,fullscreen:false))
+        XCTAssertFalse(visible.includes(minimized:true,hidden:false,fullscreen:false))
+        XCTAssertFalse(visible.includes(minimized:false,hidden:false,fullscreen:true))
+        XCTAssertTrue(visible.includes(minimized:false,hidden:false,fullscreen:false))
+        let all=SwitcherVisibility()
+        XCTAssertTrue(all.includes(minimized:true,hidden:true,fullscreen:true))
+    }
+    func testSearchHeaderRemainsWithinDisplay(){
+        let wide=CGSize(width:1710,height:1072)
+        let compact=CGSize(width:320,height:240)
+        let basic=SwitcherGrid.panelSize(count:2,available:wide,style:.thumbnails)
+        let search=SwitcherGrid.panelSize(count:2,available:wide,style:.thumbnails,searchable:true)
+        XCTAssertEqual(search.height-basic.height,38)
+        XCTAssertLessThanOrEqual(SwitcherGrid.panelSize(count:2,available:compact,style:.thumbnails,searchable:true).height,compact.height)
+    }
     func testGroupingDoesNotDuplicateOrReorderFolderMembers(){
         let a=AppEntry(path:"a",name:"A",bundleID:"a"),b=AppEntry(path:"b",name:"B",bundleID:"b")
         let c=AppEntry(path:"c",name:"C",bundleID:"c"),d=AppEntry(path:"d",name:"D",bundleID:"d")
