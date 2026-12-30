@@ -14,7 +14,7 @@ struct WindowEntry: Identifiable {
     let minimized: Bool
     let hidden: Bool
     let fullscreen: Bool
-    let captureID: CGWindowID?
+    var captureID: CGWindowID?
     init(id: UUID = UUID(), app: NSRunningApplication?, element: AXUIElement?, appName: String,
          bundleID: String, title: String, frame: CGRect?, minimized: Bool = false, hidden: Bool = false,
          fullscreen: Bool = false, captureID: CGWindowID? = nil) {
@@ -71,7 +71,8 @@ enum AX {
     private var recentApps: [pid_t] = []
     private var observer: NSObjectProtocol?
     private(set) var lastFront: NSRunningApplication?
-    init() {
+    init(observeWorkspace:Bool=true) {
+        guard observeWorkspace else{return}
         let ws=NSWorkspace.shared
         lastFront=ws.frontmostApplication
         observer=ws.notificationCenter.addObserver(forName:NSWorkspace.didActivateApplicationNotification,object:nil,queue:.main) { [weak self] n in
@@ -119,7 +120,7 @@ enum AX {
             return CGInfo(id:id,pid:pid,frame:f,title:d[kCGWindowName as String] as? String ?? "",rank:i)
         }
     }
-    nonisolated private static func info(_ app:NSRunningApplication,_ w:AXUIElement,_ cg:[CGInfo])->WindowEntry {
+    nonisolated private static func info(_ app:NSRunningApplication,_ w:AXUIElement,_ candidates:[CaptureCandidate])->WindowEntry {
         let title=AX.string(w,kAXTitleAttribute) ?? ""
         let f=AX.frame(w)
         let minimized=AX.bool(w,kAXMinimizedAttribute)
@@ -127,15 +128,8 @@ enum AX {
         // thumbnail if owner and geometry identify one unique live CG window.
         var capture:CGWindowID?
         if let f,!minimized,!app.isHidden {
-            let candidates=cg.filter{ v in
-                v.pid==app.processIdentifier &&
-                abs(v.frame.minX-f.minX)<5 && abs(v.frame.minY-f.minY)<5 &&
-                abs(v.frame.width-f.width)<5 && abs(v.frame.height-f.height)<5
-            }
-            if candidates.count==1 {capture=candidates[0].id}
-            else if !title.isEmpty {
-                let exact=candidates.filter{$0.title==title}; if exact.count==1 {capture=exact[0].id}
-            }
+            capture=CaptureCandidate.resolve(pid:app.processIdentifier,frame:f,title:title,
+                candidates:candidates)
         }
         return WindowEntry(app:app,element:w,appName:app.localizedName ?? app.bundleIdentifier ?? "",
                            bundleID:app.bundleIdentifier ?? "",title:title,frame:f,minimized:minimized,
@@ -154,6 +148,7 @@ enum AX {
     }
     nonisolated private static func collect(apps:[NSRunningApplication],recent:[pid_t])->[WindowEntry] {
         let cg=onScreenInfo()
+        let candidates=cg.map{CaptureCandidate(id:$0.id,pid:$0.pid,frame:$0.frame,title:$0.title)}
         var result:[WindowEntry]=[]
         // A slow/unresponsive application may time out: cap total elapsed
         // catalogue work in addition to the individual AX timeout.
@@ -176,9 +171,11 @@ enum AX {
                 guard AX.string(w,kAXRoleAttribute)==kAXWindowRole else {continue}
                 let subrole=AX.string(w,kAXSubroleAttribute)
                 guard subrole==nil || subrole==kAXStandardWindowSubrole || subrole==kAXDialogSubrole else {continue}
-                result.append(info(app,w,cg))
+                result.append(info(app,w,candidates))
             }
         }
+        let ids=CaptureCandidate.dropDuplicateIDs(result.map(\.captureID))
+        for index in result.indices{result[index].captureID=ids[index]}
         let ranks=Dictionary(cg.map{($0.id,$0.rank)},uniquingKeysWith:min)
         let recency=Dictionary(uniqueKeysWithValues:recent.enumerated().map{($0.element,$0.offset)})
         return result.sorted { a,b in
@@ -197,6 +194,7 @@ enum AX {
         guard let app,!app.isTerminated, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
         let ax=AXUIElementCreateApplication(app.processIdentifier); AXUIElementSetMessagingTimeout(ax,0.15)
         guard let window=AX.element(ax,kAXFocusedWindowAttribute) else { return nil }
+        AXUIElementSetMessagingTimeout(window,0.12)
         return Self.info(app,window,[])
     }
     func activate(_ entry:WindowEntry)->Bool {
@@ -218,6 +216,7 @@ enum AX {
     }
     func close(_ entry:WindowEntry)->Bool {
         guard Self.trusted,let w=entry.element,let button=AX.element(w,kAXCloseButtonAttribute) else{return false}
+        AXUIElementSetMessagingTimeout(button,0.12)
         return AX.action(button,kAXPressAction)
     }
     func hide(_ entry:WindowEntry) { if Self.trusted { entry.app?.hide() } }
@@ -295,27 +294,82 @@ enum AX {
 }
 
 @MainActor final class ThumbnailCapture {
+    private struct Target { let id:UUID, identity:CaptureIdentity, app:NSRunningApplication }
+    private struct Request {
+        let targets:[Target]
+        let deliver:(UUID,NSImage)->Void
+    }
     private var task: Task<Void,Never>?
-    func stop(){task?.cancel();task=nil}
+    private var requests=LatestRequestQueue<Request>()
+
+    func stop(){
+        requests.invalidate()
+        // ScreenCaptureKit's ObjC async bridge may not stop an in-flight
+        // screenshot on cancellation. Keep this task until it actually returns.
+        task?.cancel()
+    }
     func start(_ entries:[WindowEntry],deliver:@escaping(UUID,NSImage)->Void) {
         stop()
         guard CGPreflightScreenCaptureAccess() else{return}
-        let targets=Array(entries.compactMap { e in e.captureID.map { (e.id,$0) } }.prefix(16))
+        let targets=Array(entries.compactMap {e -> Target? in
+            guard let app=e.app,!app.isTerminated,let launched=app.launchDate,let id=e.captureID,let frame=e.frame else{return nil}
+            return Target(id:e.id,identity:CaptureIdentity(windowID:id,pid:app.processIdentifier,launchDate:launched,frame:frame,title:e.title),app:app)
+        }.prefix(16))
         guard !targets.isEmpty else{return}
-        task=Task {
-            guard let sc=try? await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true) else{return}
-            for (id,windowID) in targets {
-                guard !Task.isCancelled else{return}
-                guard let window=sc.windows.first(where:{$0.windowID==windowID}) else{continue}
-                let c=SCStreamConfiguration()
-                let aspect=max(window.frame.width,1)/max(window.frame.height,1)
-                c.width=max(1,Int(min(320,240*aspect)))
-                c.height=max(1,Int(min(240,320/aspect)))
-                c.showsCursor=false
-                let filter=SCContentFilter(desktopIndependentWindow:window)
-                if let image=try? await SCScreenshotManager.captureImage(contentFilter:filter,configuration:c),!Task.isCancelled {
-                    deliver(id,NSImage(cgImage:image,size:.zero))
-                }
+        requests.enqueue(Request(targets:targets,deliver:deliver))
+        pump()
+    }
+    private func pump(){
+        guard task==nil,let work=requests.take() else{return}
+        task=Task {[weak self] in
+            guard let self else{return}
+            defer {self.requests.finish(work.ticket);self.task=nil;self.pump()}
+            await self.run(work.value,ticket:work.ticket)
+        }
+    }
+    private func canCapture(_ ticket:Int)->Bool {
+        !Task.isCancelled && requests.isCurrent(ticket) && CGPreflightScreenCaptureAccess()
+    }
+    private func freshWindowMatches(_ target:Target)->Bool {
+        let identity=target.identity
+        // One fresh CG entry, not another full desktop census. Revalidate live
+        // process identity, owner, onscreen status, geometry and title just
+        // before asking ScreenCaptureKit for this screenshot.
+        guard let app=NSRunningApplication(processIdentifier:identity.pid),!app.isTerminated,
+              !target.app.isTerminated,app.isEqual(target.app),
+              let dicts=CGWindowListCopyWindowInfo([.optionIncludingWindow],identity.windowID) as? [[String:Any]],dicts.count==1,
+              let d=dicts.first,
+              (d[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue==true,
+              (d[kCGWindowLayer as String] as? NSNumber)?.intValue==0,
+              let id=(d[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+              let pid=(d[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              let bounds=d[kCGWindowBounds as String] as? NSDictionary,
+              let frame=CGRect(dictionaryRepresentation:bounds as CFDictionary) else{return false}
+        return identity.matches(windowID:id,pid:pid,launchDate:app.launchDate,frame:frame,title:d[kCGWindowName as String] as? String)
+    }
+    private func run(_ request:Request,ticket:Int) async {
+        guard canCapture(ticket),
+              let sc=try? await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true) else{return}
+        for target in request.targets{
+            guard canCapture(ticket) else{return}
+            let identity=target.identity
+            guard let app=NSRunningApplication(processIdentifier:identity.pid),
+                  let window=sc.windows.first(where:{$0.windowID==identity.windowID}),
+                  let pid=window.owningApplication?.processID,!app.isTerminated,app.isEqual(target.app),
+                  identity.matches(windowID:window.windowID,pid:pid,launchDate:app.launchDate,frame:window.frame,title:window.title),
+                  freshWindowMatches(target) else{continue}
+            let c=SCStreamConfiguration()
+            let aspect=max(window.frame.width,1)/max(window.frame.height,1)
+            c.width=max(1,Int(min(320,240*aspect)))
+            c.height=max(1,Int(min(240,320/aspect)))
+            c.showsCursor=false
+            let filter=SCContentFilter(desktopIndependentWindow:window)
+            if let image=try? await SCScreenshotManager.captureImage(contentFilter:filter,configuration:c),
+               canCapture(ticket),freshWindowMatches(target){
+                // Guard resident decoded frame costs even if a future API
+                // doesn't honor the requested size exactly.
+                guard image.width<=640,image.height<=480 else{continue}
+                request.deliver(target.id,NSImage(cgImage:image,size:.zero))
             }
         }
     }

@@ -61,4 +61,48 @@ final class CoreTests: XCTestCase {
         let decoded=try JSONDecoder().decode(Organizer.self,from:JSONEncoder().encode(o))
         XCTAssertEqual(decoded,o)
     }
+    func testCaptureIdentityRejectsReusedWindowAndProcess() {
+        let launched=Date(timeIntervalSince1970:100)
+        let sample=CaptureIdentity(windowID:3,pid:42,launchDate:launched,frame:main,title:"Document")
+        XCTAssertTrue(sample.matches(windowID:3,pid:42,launchDate:launched,frame:main,title:"Document"))
+        XCTAssertFalse(sample.matches(windowID:3,pid:43,launchDate:launched,frame:main,title:"Document"))
+        XCTAssertFalse(sample.matches(windowID:4,pid:42,launchDate:launched,frame:main,title:"Document"))
+        XCTAssertFalse(sample.matches(windowID:3,pid:42,launchDate:launched.addingTimeInterval(1),frame:main,title:"Document"))
+        XCTAssertFalse(sample.matches(windowID:3,pid:42,launchDate:nil,frame:main,title:"Document"))
+        XCTAssertFalse(sample.matches(windowID:3,pid:42,launchDate:launched,frame:main.offsetBy(dx:20,dy:0),title:"Document"))
+        XCTAssertFalse(sample.matches(windowID:3,pid:42,launchDate:launched,frame:main,title:"Other"))
+    }
+    func testCaptureCandidateAmbiguity() {
+        let a=CaptureCandidate(id:1,pid:3,frame:main,title:"Shared")
+        let b=CaptureCandidate(id:2,pid:3,frame:main,title:"Shared")
+        let other=CaptureCandidate(id:3,pid:4,frame:main,title:"Shared")
+        let distinct=CaptureCandidate(id:4,pid:3,frame:main,title:"Other")
+        XCTAssertNil(CaptureCandidate.resolve(pid:3,frame:main,title:"Shared",candidates:[a,b,other]))
+        XCTAssertNil(CaptureCandidate.resolve(pid:3,frame:main,title:"",candidates:[a,distinct]))
+        XCTAssertNil(CaptureCandidate.resolve(pid:3,frame:main,title:"Shared",candidates:[distinct]))
+        XCTAssertEqual(CaptureCandidate.resolve(pid:3,frame:main,title:"Shared",candidates:[a,distinct,other]),1)
+        XCTAssertEqual(CaptureCandidate.resolve(pid:3,frame:main,title:"Shared",candidates:[a,other]),1)
+        XCTAssertEqual(CaptureCandidate.dropDuplicateIDs([1,1,nil,3,4,4]),[nil,nil,nil,3,nil,nil])
+    }
+    func testQueueCoalescesUntilActualFinishAndDropsStaleResults() {
+        var q=LatestRequestQueue<String>()
+        let first=q.enqueue("first")
+        XCTAssertEqual(q.take()?.ticket,first)
+        XCTAssertTrue(q.isCurrent(first))
+        let middle=q.enqueue("middle")
+        let latest=q.enqueue("latest")
+        XCTAssertFalse(q.isCurrent(first))
+        XCTAssertNil(q.take())
+        XCTAssertFalse(q.finish(middle))
+        XCTAssertNil(q.take())
+        XCTAssertTrue(q.finish(first))
+        let work=q.take()
+        XCTAssertEqual(work?.ticket,latest)
+        XCTAssertEqual(work?.value,"latest")
+        XCTAssertTrue(q.isCurrent(latest))
+        q.invalidate()
+        XCTAssertFalse(q.isCurrent(latest))
+        XCTAssertTrue(q.finish(latest))
+        XCTAssertNil(q.take())
+    }
 }

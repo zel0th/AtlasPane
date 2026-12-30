@@ -96,6 +96,8 @@ final class HotKeys {
         case .leftMouseUp:
             defer{down=nil;candidate=nil}
             guard let (e,before)=candidate,let w=e.element,let after=AX.frame(w),
+                  let current=engine.focused(),let live=current.element,CFEqual(w,live),
+                  current.app?.processIdentifier==e.app?.processIdentifier,
                   hypot(after.minX-before.minX,after.minY-before.minY)>4,
                   abs(after.width-before.width)<6,abs(after.height-before.height)<6 else{return}
             let displays=WindowEngine.displayFrames

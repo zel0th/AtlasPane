@@ -36,7 +36,8 @@ extension Placement {
 @MainActor final class AtlasModel:ObservableObject {
     let fixture:Bool
     private let store:UserDefaults
-    let engine=WindowEngine(), capture=ThumbnailCapture(), icons=IconCache()
+    let engine:WindowEngine
+    let capture=ThumbnailCapture(), icons=IconCache()
     lazy var drag=DragSnap(engine:engine)
     @Published var page:Page = .windows
     @Published var windows:[WindowEntry]=[]
@@ -82,6 +83,7 @@ extension Placement {
     private var observer:NSObjectProtocol?
     init(fixture:Bool=false){
         self.fixture=fixture
+        self.engine=WindowEngine(observeWorkspace:!fixture)
         store=fixture ? UserDefaults(suiteName:"AtlasPane.QAFixture")! : .standard
         if fixture {
             self.trusted=true;self.screenGranted=true

@@ -69,6 +69,7 @@ private final class WorkspacePanel:NSPanel {
         model.shortcutConflicts=h.start(alternative:model.alternateKeys);keys=h
     }
     private func handle(_ command:Command){
+        guard model.keysEnabled,!fixture else{return}
         switch command{
         case .windows,.windowsBack:
             let reverse=command == .windowsBack

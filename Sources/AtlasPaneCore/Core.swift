@@ -149,3 +149,92 @@ public struct SavedLayout: Codable, Equatable, Identifiable {
     public let name: String, slots: [LayoutSlot]
     public init(name: String, slots: [LayoutSlot]) { self.name = name; self.slots = slots }
 }
+
+
+// Fail closed on stale public window-number matches. Window IDs alone do not
+// identify a process instance or guarantee the recorded bounds remain valid.
+public struct CaptureIdentity: Equatable {
+    public let windowID: UInt32
+    public let pid: Int32
+    public let launchDate: Date
+    public let frame: CGRect
+    public let title: String
+    public init(windowID: UInt32, pid: Int32, launchDate: Date, frame: CGRect, title: String) {
+        self.windowID=windowID; self.pid=pid; self.launchDate=launchDate; self.frame=frame; self.title=title
+    }
+    public func matches(windowID: UInt32, pid: Int32, launchDate: Date?, frame: CGRect, title: String?) -> Bool {
+        guard self.windowID==windowID,self.pid==pid,self.launchDate==launchDate,
+              CaptureIdentity.sameBounds(self.frame,frame) else{return false}
+        // Some windows do not expose a title through SC or CG. If both
+        // provide one, make a changed title a reason to discard the sample.
+        if let title,!title.isEmpty,!self.title.isEmpty{return title==self.title}
+        return true
+    }
+    public static func sameBounds(_ a:CGRect,_ b:CGRect)->Bool {
+        let values=[a.minX,a.minY,a.width,a.height,b.minX,b.minY,b.width,b.height]
+        return values.allSatisfy(\.isFinite) && a.width>0 && a.height>0 && b.width>0 && b.height>0 &&
+          abs(a.minX-b.minX)<5 && abs(a.minY-b.minY)<5 && abs(a.width-b.width)<5 && abs(a.height-b.height)<5
+    }
+}
+
+
+public struct CaptureCandidate {
+    public let id:UInt32, pid:Int32, frame:CGRect, title:String
+    public init(id:UInt32,pid:Int32,frame:CGRect,title:String){
+        self.id=id;self.pid=pid;self.frame=frame;self.title=title
+    }
+    // Public AX has no CGWindowID. A single matching owner/bounds is
+    // required, or an exact title disambiguating entries at equal bounds.
+    public static func resolve(pid:Int32,frame:CGRect,title:String,candidates:[CaptureCandidate])->UInt32? {
+        let matches=candidates.filter{$0.pid==pid && CaptureIdentity.sameBounds($0.frame,frame)}
+        if matches.count==1{
+            let match=matches[0]
+            return title.isEmpty || match.title.isEmpty || title==match.title ? match.id:nil
+        }
+        guard !title.isEmpty else{return nil}
+        let exact=matches.filter{$0.title==title}
+        return exact.count==1 ? exact[0].id:nil
+    }
+    // If more than one AX row points to the same CG ID, neither row
+    // is a reliable identity. Retain only one-to-one associations.
+    public static func dropDuplicateIDs(_ ids:[UInt32?])->[UInt32?] {
+        var counts:[UInt32:Int]=[:]
+        for id in ids.compactMap({$0}){counts[id,default:0]+=1}
+        return ids.map{item in
+            guard let id=item,counts[id]==1 else{return nil}
+            return id
+        }
+    }
+}
+
+// A capture bridge can keep working after cancellation. This state machine
+// does not begin another native request until the actual previous callback
+// returns, retains only the latest pending work and invalidates stale results.
+public struct LatestRequestQueue<Value> {
+    public struct Work {
+        public let ticket:Int, value:Value
+    }
+    private var generation=0
+    private var running:Int?
+    private var pending:Work?
+    public init(){}
+    @discardableResult public mutating func enqueue(_ value:Value)->Int {
+        generation &+= 1
+        pending=Work(ticket:generation,value:value)
+        return generation
+    }
+    public mutating func invalidate(){
+        generation &+= 1
+        pending=nil
+    }
+    public mutating func take()->Work? {
+        guard running==nil,let work=pending else{return nil}
+        pending=nil;running=work.ticket
+        return work
+    }
+    public func isCurrent(_ ticket:Int)->Bool {running==ticket && generation==ticket}
+    @discardableResult public mutating func finish(_ ticket:Int)->Bool {
+        guard running==ticket else{return false}
+        running=nil;return true
+    }
+}
