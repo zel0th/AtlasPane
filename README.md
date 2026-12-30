@@ -4,7 +4,19 @@
 
 Independent implementation (Swift, SwiftUI, AppKit, public system frameworks). No code or artwork copied from AltTab, Rectangle Pro or LaunchOS. MIT source candidate; not affiliated with those products.
 
-> Source candidate only. No claim of native build, performance or feature parity before the serial QA run. Preview deployment target macOS 14+, actual target test macOS 27 Apple Silicon.
+> Native preview candidate: [hosted macOS 27 ARM64 QA](https://github.com/zel0th/AtlasPane/actions/runs/52731550087/attempts/2) passed all 14 deterministic tests, package verification and eight synthetic native view renders. Real global shortcuts, cross-display AX actions, capture permissions and app-level performance remain unverified. No binary release yet. Deployment target macOS 14+ is not a compatibility guarantee.
+
+## Скриншоты / Screenshots
+
+Native SwiftUI/AppKit views rendered on hosted macOS 27 ARM64, using synthetic example records only. Window previews and launcher icons are illustrative fixtures, not captured from a real desktop. Verified against the [native QA run](https://github.com/zel0th/AtlasPane/actions/runs/52731550087/attempts/2).
+
+| Окна / Windows | Раскладка / Arrange |
+|---|---|
+| ![Окна](docs/screenshots/ru/windows.png) | ![Раскладка](docs/screenshots/ru/layout.png) |
+| **Приложения / Apps** | **Настройки / Settings** |
+| ![Приложения](docs/screenshots/ru/launcher.png) | ![Настройки](docs/screenshots/ru/settings.png) |
+
+English: [Windows](docs/screenshots/en/windows.png) · [Arrange](docs/screenshots/en/layout.png) · [Apps](docs/screenshots/en/launcher.png) · [Settings](docs/screenshots/en/settings.png).
 
 ## Основные функции / Main features
 
@@ -51,7 +63,7 @@ swift test
 bash scripts/package.sh
 ```
 
-The manifest uses Swift language mode 5 and macOS 14 deployment target, with ScreenCaptureKit screenshots (macOS 14+). Native workflow **workflow_dispatch only**, exact commit; never automatically starts heavyweight builds. Release archive is ad hoc signed (not notarized); maintainer must inspect actual CI and package before public release.
+The manifest uses Swift language mode 5 and macOS 14 deployment target, with ScreenCaptureKit screenshots (macOS 14+). Native workflow runs by explicit dispatch or the isolated QA candidate branch, with the exact commit pinned; maintenance builds are serialized. Release archive is ad hoc signed (not notarized); maintainer must inspect actual CI and package before public release.
 
 The synthetic GUI fixture creates eight actual AppKit/SwiftUI view screenshots (EN/RU, four tabs) containing invented records only; never queries real windows or requests access. It is explicitly enabled only in the hosted action. Native QA must inspect actual image content, not merely file existence.
 
