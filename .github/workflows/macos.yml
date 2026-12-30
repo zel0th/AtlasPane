@@ -1,7 +1,7 @@
 name: AtlasPane native QA candidate
 on:
   push:
-    branches: [codex/native-fixture-render-fix]
+    branches: [codex/stable-integral-geometry]
   workflow_dispatch:
 permissions:
   contents: read
