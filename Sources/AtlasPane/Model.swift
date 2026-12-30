@@ -274,9 +274,9 @@ extension Placement {
         let size=NSSize(width:320,height:200)
         return NSImage(size:size,flipped:false){rect in
             let colors:[NSColor]=[.systemBlue,.systemIndigo,.systemTeal,.systemOrange]
-            NSColor.windowBackgroundColor.setFill();NSRectFill(rect)
+            NSColor.windowBackgroundColor.setFill();NSBezierPath(rect: rect).fill()
             colors[index%colors.count].withAlphaComponent(0.16).setFill()
-            NSRectFill(NSRect(x:0,y:174,width:320,height:26))
+            NSBezierPath(rect: NSRect(x:0,y:174,width:320,height:26)).fill()
             for x in [10.0,22,34]{NSColor.secondaryLabelColor.withAlphaComponent(0.35).setFill();NSBezierPath(ovalIn:NSRect(x:x,y:184,width:6,height:6)).fill()}
             (title as NSString).draw(at:NSPoint(x:20,y:136),withAttributes:[.font:NSFont.systemFont(ofSize:14,weight:.semibold),.foregroundColor:NSColor.labelColor])
             for i in 0..<5 {
