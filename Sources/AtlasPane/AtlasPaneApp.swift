@@ -29,6 +29,12 @@ private final class WorkspacePanel:NSPanel {
             NSApp.setActivationPolicy(.regular)
             guard let qaPath else{NSApp.terminate(nil);return}
             model.navigate={[weak self] page in self?.show(page)}
+#if ATLAS_GLASS_QA
+            if ProcessInfo.processInfo.environment["ATLAS_GLASS_QA"]=="1" {
+                renderGlassFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true))
+                return
+            }
+#endif
             guard verifyFixtureMenu() else{exit(4)}
             show(.windows)
             renderFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true))
@@ -286,6 +292,169 @@ private final class WorkspacePanel:NSPanel {
         render(0)
     }
 }
+
+#if ATLAS_GLASS_QA
+// A compositor capture only of a controlled synthetic swatch; never a desktop
+// screenshot. Compiled solely in the hosted disposable diagnostic.
+@MainActor private final class GlassSwatch:NSView{
+    var kind=0{didSet{needsDisplay=true}}
+    override var isOpaque:Bool{true}
+    override func draw(_ dirtyRect:NSRect){
+        switch kind {
+        case 0:NSColor(calibratedRed:0.84,green:0.09,blue:0.12,alpha:1).setFill();NSBezierPath(rect:bounds).fill()
+        case 1:NSColor(calibratedRed:0.08,green:0.31,blue:0.88,alpha:1).setFill();NSBezierPath(rect:bounds).fill()
+        default:
+            let stride:CGFloat=4
+            var x=bounds.minX
+            var index=0
+            while x<bounds.maxX{
+                (index%2==0 ? NSColor.black:NSColor.white).setFill()
+                NSBezierPath(rect:NSRect(x:x,y:bounds.minY,width:stride,height:bounds.height)).fill()
+                x+=stride;index+=1
+            }
+        }
+    }
+}
+@MainActor private extension AtlasController{
+    struct SwatchStats {
+        let r:Double,g:Double,b:Double,contrast:Double
+        func difference(_ other:Self)->Double{(abs(r-other.r)+abs(g-other.g)+abs(b-other.b))/3}
+        var json:[String:Double]{["r":r,"g":g,"b":b,"lumaSD":contrast]}
+    }
+    func readSwatch(_ path:URL)->SwatchStats?{
+        guard let rep=NSBitmapImageRep(contentsOf:path),rep.pixelsWide>=40,rep.pixelsHigh>=32 else{return nil}
+        var n=0.0,r=0.0,g=0.0,b=0.0,l=0.0,l2=0.0
+        for y in stride(from:0,to:rep.pixelsHigh,by:2){
+            for x in stride(from:0,to:rep.pixelsWide,by:2){
+                guard let c=rep.colorAt(x:x,y:y)?.usingColorSpace(.deviceRGB) else{return nil}
+                let cr=Double(c.redComponent),cg=Double(c.greenComponent),cb=Double(c.blueComponent)
+                let light=0.2126*cr+0.7152*cg+0.0722*cb
+                n+=1;r+=cr;g+=cg;b+=cb;l+=light;l2+=light*light
+            }
+        }
+        guard n>0 else{return nil}
+        return .init(r:r/n,g:g/n,b:b/n,contrast:sqrt(max(0,l2/n-pow(l/n,2))))
+    }
+    func controlledSwatchVisible(_ rect:CGRect,backdrop:NSWindow,overlay:NSWindow?)->Bool{
+        // Fail closed unless the whole crop is covered by our opaque backdrop.
+        // On-screen CGWindowList is front-to-back. Every other overlapping
+        // window in front of it is forbidden, even an unrelated fixture.
+        guard CGPreflightScreenCaptureAccess(),
+              let list=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] else{return false}
+        let pid=ProcessInfo.processInfo.processIdentifier
+        let backdropID=backdrop.windowNumber,overlayID=overlay?.windowNumber
+        var sawOverlay=overlayID==nil
+        var sawBackdrop=false
+        for row in list {
+            guard let bounds=row[kCGWindowBounds as String] as? NSDictionary,
+                  let frame=CGRect(dictionaryRepresentation:bounds as CFDictionary),
+                  let id=(row[kCGWindowNumber as String] as? NSNumber)?.intValue,
+                  let owner=(row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else{return false}
+            if id==backdropID {
+                guard owner==pid,frame.contains(rect) else{return false}
+                sawBackdrop=true;break
+            }
+            if frame.intersects(rect) {
+                guard id==overlayID,owner==pid,frame.contains(rect) else{return false}
+                sawOverlay=true
+            }
+        }
+        return sawBackdrop && sawOverlay
+    }
+    func captureControlledSwatch(_ rect:CGRect,backdrop:NSWindow,overlay:NSWindow?,to path:URL)->SwatchStats?{
+        guard controlledSwatchVisible(rect,backdrop:backdrop,overlay:overlay) else{return nil}
+        let proc=Process()
+        proc.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture")
+        proc.arguments=["-x","-R\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width)),\(Int(rect.height))",path.path]
+        proc.standardOutput=FileHandle.nullDevice;proc.standardError=FileHandle.nullDevice
+        do{try proc.run()}catch{return nil}
+        proc.waitUntilExit()
+        guard proc.terminationStatus==0,controlledSwatchVisible(rect,backdrop:backdrop,overlay:overlay) else{
+            try? FileManager.default.removeItem(at:path);return nil
+        }
+        return readSwatch(path)
+    }
+    func renderGlassFixture(to folder:URL){
+        // The script checks the hosted runner independently; do not activate
+        // the fixture with any real data, real wallpaper or system settings.
+        guard ProcessInfo.processInfo.environment["GITHUB_ACTIONS"]=="true",
+              ProcessInfo.processInfo.environment["RUNNER_ENVIRONMENT"]=="github-hosted" else{exit(2)}
+        try? FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        var report:[String:Any]=["scope":"exact_native_empty_switcher_and_launcher_glass_on_synthetic_backdrop","schema":1]
+        func finish(_ outcome:String){
+            report["outcome"]=outcome
+            if let data=try? JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys]){
+                try? data.write(to:folder.appendingPathComponent("report.json"),options:.atomic)
+                print(String(data:data,encoding:.utf8) ?? "")
+            }
+            exit(0)
+        }
+        guard CGPreflightScreenCaptureAccess() else{finish("inconclusive_screen_capture_not_authorized");return}
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency else{finish("inconclusive_reduce_transparency");return}
+        model.windows=[];model.apps=[];model.thumbnails=[:];model.selected=nil
+        model.holdToSwitch=true;model.launcherBackdrop = .glass;model.launcherFullscreen=true
+        let scenes:[(Page,String)]=[(.windows,"switcher"),(.launcher,"launcher")]
+        var outcomes:[String:Any]=[:]
+        func scene(_ index:Int){
+            guard index<scenes.count else{
+                report["surfaces"]=outcomes
+                let verdicts=outcomes.values.compactMap{($0 as? [String:Any])?["outcome"] as? String}
+                finish(verdicts.count==2 && verdicts.allSatisfy{$0=="pass_translucent_and_blurred"} ? "pass_both_native_materials" :
+                    (verdicts.contains(where:{$0.hasPrefix("fail_")}) ? "fail_one_or_more_materials":"inconclusive_one_or_more_surfaces"))
+                return
+            }
+            let (page,name)=scenes[index]
+            self.show(page)
+            guard let panel=self.panel,let display=self.display else{outcomes[name]=["outcome":"inconclusive_missing_panel"];scene(index+1);return}
+            let backdrop=NSWindow(contentRect:display.frame,styleMask:[.borderless],backing:.buffered,defer:false)
+            backdrop.isOpaque=true;backdrop.hasShadow=false;backdrop.level = .normal;backdrop.isReleasedWhenClosed=false
+            let swatch=GlassSwatch(frame:NSRect(origin:.zero,size:display.frame.size))
+            backdrop.contentView=swatch
+            backdrop.orderFront(nil);panel.makeKeyAndOrderFront(nil)
+            // Content is empty synthetic data so this lower-left interior
+            // crop never intersects tiles, labels, or the centered message.
+            let r=NSRect(x:panel.frame.minX+32,y:panel.frame.minY+30,width:72,height:56)
+            let crop=WindowEngine.quartz(r).integral
+            guard panel.frame.contains(r),display.visibleFrame.contains(r) else{
+                backdrop.orderOut(nil);outcomes[name]=["outcome":"inconclusive_crop_geometry"];scene(index+1);return
+            }
+            var observations:[String:SwatchStats]=[:]
+            let cases:[(Int,Bool,String)]=[(0,false,"bare-red"),(1,false,"bare-blue"),(2,false,"bare-stripes"),
+                                          (0,true,"glass-red"),(1,true,"glass-blue"),(2,true,"glass-stripes")]
+            func sample(_ i:Int){
+                guard i<cases.count else{
+                    let stats=observations.mapValues{$0.json}
+                    if let red=observations["bare-red"],let blue=observations["bare-blue"],let stripes=observations["bare-stripes"],
+                       let glassRed=observations["glass-red"],let glassBlue=observations["glass-blue"],let glassStripes=observations["glass-stripes"] {
+                        let bareDiff=red.difference(blue),effectDiff=glassRed.difference(glassBlue)
+                        let bareContrast=stripes.contrast,effectContrast=glassStripes.contrast
+                        let valid=bareDiff>0.25 && bareContrast>0.25
+                        let translucent=effectDiff>=0.02 && effectDiff/bareDiff>=0.05
+                        let blurred=effectContrast<0.6*bareContrast
+                        outcomes[name]=["outcome":!valid ? "inconclusive_positive_control" : !translucent ? "fail_material_opaque" : !blurred ? "fail_material_not_blurred" : "pass_translucent_and_blurred",
+                            "bareColorDifference":bareDiff,"glassColorDifference":effectDiff,
+                            "bareStripeContrast":bareContrast,"glassStripeContrast":effectContrast,"samples":stats]
+                    }else{outcomes[name]=["outcome":"inconclusive_capture_ownership_or_availability","samples":stats]}
+                    panel.orderOut(nil);backdrop.orderOut(nil);scene(index+1);return
+                }
+                let (kind,visible,label)=cases[i]
+                swatch.kind=kind;swatch.displayIfNeeded()
+                if visible{panel.makeKeyAndOrderFront(nil)}else{panel.orderOut(nil)}
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.75){
+                    if let stats=self.captureControlledSwatch(crop,backdrop:backdrop,overlay:visible ? panel:nil,
+                          to:folder.appendingPathComponent(name+"-"+label+".png")){
+                        observations[label]=stats
+                    }
+                    sample(i+1)
+                }
+            }
+            sample(0)
+        }
+        scene(0)
+    }
+}
+#endif
+
 @main struct AtlasPaneMain {
     @MainActor static func main(){
         let args=CommandLine.arguments

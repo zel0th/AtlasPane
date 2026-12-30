@@ -52,3 +52,14 @@ jobs:
           name: atlaspane-disposable-focus-report
           path: dist/focus-report
           if-no-files-found: warn
+      - name: Actual native glass compositor diagnostic
+        continue-on-error: true
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/glass-qa.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: atlaspane-disposable-glass-report
+          path: dist/glass-report
+          if-no-files-found: warn
