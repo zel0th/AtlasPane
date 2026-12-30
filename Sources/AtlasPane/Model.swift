@@ -270,6 +270,21 @@ extension Placement {
     func hideApp(_ app:AppEntry){if organizer.hidden.contains(app.id){organizer.hidden.remove(app.id)}else{organizer.hidden.insert(app.id)}}
     func assign(_ app:AppEntry,folder:String){let n=folder.trimmingCharacters(in:.whitespacesAndNewlines);if n.isEmpty{organizer.folders.removeValue(forKey:app.id)}else{organizer.folders[app.id]=String(n.prefix(60))}}
     func alias(_ app:AppEntry,name:String){let n=name.trimmingCharacters(in:.whitespacesAndNewlines);if n.isEmpty{organizer.aliases.removeValue(forKey:app.id)}else{organizer.aliases[app.id]=String(n.prefix(80))}}
+    func populateProfileFixture(count:Int,previews:Bool){
+        guard fixture,(1...96).contains(count) else{return}
+        windows=(1...count).map{ i in
+            WindowEntry(app:nil,element:nil,appName:"Fixture app \(i%4+1)",bundleID:"test.fixture.\(i%4+1)",
+                        title:"Fixture \(i)",frame:.init(x:0,y:0,width:800,height:600))
+        }
+        selected=windows.first?.id;query="";thumbnails.removeAll()
+        if previews{
+            for (idx,w) in windows.prefix(16).enumerated(){thumbnails[w.id]=Self.examplePreview(index:idx,title:w.title)}
+        }
+    }
+    func clearProfileFixture(){
+        guard fixture else{return}
+        thumbnails.removeAll();windows.removeAll();selected=nil;icons.clear()
+    }
     private static func examplePreview(index:Int,title:String)->NSImage {
         let size=NSSize(width:320,height:200)
         return NSImage(size:size,flipped:false){rect in
