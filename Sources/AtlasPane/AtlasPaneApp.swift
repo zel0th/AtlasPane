@@ -322,7 +322,7 @@ private final class WorkspacePanel:NSPanel {
         var json:[String:Double]{["r":r,"g":g,"b":b,"lumaSD":contrast]}
     }
     func readSwatch(_ path:URL)->SwatchStats?{
-        guard let rep=NSBitmapImageRep(contentsOf:path),rep.pixelsWide>=40,rep.pixelsHigh>=32 else{return nil}
+        guard let data=try? Data(contentsOf:path),let rep=NSBitmapImageRep(data:data),rep.pixelsWide>=40,rep.pixelsHigh>=32 else{return nil}
         var n=0.0,r=0.0,g=0.0,b=0.0,l=0.0,l2=0.0
         for y in stride(from:0,to:rep.pixelsHigh,by:2){
             for x in stride(from:0,to:rep.pixelsWide,by:2){
