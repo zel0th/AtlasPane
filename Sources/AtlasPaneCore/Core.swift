@@ -15,7 +15,22 @@ public struct FractionFrame: Codable, Equatable, Hashable {
         let raw = CGRect(x: area.minX + area.width * x,
                          y: area.minY + area.height * y,
                          width: area.width * width, height: area.height * height)
-        let result = raw.insetBy(dx: min(gap / 2, raw.width / 4), dy: min(gap / 2, raw.height / 4)).integral
+        let inset = raw.insetBy(dx: min(gap / 2, raw.width / 4), dy: min(gap / 2, raw.height / 4))
+        // A saved integer frame can round-trip through fractions as a value
+        // a few floating-point bits above or below an integer. Prevent an
+        // outward integral conversion from adding a point on each restore.
+        // Genuine fractional edges still round outward as CGRect.integral.
+        func edge(_ value: CGFloat, upper: Bool) -> CGFloat {
+            let nearest = value.rounded()
+            if abs(value - nearest) <= 0.0000001 { return nearest }
+            return value.rounded(upper ? .up : .down)
+        }
+        let x0 = edge(inset.minX, upper: false), x1 = edge(inset.maxX, upper: true)
+        let y0 = edge(inset.minY, upper: false), y1 = edge(inset.maxY, upper: true)
+        // Preserve outward rounding for an extremely small valid rectangle
+        // whose two distinct edges both fall within the rounding tolerance.
+        guard x1 > x0, y1 > y0 else { return inset.integral.intersection(area) }
+        let result = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
         return result.intersection(area)
     }
     public static func from(_ frame: CGRect, in area: CGRect) -> FractionFrame? {
