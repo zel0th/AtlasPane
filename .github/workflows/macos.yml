@@ -1,7 +1,7 @@
-name: AtlasPane native QA candidate
+name: AtlasPane native presentation QA
 on:
   push:
-    branches: [codex/stable-integral-geometry]
+    branches: [codex/native-surfaces-qa]
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
         run: swift test
       - name: Package and verify
         run: bash scripts/package.sh
-      - name: Synthetic AppKit/SwiftUI dashboard renders
+      - name: Synthetic AppKit/SwiftUI surface renders
         run: bash scripts/qa.sh
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
