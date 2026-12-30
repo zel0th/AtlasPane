@@ -14,3 +14,9 @@ The app remains one native Swift/AppKit/SwiftUI executable. The design has three
 - Finish launcher source folders, width/screen preferences, free arrangement, wallpaper/glass and blur, Dock visibility choices without rewriting system preferences, safe hotkeys/hot corners, page resume, validated organizer export/import, safe legacy layout import where public support exists. Verify actual blank-area dismissal and gesture feasibility. No use of private APIs or changing global user settings.
 - Cap cached icons at a measured cost; verify high-resolution Retina rendering and test launcher with hundreds of synthetic apps. Avoid background polling and repeated scans.
 - Do not release until exact candidate native tests, disposable interactive checks and review pass. Feature parity is not claimed.
+
+## Second staged candidate (unverified)
+- One native preferences window, section navigation for all three modules; layouts and custom window positions are inside it. The status menu contains direct quick placement commands, save-current-layout (opens the layout settings), settings and quit. Switching and launching use registered hotkeys, without extra menu entries.
+- Launcher per-view grid width, cursor/main screen selection, optional system F4 registration with registration conflict reporting, system wallpaper downsampled once on open (maximum 2560 pixels; falls back to native glass), blur, additional user-selected application source folders (bounded), hidden-app list, JSON layout export/import with backup and validation.
+- Fixture wallpaper is generated abstract geometry/colors only; no real user wallpaper/screenshots. Import validation regression added.
+- The earlier remaining-gates list stays active, except completed staged features listed here. Native compile and tests remain required.

@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import ImageIO
 import SwiftUI
 import AtlasPaneCore
 
@@ -40,6 +41,7 @@ extension Placement {
     let engine:WindowEngine
     let capture=ThumbnailCapture(), icons=IconCache()
     lazy var drag=DragSnap(engine:engine)
+    @Published var preferenceSection:PreferenceSection = .general
     @Published var page:Page = .windows
     @Published var windows:[WindowEntry]=[]
     @Published var selected:UUID?
@@ -70,6 +72,13 @@ extension Placement {
     @Published var launcherRows=5{didSet{saveSettings()}}
     @Published var launcherHideNames=false{didSet{saveSettings()}}
     @Published var launcherSearchHidden=true{didSet{saveSettings()}}
+    @Published var launcherBackdrop:LauncherBackdrop = .wallpaper{didSet{saveSettings()}}
+    @Published var launcherBlur:Double=10{didSet{saveSettings()}}
+    @Published private(set) var wallpaper:NSImage?
+    @Published var launcherGridWidth:Double=100{didSet{saveSettings()}}
+    @Published var launcherOnCursorScreen=true{didSet{saveSettings()}}
+    @Published var launcherF4=false{didSet{saveSettings();settingsChanged?()}}
+    @Published var launcherSources:[String]=[]{didSet{persist(launcherSources,key:"launcherSources")}}
     @Published var launcherDismissBlank=true{didSet{saveSettings()}}
     @Published var columns=7{didSet{saveSettings()}}
     @Published var shortcutConflicts=0
@@ -89,6 +98,8 @@ extension Placement {
     private var lastCatalog=Date.distantPast
     private var windowQueryInFlight=false
     private var catalogInFlight=false
+    private var catalogRevision=0
+    private var wallpaperRevision=0
     private var observer:NSObjectProtocol?
     init(fixture:Bool=false){
         self.fixture=fixture
@@ -135,6 +146,14 @@ extension Placement {
         launcherRows=min(max(store.object(forKey:"launcherRows") as? Int ?? 5,3),8)
         launcherHideNames=store.bool(forKey:"launcherHideNames")
         launcherSearchHidden=store.object(forKey:"launcherSearchHidden") as? Bool ?? true
+        launcherBackdrop=LauncherBackdrop(rawValue:store.string(forKey:"launcherBackdrop") ?? "") ?? .wallpaper
+        launcherBlur=min(max(store.object(forKey:"launcherBlur") as? Double ?? 10,0),24)
+        launcherGridWidth=min(max(store.object(forKey:"launcherGridWidth") as? Double ?? 100,55),100)
+        launcherOnCursorScreen=store.object(forKey:"launcherOnCursorScreen") as? Bool ?? true
+        launcherF4=store.bool(forKey:"launcherF4")
+        if let data=store.data(forKey:"launcherSources"),let paths=try? JSONDecoder().decode([String].self,from:data){
+            launcherSources=Array(paths.filter{$0.hasPrefix("/")}.prefix(16))
+        }
         launcherDismissBlank=store.object(forKey:"launcherDismissBlank") as? Bool ?? true
         compact=store.bool(forKey:"compact")
         showMinimized=store.object(forKey:"showMinimized") as? Bool ?? true
@@ -154,6 +173,8 @@ extension Placement {
         store.set(switcherStyle.rawValue,forKey:"switcherStyle")
         store.set(launcherFullscreen,forKey:"launcherFullscreen");store.set(launcherPaged,forKey:"launcherPaged")
         store.set(launcherRows,forKey:"launcherRows");store.set(launcherHideNames,forKey:"launcherHideNames")
+        store.set(launcherBackdrop.rawValue,forKey:"launcherBackdrop");store.set(launcherBlur,forKey:"launcherBlur")
+        store.set(launcherGridWidth,forKey:"launcherGridWidth");store.set(launcherOnCursorScreen,forKey:"launcherOnCursorScreen");store.set(launcherF4,forKey:"launcherF4")
         store.set(launcherSearchHidden,forKey:"launcherSearchHidden");store.set(launcherDismissBlank,forKey:"launcherDismissBlank")
         store.set(excluded,forKey:"excluded");store.set(compact,forKey:"compact");store.set(showMinimized,forKey:"showMinimized")
     }
@@ -175,6 +196,7 @@ extension Placement {
     }
     var folderNames:[String]{Array(Set(organizer.folders.values)).sorted()}
     func show(_ p:Page,hotkey:Bool=false,reverse:Bool=false){
+        if p != .launcher && page == .launcher {wallpaperRevision+=1;wallpaper=nil}
         if p != .windows && page == .windows {capture.stop();thumbnails.removeAll()}
         visible=true
         generation+=1
@@ -197,7 +219,7 @@ extension Placement {
         }
     }
     func closePanel(){
-        visible=false;generation+=1;capture.stop()
+        visible=false;generation+=1;capture.stop();wallpaperRevision+=1;wallpaper=nil
         if !fixture{thumbnails.removeAll();windows.removeAll();selected=nil;icons.clear()}
         query="";pendingSteps=0
     }
@@ -210,7 +232,7 @@ extension Placement {
         engine.list{[weak self] rows in
             guard let self else{return}
             self.windowQueryInFlight=false;self.loadingWindows=false
-            guard self.visible,self.generation==token else{if self.visible && (self.page == .windows || self.page == .layout){self.loadWindows()};return}
+            guard self.visible,self.generation==token else{if self.visible && (self.page == .windows || self.page == .layout || (self.page == .settings && self.preferenceSection == .layouts)){self.loadWindows()};return}
             self.windows=rows
             let a=self.filtered
             if !a.isEmpty{self.selected=a[((self.desiredStartOffset+self.pendingSteps)%a.count+a.count)%a.count].id}
@@ -223,13 +245,94 @@ extension Placement {
         guard !fixture,!catalogInFlight else{return}
         if !force,!apps.isEmpty,Date().timeIntervalSince(lastCatalog)<10{return}
         catalogInFlight=true;loadingApps=true
+        let paths=launcherSources,revision=catalogRevision
         DispatchQueue.global(qos:.userInitiated).async{
-            let list=AppCatalog.scan()
+            let list=AppCatalog.scan(extraRoots:paths)
             DispatchQueue.main.async{[weak self] in
                 guard let self else{return}
-                self.apps=list;self.lastCatalog=Date();self.catalogInFlight=false;self.loadingApps=false
+                self.catalogInFlight=false;self.loadingApps=false
+                guard self.catalogRevision==revision else{self.loadApps(force:true);return}
+                self.apps=list;self.lastCatalog=Date()
             }
         }
+    }
+    func loadWallpaper(url:URL?){
+        wallpaperRevision+=1;wallpaper=nil
+        guard launcherBackdrop == .wallpaper else{return}
+        if fixture{
+            wallpaper=NSImage(size:NSSize(width:1280,height:800),flipped:false){rect in
+                NSGradient(starting:.systemIndigo,ending:.systemTeal)?.draw(in:rect,angle:38)
+                return true
+            };return
+        }
+        guard let url,url.isFileURL else{return}
+        let rev=wallpaperRevision
+        DispatchQueue.global(qos:.utility).async{
+            let options=[kCGImageSourceShouldCache:false] as CFDictionary
+            guard let source=CGImageSourceCreateWithURL(url as CFURL,options),
+                  let cg=CGImageSourceCreateThumbnailAtIndex(source,0,
+                  [kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceCreateThumbnailWithTransform:true,
+                   kCGImageSourceThumbnailMaxPixelSize:2560,kCGImageSourceShouldCacheImmediately:true] as CFDictionary) else{return}
+            DispatchQueue.main.async{[weak self] in
+                guard let self,self.visible,self.page == .launcher,self.wallpaperRevision==rev else{return}
+                self.wallpaper=NSImage(cgImage:cg,size:NSSize(width:CGFloat(cg.width),height:CGFloat(cg.height)))
+            }
+        }
+    }
+    func addLauncherSource(){
+        guard !fixture,launcherSources.count<16 else{return}
+        let picker=NSOpenPanel();picker.canChooseDirectories=true;picker.canChooseFiles=false;picker.allowsMultipleSelection=false
+        picker.begin{[weak self] result in
+            guard result == .OK,let url=picker.url else{return}
+            Task{@MainActor [weak self] in
+                guard let self else{return}
+                let path=url.resolvingSymlinksInPath().standardizedFileURL.path
+                guard !self.launcherSources.contains(path),self.launcherSources.count<16 else{return}
+                self.launcherSources.append(path);self.catalogRevision+=1;self.lastCatalog = .distantPast;self.loadApps(force:true)
+            }
+        }
+    }
+    func removeLauncherSource(_ path:String){
+        guard !fixture else{return}
+        launcherSources.removeAll{$0==path};catalogRevision+=1;lastCatalog = .distantPast;loadApps(force:true)
+    }
+    func exportOrganizer(){
+        guard !fixture else{return}
+        let panel=NSSavePanel();panel.nameFieldStringValue="AtlasPane-Layout.json"
+        let snapshot=organizer
+        panel.begin{[weak self] result in
+            guard result == .OK,let url=panel.url else{return}
+            do{
+                let encoder=JSONEncoder();encoder.outputFormatting=[.prettyPrinted,.sortedKeys]
+                try encoder.encode(snapshot).write(to:url,options:.atomic)
+                Task{@MainActor [weak self] in self?.message=L("Layout exported.","Макет экспортирован.")}
+            }catch{Task{@MainActor [weak self] in self?.message=error.localizedDescription}}
+        }
+    }
+    func importOrganizer(){
+        guard !fixture else{return}
+        let picker=NSOpenPanel();picker.canChooseDirectories=false;picker.canChooseFiles=true;picker.allowsMultipleSelection=false
+        picker.begin{[weak self] result in
+            guard result == .OK,let url=picker.url else{return}
+            Task{@MainActor [weak self] in
+                guard let self else{return}
+                do{
+                    let handle=try FileHandle(forReadingFrom:url);defer{try? handle.close()}
+                    let bytes=try handle.read(upToCount:1_048_577) ?? Data()
+                    guard bytes.count<=1_048_576,let layout=try? JSONDecoder().decode(Organizer.self,from:bytes),layout.validForImport else{
+                        self.message=L("Invalid or oversized AtlasPane layout.","Некорректный или слишком большой макет AtlasPane.");return
+                    }
+                    self.persist(self.organizer,key:"organizerBackup")
+                    self.organizer=layout;self.message=L("Layout imported. Previous layout backed up.","Макет импортирован. Предыдущий макет сохранён.")
+                }catch{self.message=error.localizedDescription}
+            }
+        }
+    }
+    func restoreOrganizerBackup(){
+        guard !fixture,let d=store.data(forKey:"organizerBackup"),let old=try? JSONDecoder().decode(Organizer.self,from:d),old.validForImport else{
+            message=L("No previous layout backup.","Нет резервной копии макета.");return
+        }
+        persist(organizer,key:"organizerBackup");organizer=old;message=L("Previous layout restored.","Предыдущий макет восстановлен.")
     }
     func syncCapture(){
         guard !fixture else{return}

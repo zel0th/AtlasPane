@@ -4,7 +4,7 @@ import Carbon
 import AtlasPaneCore
 
 enum Command: UInt32,CaseIterable {
-    case windows=1, launcher, layout, left, right, top, bottom, maximize, restore, nextDisplay, previousDisplay, windowsBack
+    case windows=1, launcher, layout, left, right, top, bottom, maximize, restore, nextDisplay, previousDisplay, windowsBack, launcherF4
     var placement:Placement? {
         switch self {
         case .left:return .left;case .right:return .right;case .top:return .top;case .bottom:return .bottom
@@ -22,7 +22,7 @@ final class HotKeys {
     private let onPress:(Command)->Void
     init(onPress:@escaping(Command)->Void){self.onPress=onPress}
     deinit{stop()}
-    @discardableResult func start(alternative:Bool)->Int {
+    @discardableResult func start(alternative:Bool,launcherF4:Bool=false)->Int {
         stop()
         var spec=EventTypeSpec(eventClass:OSType(kEventClassKeyboard),eventKind:UInt32(kEventHotKeyPressed))
         let code=InstallEventHandler(GetApplicationEventTarget(),{ _,event,userData in
@@ -37,7 +37,7 @@ final class HotKeys {
         },1,&spec,Unmanaged.passUnretained(self).toOpaque(),&handler)
         guard code==noErr else{return Command.allCases.count}
         let opt=UInt32(optionKey), ctrl=UInt32(controlKey), cmd=UInt32(cmdKey), shift=UInt32(shiftKey)
-        let shortcutList:[Shortcut]=[
+        var shortcutList:[Shortcut]=[
             .init(command:.windows,key:UInt32(kVK_Tab),modifiers:alternative ? ctrl|opt : opt),
             .init(command:.windowsBack,key:UInt32(kVK_Tab),modifiers:(alternative ? ctrl|opt : opt)|shift),
             .init(command:.launcher,key:UInt32(kVK_Space),modifiers:ctrl|opt),
@@ -50,6 +50,7 @@ final class HotKeys {
             .init(command:.restore,key:UInt32(kVK_Delete),modifiers:ctrl|opt),
             .init(command:.nextDisplay,key:UInt32(kVK_RightArrow),modifiers:ctrl|opt|cmd),
             .init(command:.previousDisplay,key:UInt32(kVK_LeftArrow),modifiers:ctrl|opt|cmd)]
+        if launcherF4 {shortcutList.append(.init(command:.launcherF4,key:UInt32(kVK_F4),modifiers:0))}
         for s in shortcutList {
             var ref:EventHotKeyRef?
             let id=EventHotKeyID(signature:0x4154504E,id:s.command.rawValue)
@@ -111,11 +112,11 @@ final class HotKeys {
 }
 
 enum AppCatalog {
-    static func scan()->[AppEntry] {
+    static func scan(extraRoots:[String]=[])->[AppEntry] {
         let fm=FileManager.default
         let roots=[URL(fileURLWithPath:"/Applications",isDirectory:true),
                    URL(fileURLWithPath:"/System/Applications",isDirectory:true),
-                   fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications",isDirectory:true)]
+                   fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications",isDirectory:true)] + extraRoots.prefix(16).map{URL(fileURLWithPath:$0,isDirectory:true)}
         var result:[AppEntry]=[];var seen=Set<String>()
         func walk(_ root:URL,depth:Int) {
             guard depth<=2,result.count<1200,

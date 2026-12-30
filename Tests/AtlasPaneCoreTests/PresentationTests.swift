@@ -34,4 +34,12 @@ final class PresentationTests:XCTestCase {
         XCTAssertEqual(LauncherItem.pageCount(total:70,columns:7,rows:5),2)
         XCTAssertEqual(LauncherItem.pageCount(total:2,columns:0,rows:0),2)
     }
+    func testImportValidation(){
+        var o=Organizer()
+        o.order=["app-a","app-b"];o.folders=["app-a":"Work"];o.aliases=["app-b":"Notes"]
+        XCTAssertTrue(o.validForImport)
+        o.order.append("app-a");XCTAssertFalse(o.validForImport)
+        o.order=["app-a"];o.aliases["app-a"]=String(repeating:"x",count:81)
+        XCTAssertFalse(o.validForImport)
+    }
 }

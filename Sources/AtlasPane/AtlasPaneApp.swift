@@ -39,18 +39,23 @@ private final class WorkspacePanel:NSPanel {
         if status?.button?.image == nil{status?.button?.title="AP"}
         status?.button?.toolTip="AtlasPane"
         let menu=NSMenu()
-        add(menu,L("Windows","Окна"),#selector(windows))
-        add(menu,L("Arrange windows…","Раскладки окон…"),#selector(layout))
-        let placements=NSMenu()
-        for p in Placement.allCases {
-            let item=NSMenuItem(title:p.text,action:#selector(placeFromMenu(_:)),keyEquivalent:"")
-            item.target=self;item.representedObject=p.rawValue
-            item.image=NSImage(systemSymbolName:p.menuSymbol,accessibilityDescription:nil)
-            placements.addItem(item)
+        let groups:[[Placement]]=[
+            [.left,.right,.top,.bottom],
+            [.upperLeft,.upperRight,.lowerLeft,.lowerRight],
+            [.maximize,.center,.restore],
+            [.leftThird,.middleThird,.rightThird,.leftTwoThirds,.rightTwoThirds],
+            [.nextDisplay,.previousDisplay]]
+        for (index,group) in groups.enumerated(){
+            if index>0{menu.addItem(.separator())}
+            for p in group{
+                let item=NSMenuItem(title:p.text,action:#selector(placeFromMenu(_:)),keyEquivalent:"")
+                item.target=self;item.representedObject=p.rawValue
+                item.image=NSImage(systemSymbolName:p.menuSymbol,accessibilityDescription:nil)
+                menu.addItem(item)
+            }
         }
-        let quick=NSMenuItem(title:L("Quick placement","Быстрое размещение"),action:nil,keyEquivalent:"");quick.submenu=placements;menu.addItem(quick)
-        add(menu,L("App launcher","Лаунчер приложений"),#selector(launcher))
         menu.addItem(.separator())
+        add(menu,L("Save current layout…","Сохранить текущую раскладку…"),#selector(layout))
         add(menu,L("Settings…","Настройки…"),#selector(settings))
         menu.addItem(.separator())
         add(menu,L("Quit AtlasPane","Выйти из AtlasPane"),#selector(quit))
@@ -79,7 +84,7 @@ private final class WorkspacePanel:NSPanel {
         let h=HotKeys{[weak self] command in
             Task{@MainActor [weak self] in self?.handle(command)}
         }
-        model.shortcutConflicts=h.start(alternative:model.alternateKeys);keys=h
+        model.shortcutConflicts=h.start(alternative:model.alternateKeys,launcherF4:model.launcherF4);keys=h
     }
     private func handle(_ command:Command){
         guard model.keysEnabled,!fixture else{return}
@@ -88,8 +93,8 @@ private final class WorkspacePanel:NSPanel {
             let reverse=command == .windowsBack
             if isShowing && model.page == .windows{model.cycle(reverse ? -1:1)}
             else{heldSwitch=model.holdToSwitch;show(.windows,hotkey:true,reverse:reverse);if heldSwitch && !NSEvent.modifierFlags.contains(.option){commitOnRelease()}}
-        case .launcher:if isShowing && model.page == .launcher{hide()}else{show(.launcher)}
-        case .layout:if isShowing && model.page == .layout{hide()}else{show(.layout)}
+        case .launcher,.launcherF4:if isShowing && model.page == .launcher{hide()}else{show(.launcher)}
+        case .layout:if isShowing && model.page == .settings && model.preferenceSection == .layouts{hide()}else{show(.layout)}
         default:
             if let p=command.placement{model.move(p,fromHotkey:true)}
         }
@@ -121,7 +126,8 @@ private final class WorkspacePanel:NSPanel {
         switch page {
         case .windows:root=AnyView(WindowSwitchSurface(model:model))
         case .launcher:root=AnyView(AppLaunchSurface(model:model))
-        default:root=AnyView(Dashboard(model:model))
+        case .settings:root=AnyView(PreferencesSurface(model:model))
+        case .layout:root=AnyView(PreferencesSurface(model:model))
         }
         p.contentViewController=NSHostingController(rootView:root)
         return p
@@ -143,14 +149,21 @@ private final class WorkspacePanel:NSPanel {
         panel.setFrame(NSRect(x:visible.midX-size.width/2,y:visible.midY-size.height/2,width:size.width,height:size.height),display:true)
     }
     private func show(_ page:Page,hotkey:Bool=false,reverse:Bool=false){
+        if page == .layout {
+            model.preferenceSection = .layouts
+            show(.settings,hotkey:hotkey,reverse:reverse);return
+        }
         if !hotkey{heldSwitch=false;commitPending=false}
         if surface != page || panel==nil {
             panel?.orderOut(nil);panel?.delegate=nil
             panel=makePanel(page);surface=page
         }
         guard let panel else{return}
-        display=NSScreen.screens.first(where:{$0.frame.contains(NSEvent.mouseLocation)}) ?? NSScreen.main ?? NSScreen.screens.first
+        let cursor=NSScreen.screens.first(where:{$0.frame.contains(NSEvent.mouseLocation)})
+        display=(page == .launcher && !model.launcherOnCursorScreen ? NSScreen.screens.first:cursor) ?? NSScreen.main ?? NSScreen.screens.first
         model.show(page,hotkey:hotkey,reverse:reverse);isShowing=true
+        if page == .settings && model.preferenceSection == .layouts {model.loadWindows()}
+        if page == .launcher {model.loadWallpaper(url:display.flatMap{NSWorkspace.shared.desktopImageURL(for:$0)})}
         resizePanel()
         NSApp.activate(ignoringOtherApps:true);panel.makeKeyAndOrderFront(nil)
         if !fixture{installPanelMonitors()}
@@ -211,6 +224,7 @@ private final class WorkspacePanel:NSPanel {
         let pages:[Page]=[.windows,.layout,.launcher,.settings]
         func render(_ index:Int){
             if index==pages.count{print(ok ? "Synthetic dashboard renders: PASS":"Synthetic dashboard renders: FAIL");exit(ok ? 0:3)}
+            if pages[index] == .settings {model.preferenceSection = .general}
             show(pages[index])
             DispatchQueue.main.asyncAfter(deadline:.now()+0.65){
                 guard let panel=self.panel,let view=panel.contentView else{ok=false;render(index+1);return}

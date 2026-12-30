@@ -3,6 +3,10 @@ import SwiftUI
 import UniformTypeIdentifiers
 import AtlasPaneCore
 
+enum LauncherBackdrop:String,CaseIterable,Hashable {
+    case wallpaper,glass
+    var label:String {self == .wallpaper ? L("System wallpaper","Системные обои"):L("Glass","Эффект стекла")}
+}
 extension SwitcherStyle {
     var label:String {
         switch self{case .thumbnails:return L("Thumbnails","Миниатюры");case .icons:return L("Icons","Значки");case .titles:return L("Titles","Заголовки")}
@@ -130,9 +134,15 @@ struct AppLaunchSurface:View {
         let pages=LauncherItem.pageCount(total:items.count,columns:cols,rows:rows)
         GeometryReader { geo in
             let cellHeight=max(64,(geo.size.height-104)/CGFloat(rows))
-            let iconSize=max(32,min(115,min(cellHeight-(model.launcherHideNames ? 12:32),(geo.size.width*0.84)/CGFloat(cols)-14)))
+            let gridWidth=geo.size.width*0.84*CGFloat(model.launcherGridWidth/100)
+            let iconSize=max(28,min(115,min(cellHeight-(model.launcherHideNames ? 12:32),gridWidth/CGFloat(cols)-14)))
             ZStack{
-                Rectangle().fill(.ultraThinMaterial).contentShape(Rectangle()).onTapGesture{if model.launcherDismissBlank{model.dismiss?()}}
+                Group{
+                    if model.launcherBackdrop == .wallpaper,let wallpaper=model.wallpaper{
+                        Image(nsImage:wallpaper).resizable().scaledToFill().frame(width:geo.size.width,height:geo.size.height)
+                            .blur(radius:model.launcherBlur).clipped().overlay(.black.opacity(0.12))
+                    }else{Rectangle().fill(.ultraThinMaterial)}
+                }.contentShape(Rectangle()).onTapGesture{if model.launcherDismissBlank{model.dismiss?()}}
                 VStack(spacing:14){
                     HStack(spacing:9){
                         if model.selectedFolder != nil && model.query.isEmpty{
@@ -162,7 +172,8 @@ struct AppLaunchSurface:View {
                                     if let app=item.app{appTile(app,size:iconSize,height:cellHeight)}
                                     else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight)}
                                 }
-                            }.padding(.horizontal,geo.size.width*0.08)
+                            }.frame(maxWidth:gridWidth).frame(maxWidth:.infinity)
+                            .background(Color.clear.contentShape(Rectangle()).onTapGesture{if model.launcherDismissBlank{model.dismiss?()}})
                         }.scrollDisabled(model.launcherPaged && cellHeight*CGFloat(rows) <= geo.size.height-100)
                     }
                     if model.launcherPaged && pages>1{

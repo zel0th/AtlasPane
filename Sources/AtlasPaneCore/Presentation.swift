@@ -54,3 +54,15 @@ public struct LauncherItem:Identifiable,Equatable {
         return total<=0 ? 1:(total-1)/capacity+1
     }
 }
+
+public extension Organizer {
+    var validForImport:Bool {
+        let ids=Array(favorites)+Array(hidden)+Array(folders.keys)+Array(aliases.keys)+order
+        guard ids.count<=7200,folders.count<=1200,aliases.count<=1200,order.count<=1200,
+              favorites.count<=1200,hidden.count<=1200 else{return false}
+        return ids.allSatisfy{!$0.isEmpty && $0.utf8.count<=4096}
+            && folders.values.allSatisfy{!$0.isEmpty && $0.count<=60}
+            && aliases.values.allSatisfy{!$0.isEmpty && $0.count<=80}
+            && Set(order).count==order.count
+    }
+}
