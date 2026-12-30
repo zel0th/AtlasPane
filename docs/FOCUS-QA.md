@@ -7,3 +7,7 @@ Driver verifies AX trust without prompting. It launches a target fixture contain
 Run `bash scripts/focus-qa.sh` after the normal package step; the exact candidate must be compiled first. Inspect `dist/focus-report/report.json`; a process exit of 0 only means a report was written, not pass. `pass_target_focus_and_stale_refusal` is the only full pass result. `inconclusive_*` is not proof of correct behavior. `reproduced_*` requires exact fixture evidence in the report. The initial focused-window identity and foreground process must both be true. Never grant permissions automatically or weaken the checks to get a pass.
 
 Even a pass here does not verify the actual switcher UI, keyboard release or performance. These require additional exact disposable fixture interaction and measurements.
+
+## Regression recorded on macOS 27 arm64
+
+The exact 8fb23cd7 hosted run 52797518177 confirmed the distinct live window B was focused, then closed B while A remained live. The second activation returned true and focused A instead (`reproduced_stale_window_false_success`). The candidate now verifies that the exact AX window is still present in the current process's live window list before any foreground action, rechecks after unminimizing or unhiding, and requires a window-specific operation as well as application activation. Repeat the same disposable fixture after rebuilding; only `pass_target_focus_and_stale_refusal` validates this specific regression. Other real UI paths, hidden/minimized applications, and screen compositing still require independent coverage.

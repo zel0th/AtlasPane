@@ -199,13 +199,36 @@ enum AX {
         return Self.info(app,window,[])
     }
     func activate(_ entry:WindowEntry)->Bool {
-        guard Self.trusted,let app=entry.app,!app.isTerminated,let w=entry.element else {return false}
-        if AX.bool(w,kAXMinimizedAttribute) { _ = AX.set(w,kAXMinimizedAttribute,kCFBooleanFalse) }
-        if app.isHidden {app.unhide()}
-        let ok=app.activate(options:[.activateIgnoringOtherApps])
-        let raise=AX.action(w,kAXRaiseAction)
-        _=AX.set(w,kAXMainAttribute,kCFBooleanTrue)
-        return ok || raise
+        // The catalog is only a snapshot. A process can remain alive after
+        // its selected window closes; activating the process alone would
+        // bring a different window forward and falsely report success.
+        guard Self.trusted,let app=entry.app,!app.isTerminated,let w=entry.element,
+              let liveApp=NSRunningApplication(processIdentifier:app.processIdentifier),
+              !liveApp.isTerminated,liveApp.isEqual(app),liveApp.launchDate==app.launchDate else{return false}
+        let ax=AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax,0.12)
+        AXUIElementSetMessagingTimeout(w,0.12)
+        func stillListed()->Bool {
+            guard !app.isTerminated,let windows=AX.get(ax,kAXWindowsAttribute) as? [AXUIElement] else{return false}
+            return windows.contains{CFEqual($0,w)}
+        }
+        // Fail closed on missing/unavailable AX window identity before any
+        // foreground side effect. Do not look up another window by title.
+        guard stillListed() else{return false}
+        if AX.bool(w,kAXMinimizedAttribute) {
+            guard AX.set(w,kAXMinimizedAttribute,kCFBooleanFalse),stillListed() else{return false}
+        }
+        if app.isHidden {
+            app.unhide()
+            guard stillListed() else{return false}
+        }
+        // Ask the exact window first. An accepted app activation with a
+        // rejected window action is not a successful window selection.
+        guard AX.set(w,kAXMainAttribute,kCFBooleanTrue) || AX.action(w,kAXRaiseAction) else{return false}
+        let activated=app.activate(options:[])
+        let raised=AX.action(w,kAXRaiseAction)
+        let madeMain=AX.set(w,kAXMainAttribute,kCFBooleanTrue)
+        return (activated || app.isActive) && (raised || madeMain)
     }
     func minimize(_ entry:WindowEntry)->Bool {
         guard Self.trusted,let w=entry.element else{return false}
