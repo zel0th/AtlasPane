@@ -32,6 +32,29 @@ final class CoreTests: XCTestCase {
         assertFrame(FractionFrame.from(original,in:left)?.frame(in:left), original)
         assertFrame(Geometry.clamp(original,to: main), CGRect(x:0,y:30,width:700,height:500))
     }
+    func testRepeatedSavedFrameRoundTripsDoNotGrow() {
+        let displays = [
+            (left, CGRect(x:-1100,y:0,width:700,height:500)),
+            (CGRect(x:-2048,y:-103,width:2039,height:997), CGRect(x:-1900,y:-55,width:1101,height:619)),
+            (CGRect(x:113,y:47,width:1373,height:859), CGRect(x:186,y:101,width:836,height:517))
+        ]
+        for (display, original) in displays {
+            var restored = original
+            for _ in 0..<20 {
+                guard let next = FractionFrame.from(restored,in:display)?.frame(in:display) else {
+                    return XCTFail("A valid saved frame could not be restored")
+                }
+                assertFrame(next, original)
+                restored = next
+            }
+        }
+    }
+    func testGenuineFractionalEdgesStillRoundOutward() {
+        let area = CGRect(x:-500,y:-300,width:1000,height:1000)
+        let fraction = FractionFrame(x:0.10025,y:0.20025,width:0.3005,height:0.4005)
+        assertFrame(fraction.frame(in:area), CGRect(x:-400,y:-100,width:301,height:401))
+        assertFrame(fraction.frame(in:area,gap:2), CGRect(x:-399,y:-99,width:299,height:399))
+    }
     func testScreenWithLargestIntersectionAndWrap() {
         XCTAssertEqual(Geometry.screenIndex(for:CGRect(x:-500,y:0,width:800,height:500),areas:[left,main]),0)
         XCTAssertEqual(Geometry.next(0,count:2,reverse:true),1)
