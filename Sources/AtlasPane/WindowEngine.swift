@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import ApplicationServices
 import ScreenCaptureKit
 import AtlasPaneCore
@@ -51,13 +52,13 @@ enum AX {
     }
     static func settable(_ e: AXUIElement,_ attr:String) -> Bool {
         var yes: DarwinBoolean=false
-        return AXUIElementIsAttributeSettable(e,attr as CFString,&yes)==.success && yes.boolValue
+        return AXUIElementIsAttributeSettable(e,attr as CFString,&yes) == .success && yes.boolValue
     }
     @discardableResult static func set(_ e: AXUIElement,_ attr:String,_ val:CFTypeRef) -> Bool {
-        AXUIElementSetAttributeValue(e,attr as CFString,val)==.success
+        AXUIElementSetAttributeValue(e,attr as CFString,val) == .success
     }
     @discardableResult static func action(_ e: AXUIElement,_ action:String) -> Bool {
-        AXUIElementPerformAction(e,action as CFString)==.success
+        AXUIElementPerformAction(e,action as CFString) == .success
     }
 }
 
@@ -184,7 +185,7 @@ enum AX {
             let ap=a.app.map{recency[$0.processIdentifier] ?? Int.max} ?? Int.max
             let bp=b.app.map{recency[$0.processIdentifier] ?? Int.max} ?? Int.max
             if ap != bp {return ap<bp}
-            return (a.appName+a.title).localizedStandardCompare(b.appName+b.title)==.orderedAscending
+            return (a.appName+a.title).localizedStandardCompare(b.appName+b.title) == .orderedAscending
         }
     }
     func focused()->WindowEntry? {

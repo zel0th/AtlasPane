@@ -1,10 +1,17 @@
 import Foundation
+import CoreGraphics
 import XCTest
 @testable import AtlasPaneCore
 
 final class CoreTests: XCTestCase {
     let left = CGRect(x: -1200, y: -80, width: 1200, height: 780)
     let main = CGRect(x: 0, y: 30, width: 1440, height: 870)
+    private func assertFrame(_ actual: CGRect?, _ expected: CGRect, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(actual?.origin.x, expected.origin.x, file: file, line: line)
+        XCTAssertEqual(actual?.origin.y, expected.origin.y, file: file, line: line)
+        XCTAssertEqual(actual?.size.width, expected.size.width, file: file, line: line)
+        XCTAssertEqual(actual?.size.height, expected.size.height, file: file, line: line)
+    }
     func testAllPlacementsInsideOffsetDisplay() {
         for p in Placement.grid {
             let frame = p.fraction?.frame(in: left, gap: 8)
@@ -12,8 +19,8 @@ final class CoreTests: XCTestCase {
         }
     }
     func testThirdsAndHalves() {
-        XCTAssertEqual(Placement.left.fraction?.frame(in: main), CGRect(x:0,y:30,width:720,height:870))
-        XCTAssertEqual(Placement.rightThird.fraction?.frame(in: main), CGRect(x:960,y:30,width:480,height:870))
+        assertFrame(Placement.left.fraction?.frame(in: main), CGRect(x:0,y:30,width:720,height:870))
+        assertFrame(Placement.rightThird.fraction?.frame(in: main), CGRect(x:960,y:30,width:480,height:870))
     }
     func testInvalidFractions() {
         for f in [FractionFrame(x:-1,y:0,width:1,height:1), .init(x:0,y:0,width:.nan,height:1), .init(x:0.4,y:0,width:1,height:1)] {
@@ -22,8 +29,8 @@ final class CoreTests: XCTestCase {
     }
     func testRoundTripAndClamp() {
         let original = CGRect(x: -1100, y: 0, width: 700, height: 500)
-        XCTAssertEqual(FractionFrame.from(original,in:left)?.frame(in:left), original)
-        XCTAssertEqual(Geometry.clamp(original,to: main), CGRect(x:0,y:30,width:700,height:500))
+        assertFrame(FractionFrame.from(original,in:left)?.frame(in:left), original)
+        assertFrame(Geometry.clamp(original,to: main), CGRect(x:0,y:30,width:700,height:500))
     }
     func testScreenWithLargestIntersectionAndWrap() {
         XCTAssertEqual(Geometry.screenIndex(for:CGRect(x:-500,y:0,width:800,height:500),areas:[left,main]),0)

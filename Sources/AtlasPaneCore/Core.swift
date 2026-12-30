@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 public struct FractionFrame: Codable, Equatable, Hashable {
     public let x, y, width, height: Double
@@ -153,7 +154,7 @@ public struct SavedLayout: Codable, Equatable, Identifiable {
 
 // Fail closed on stale public window-number matches. Window IDs alone do not
 // identify a process instance or guarantee the recorded bounds remain valid.
-public struct CaptureIdentity: Equatable {
+public struct CaptureIdentity {
     public let windowID: UInt32
     public let pid: Int32
     public let launchDate: Date

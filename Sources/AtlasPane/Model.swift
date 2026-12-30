@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import SwiftUI
 import AtlasPaneCore
 
@@ -143,7 +144,7 @@ extension Placement {
         let deny=excluded.split(separator:",").map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{!$0.isEmpty}
         return windows.filter{w in
             (showMinimized || (!w.minimized && !w.hidden)) &&
-            !deny.contains(where:{w.bundleID.caseInsensitiveCompare($0)==.orderedSame || w.appName.caseInsensitiveCompare($0)==.orderedSame}) &&
+            !deny.contains(where:{w.bundleID.caseInsensitiveCompare($0) == .orderedSame || w.appName.caseInsensitiveCompare($0) == .orderedSame}) &&
             Search.matches(query,fields:[w.title,w.appName,w.bundleID])
         }
     }
