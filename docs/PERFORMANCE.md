@@ -22,23 +22,19 @@ normal-user settings write in the fixture.
 Each process proceeds through startup, visible (first selected fixture row and
 synchronous AppKit layout/display), 20 visible exercises at 0.5 s cadence
 (query, selection, tabs), close with transient state/cache clear, reopen, close
-again and 20 s idle. The Python harness samples its own child PID only, using
+again and 65 s idle (requires at least 60 s sampled wall span). The Python harness samples its own child PID only, using
 `ps` once per 0.5 s, and collects phase markers using monotonic uptime, elapsed
-subprocess wall time, CPU percentage samples, and RSS KiB.
-It validates process exit, ordered phase completion, and minimum active/idle
-sample counts. It stops only its own child if a timeout occurs. There are no
+subprocess wall time, CPU percentage samples, cumulative process CPU time from macOS ps, and RSS KiB. A temporary C helper compiled against the host SDK calls proc_pid_rusage(RUSAGE_INFO_V4) only for the disposable child process and reports current physical footprint and lifetime high-water footprint in bytes. No app code invokes this API.
+It validates process exit, ordered phase completion, and minimum active samples and at least 60 seconds of actual sampled idle span per variant. It stops only its own child if a timeout occurs. There are no
 real thumbnails, real titles, desktop images, or app lists in measurement output; subprocess diagnostics may contain the disposable child process's identifier.
 
 Outputs in `dist/synthetic-performance/<case>/`: raw sample CSV, phase marks,
-summary JSON, subprocess log. A missing, failed, or incomplete run does not
-produce a successful benchmark. Preserve source SHA, OS, architecture, Xcode
+summary JSON, subprocess log. A missing, failed, or incomplete run does not produce a successful benchmark. The dedicated workflow builds a diagnostic-only binary from its exact successor source; it neither downloads nor replaces the previously verified 0.1.0 release candidate ZIP and uploads measurement artifacts only (including source SHA, environment and diagnostic ZIP hash). Preserve source SHA, OS, architecture, Xcode
 and package hash alongside results; repeat each variant on equivalent runners
 before asserting a statistically reliable improvement. The first selectable
 row timing is from executable main to layout/display, not a physical hotkey
 event or a compositor-pixel timestamp. The first `ps` sample might be after
-cold initialization; it is not an exact peak measurement. CPU percentages
-are sampled estimates (not precise per-phase CPU time); RSS includes shared
-pages and is not physical footprint. Samples immediately after a phase
+cold initialization; it is not an exact peak measurement. CPU percentages are sampled estimates; per-phase cumulative CPU-time delta divided by measured wall seconds × 100 expresses percentage of one logical core (and may exceed 100%). For idle, less than 60 seconds of CPU-counter coverage is explicitly unavailable, not extrapolated. RSS includes shared pages and is never labeled footprint. SDK helper failure or unavailable counters are explicitly marked unavailable; phase sampled physical peak and lifetime high-water mark are distinct, not interchangeable. Samples immediately after a phase
 transition may include preceding activity. A separate slow fixture and
 physical native input/capture benchmark are still required.
 
