@@ -1,0 +1,56 @@
+import Foundation
+import CoreGraphics
+
+public enum SwitcherStyle:String,CaseIterable,Codable,Hashable {
+    case thumbnails, icons, titles
+}
+
+// Layout only changes when the window catalog or selected style changes;
+// no display polling or per-thumbnail resizing.
+public enum SwitcherGrid {
+    public static func columns(count:Int,width:CGFloat,style:SwitcherStyle)->Int {
+        guard style != .titles else{return 1}
+        let ideal:CGFloat = style == .icons ? 106:260
+        let finiteWidth=width.isFinite ? max(0,min(width,100_000)):0
+        let capacity=max(1,Int(max(0,finiteWidth-24)/ideal))
+        return min(max(1,count),min(style == .icons ? 9:5,capacity))
+    }
+    public static func panelSize(count:Int,available:CGSize,style:SwitcherStyle)->CGSize {
+        let n=max(1,count)
+        let maxWidth=available.width.isFinite ? max(1,available.width-48):1
+        let maxHeight=available.height.isFinite ? max(1,available.height-48):1
+        let ideal:CGFloat=style == .icons ? 106:260
+        let cols=columns(count:n,width:maxWidth,style:style)
+        let rows=(n-1)/cols+1
+        let width:CGFloat=style == .titles ? 560:max(340,CGFloat(cols)*ideal+24)
+        let row:CGFloat=style == .icons ? 116:(style == .titles ? 44:184)
+        return CGSize(width:min(maxWidth,width),height:min(maxHeight,min(CGFloat(rows),style == .titles ? 9:3)*row+52))
+    }
+}
+
+public struct LauncherItem:Identifiable,Equatable {
+    public let app:AppEntry?
+    public let folder:String?
+    public let members:[AppEntry]
+    public var id:String {
+        if let app{return "app:"+app.id}
+        return "folder:"+(folder ?? "")
+    }
+    public static func group(entries:[AppEntry],folderByID:[String:String],groupFolders:Bool)->[LauncherItem] {
+        if !groupFolders{return entries.map{LauncherItem(app:$0,folder:nil,members:[])}}
+        var grouped:[String:[AppEntry]]=[:]
+        for app in entries {
+            if let folder=folderByID[app.id],!folder.isEmpty{grouped[folder,default:[]].append(app)}
+        }
+        var seen=Set<String>()
+        return entries.compactMap{app in
+            guard let folder=folderByID[app.id],let members=grouped[folder] else{return LauncherItem(app:app,folder:nil,members:[])}
+            guard seen.insert(folder).inserted else{return nil}
+            return LauncherItem(app:nil,folder:folder,members:members)
+        }
+    }
+    public static func pageCount(total:Int,columns:Int,rows:Int)->Int {
+        let capacity=max(1,min(10,max(1,columns))*min(8,max(1,rows)))
+        return total<=0 ? 1:(total-1)/capacity+1
+    }
+}

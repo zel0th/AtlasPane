@@ -1,0 +1,16 @@
+# Interface redesign — staged development
+
+The app remains one native Swift/AppKit/SwiftUI executable. The design has three separate entry points, not a single management dashboard. No proprietary assets, user screenshots, account data, private APIs, or security bypasses are included.
+
+## First staged implementation (unverified)
+- Borderless floating switcher with window title above preview, keyboard/mouse selection, adaptive compact panel, icons and title modes. Existing capture consent and bounded request queue remain.
+- Separate application launcher defaults to the usable display area, preserving system Dock and menu bar behavior. 7 by 5 configurable grid, folder composites, search, folder navigation, hidden-app search, scrolling/paging, hide names, context actions and drag reordering/assignment. Window mode available.
+- System status-item quick placement submenu uses the existing guarded window engine. Layout editor and existing settings remain available.
+- Real synthetic screenshot harness now renders the separate surfaces, with fake folder groupings and no screen recording or workspace data. Pure grid, grouping and page-count tests added.
+
+## Remaining implementation / test gates
+- Verify native compilation, genuine screenshots in both languages and light/dark, keyboard release and multirow selection with real disposable windows, actual activation target, no panel-focus leaks, low CPU/memory, screenshot content/geometry. Make the switcher use its own searchable mode and configurable sizes, filters, sorting/grouping, screen selection and shortcut recorder. Verify permission-off behavior.
+- Finish unified native settings sidebar, fuller placement menu with shortcut labels, real Snap preview/custom zones/panel and settings for gaps, maximize, display, layout and adjacent adjustments. Implement safe public-API behaviors for stash/pin/throw/stacked where feasible; do not pretend unsupported operations work.
+- Finish launcher source folders, width/screen preferences, free arrangement, wallpaper/glass and blur, Dock visibility choices without rewriting system preferences, safe hotkeys/hot corners, page resume, validated organizer export/import, safe legacy layout import where public support exists. Verify actual blank-area dismissal and gesture feasibility. No use of private APIs or changing global user settings.
+- Cap cached icons at a measured cost; verify high-resolution Retina rendering and test launcher with hundreds of synthetic apps. Avoid background polling and repeated scans.
+- Do not release until exact candidate native tests, disposable interactive checks and review pass. Feature parity is not claimed.

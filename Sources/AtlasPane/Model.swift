@@ -64,12 +64,20 @@ extension Placement {
     @Published var alternateKeys=false{didSet{saveSettings();settingsChanged?()}}
     @Published var holdToSwitch=true{didSet{saveSettings()}}
     @Published var gap:Double=8{didSet{saveSettings();drag.gap=gap}}
+    @Published var switcherStyle:SwitcherStyle = .thumbnails{didSet{saveSettings()}}
+    @Published var launcherFullscreen=true{didSet{saveSettings()}}
+    @Published var launcherPaged=false{didSet{saveSettings()}}
+    @Published var launcherRows=5{didSet{saveSettings()}}
+    @Published var launcherHideNames=false{didSet{saveSettings()}}
+    @Published var launcherSearchHidden=true{didSet{saveSettings()}}
+    @Published var launcherDismissBlank=true{didSet{saveSettings()}}
     @Published var columns=7{didSet{saveSettings()}}
     @Published var shortcutConflicts=0
     @Published var customX:Double=0.1
     @Published var customY:Double=0.1
     @Published var customW:Double=0.8
     @Published var customH:Double=0.8
+    var navigate:((Page)->Void)?
     var settingsChanged:(()->Void)?
     var dismiss:(()->Void)?
     var dismissAfterActivation:(()->Void)?
@@ -106,6 +114,7 @@ extension Placement {
                 .init(app:nil,element:nil,appName:"Folio",bundleID:"demo.folio",title:L("Reading library","Библиотека"),frame:.init(x:0,y:0,width:800,height:600)),
                 .init(app:nil,element:nil,appName:"Terminal",bundleID:"com.apple.Terminal",title:"~/Projects",frame:.init(x:0,y:0,width:640,height:480)),
                 .init(app:nil,element:nil,appName:"Finder",bundleID:"com.apple.finder",title:L("Documents","Документы"),frame:nil,minimized:true)]
+            self.organizer.folders=["fixture:calendar":L("Office","Офис"),"fixture:notes":L("Office","Офис"),"fixture:mail":L("Office","Офис"),"fixture:photos":L("Media","Медиа"),"fixture:music":L("Media","Медиа"),"fixture:maps":L("Media","Медиа")]
             self.selected=windows.first?.id
             for (i,w) in windows.enumerated() { thumbnails[w.id]=Self.examplePreview(index:i,title:w.title) }
             return
@@ -120,6 +129,13 @@ extension Placement {
         gap=min(max(store.object(forKey:"gap") as? Double ?? 8,0),40)
         columns=min(max(store.object(forKey:"columns") as? Int ?? 7,4),10)
         excluded=store.string(forKey:"excluded") ?? ""
+        switcherStyle=SwitcherStyle(rawValue:store.string(forKey:"switcherStyle") ?? "") ?? .thumbnails
+        launcherFullscreen=store.object(forKey:"launcherFullscreen") as? Bool ?? true
+        launcherPaged=store.bool(forKey:"launcherPaged")
+        launcherRows=min(max(store.object(forKey:"launcherRows") as? Int ?? 5,3),8)
+        launcherHideNames=store.bool(forKey:"launcherHideNames")
+        launcherSearchHidden=store.object(forKey:"launcherSearchHidden") as? Bool ?? true
+        launcherDismissBlank=store.object(forKey:"launcherDismissBlank") as? Bool ?? true
         compact=store.bool(forKey:"compact")
         showMinimized=store.object(forKey:"showMinimized") as? Bool ?? true
         refreshPermissions()
@@ -135,6 +151,10 @@ extension Placement {
         store.set(captureEnabled,forKey:"capture");store.set(dragEnabled,forKey:"drag")
         store.set(keysEnabled,forKey:"keys");store.set(alternateKeys,forKey:"alternateKeys")
         store.set(holdToSwitch,forKey:"holdToSwitch");store.set(gap,forKey:"gap");store.set(columns,forKey:"columns")
+        store.set(switcherStyle.rawValue,forKey:"switcherStyle")
+        store.set(launcherFullscreen,forKey:"launcherFullscreen");store.set(launcherPaged,forKey:"launcherPaged")
+        store.set(launcherRows,forKey:"launcherRows");store.set(launcherHideNames,forKey:"launcherHideNames")
+        store.set(launcherSearchHidden,forKey:"launcherSearchHidden");store.set(launcherDismissBlank,forKey:"launcherDismissBlank")
         store.set(excluded,forKey:"excluded");store.set(compact,forKey:"compact");store.set(showMinimized,forKey:"showMinimized")
     }
     func refreshPermissions(){if !fixture {trusted=WindowEngine.trusted;screenGranted=CGPreflightScreenCaptureAccess()}}
@@ -149,8 +169,13 @@ extension Placement {
         }
     }
     var appEntries:[AppEntry]{organizer.entries(apps,query:query,folder:selectedFolder,showHidden:showHidden)}
+    var launchItems:[LauncherItem] {
+        let entries=organizer.entries(apps,query:query,folder:query.isEmpty ? selectedFolder:nil,showHidden:showHidden || (!query.isEmpty && launcherSearchHidden))
+        return LauncherItem.group(entries:entries,folderByID:organizer.folders,groupFolders:query.isEmpty && selectedFolder==nil)
+    }
     var folderNames:[String]{Array(Set(organizer.folders.values)).sorted()}
     func show(_ p:Page,hotkey:Bool=false,reverse:Bool=false){
+        if p != .windows && page == .windows {capture.stop();thumbnails.removeAll()}
         visible=true
         generation+=1
         page=p;query="";message="";refreshPermissions()
@@ -209,7 +234,7 @@ extension Placement {
     func syncCapture(){
         guard !fixture else{return}
         capture.stop();thumbnails.removeAll()
-        guard visible,page == .windows,captureEnabled,screenGranted else{return}
+        guard visible,page == .windows,switcherStyle == .thumbnails,captureEnabled,screenGranted else{return}
         let token=generation
         capture.start(filtered){[weak self] id,image in
             guard let self,self.visible,self.generation==token,self.page == .windows else{return}

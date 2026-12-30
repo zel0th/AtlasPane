@@ -66,7 +66,7 @@ struct Dashboard:View {
             Spacer()
             HStack(spacing:5){
                 ForEach(Page.allCases){p in
-                    Button{model.page=p}label:{
+                    Button{if let navigate=model.navigate {navigate(p)} else {model.page=p}}label:{
                         Label(p.name,systemImage:p.icon).font(.system(size:13,weight:.medium))
                             .padding(.horizontal,11).padding(.vertical,9)
                             .background(model.page==p ? Color.accentColor.opacity(0.16):Color.clear,in:RoundedRectangle(cornerRadius:10))
@@ -332,6 +332,24 @@ struct Dashboard:View {
                         Toggle(L("Drag titlebar near display edges to snap (experimental)","Привязка за заголовок у края экрана (экспериментально)"),isOn:$model.dragEnabled)
                         if model.shortcutConflicts>0{Text(L("Unavailable shortcut registrations: ","Недоступных сочетаний: ")+"\(model.shortcutConflicts)").foregroundStyle(.orange).font(.caption)}
                         Text("⌃⌥Space — "+L("Apps","Приложения")+"   ⌃⌥L — "+L("Arrange","Раскладка")+"\n⌃⌥← → ↑ ↓ — "+L("Halves","Половины")+"   ⌃⌥Return — "+L("Maximize","Развернуть")+"\n⌃⌥Delete — "+L("Restore","Восстановить")+"   ⌘⌃⌥← → — "+L("Displays","Экраны")).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    }.padding(6)
+                }
+                GroupBox(L("Window switcher","Переключатель окон")){
+                    VStack(alignment:.leading,spacing:9){
+                        Picker(L("Style","Оформление"),selection:$model.switcherStyle){
+                            ForEach(SwitcherStyle.allCases,id:\.self){style in Text(style.label).tag(style)}
+                        }.pickerStyle(.segmented)
+                    }.padding(6)
+                }
+                GroupBox(L("App launcher","Меню приложений")){
+                    VStack(alignment:.leading,spacing:9){
+                        Toggle(L("Full screen","Полноэкранный режим"),isOn:$model.launcherFullscreen)
+                        Toggle(L("Page by page instead of scrolling","Постраничный просмотр вместо прокрутки"),isOn:$model.launcherPaged)
+                        Stepper(L("Columns","Столбцы")+": \(model.columns)",value:$model.columns,in:4...10)
+                        Stepper(L("Rows","Строки")+": \(model.launcherRows)",value:$model.launcherRows,in:3...8)
+                        Toggle(L("Hide app names","Скрыть названия приложений"),isOn:$model.launcherHideNames)
+                        Toggle(L("Find hidden apps in search","Показывать скрытые приложения в поиске"),isOn:$model.launcherSearchHidden)
+                        Toggle(L("Close when blank area is clicked","Закрывать при нажатии на пустую область"),isOn:$model.launcherDismissBlank)
                     }.padding(6)
                 }
                 GroupBox(L("Switcher filters","Фильтры переключателя")){

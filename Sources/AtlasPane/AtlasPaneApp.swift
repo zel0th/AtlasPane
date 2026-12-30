@@ -11,6 +11,8 @@ private final class WorkspacePanel:NSPanel {
 @MainActor final class AtlasController:NSObject,NSApplicationDelegate,NSWindowDelegate{
     private var status:NSStatusItem?
     private var panel:WorkspacePanel?
+    private var surface:Page?
+    private var display:NSScreen?
     private var keys:HotKeys?
     private var local:Any?
     private var globalFlags:Any?
@@ -26,6 +28,7 @@ private final class WorkspacePanel:NSPanel {
         if fixture{
             NSApp.setActivationPolicy(.regular)
             guard let qaPath else{NSApp.terminate(nil);return}
+            model.navigate={[weak self] page in self?.show(page)}
             show(.windows)
             renderFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true))
             return
@@ -37,19 +40,29 @@ private final class WorkspacePanel:NSPanel {
         status?.button?.toolTip="AtlasPane"
         let menu=NSMenu()
         add(menu,L("Windows","Окна"),#selector(windows))
-        add(menu,L("Arrange windows","Расположить окна"),#selector(layout))
+        add(menu,L("Arrange windows…","Раскладки окон…"),#selector(layout))
+        let placements=NSMenu()
+        for p in Placement.allCases {
+            let item=NSMenuItem(title:p.text,action:#selector(placeFromMenu(_:)),keyEquivalent:"")
+            item.target=self;item.representedObject=p.rawValue
+            item.image=NSImage(systemSymbolName:p.menuSymbol,accessibilityDescription:nil)
+            placements.addItem(item)
+        }
+        let quick=NSMenuItem(title:L("Quick placement","Быстрое размещение"),action:nil,keyEquivalent:"");quick.submenu=placements;menu.addItem(quick)
         add(menu,L("App launcher","Лаунчер приложений"),#selector(launcher))
         menu.addItem(.separator())
         add(menu,L("Settings…","Настройки…"),#selector(settings))
         menu.addItem(.separator())
         add(menu,L("Quit AtlasPane","Выйти из AtlasPane"),#selector(quit))
         status?.menu=menu
+        model.navigate={[weak self] page in self?.show(page)}
         model.settingsChanged={[weak self] in self?.registerKeys()}
         model.dismiss={[weak self] in self?.hide()}
         model.dismissAfterActivation={[weak self] in self?.hide(restorePrevious:false)}
         model.windowReady={[weak self] in
-            guard let self,self.commitPending else{return}
-            self.commitPending=false;self.model.focusSelection()
+            guard let self else{return}
+            if self.isShowing && self.model.page == .windows {self.resizePanel()}
+            if self.commitPending {self.commitPending=false;self.model.focusSelection()}
         }
         registerKeys()
         // Keep launch quiet. One explicit first-run panel; no automatic permission prompt.
@@ -81,35 +94,64 @@ private final class WorkspacePanel:NSPanel {
             if let p=command.placement{model.move(p,fromHotkey:true)}
         }
     }
+    @objc private func placeFromMenu(_ sender:NSMenuItem){
+        guard let raw=sender.representedObject as? String,let placement=Placement(rawValue:raw) else{return}
+        model.move(placement,fromHotkey:true)
+    }
     @objc private func windows(){show(.windows)}
     @objc private func layout(){show(.layout)}
     @objc private func launcher(){show(.launcher)}
     @objc private func settings(){show(.settings)}
     @objc private func quit(){NSApp.terminate(nil)}
 
-    private func makePanel()->WorkspacePanel{
+    private func makePanel(_ page:Page)->WorkspacePanel{
+        let transient=page == .windows || page == .launcher
         let p=WorkspacePanel(contentRect:NSRect(x:0,y:0,width:980,height:640),
-                             styleMask:[.titled,.closable,.resizable,.fullSizeContentView],
+                             styleMask:transient ? [.borderless]:[.titled,.closable,.resizable,.fullSizeContentView],
                              backing:.buffered,defer:false)
         p.title="AtlasPane";p.titleVisibility = .hidden;p.titlebarAppearsTransparent=true
         p.isReleasedWhenClosed=false;p.hidesOnDeactivate=false;p.isFloatingPanel=true
         p.level = .floating
         p.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary]
-        p.minSize=NSSize(width:680,height:480)
+        p.isOpaque = !transient;p.backgroundColor=transient ? .clear:.windowBackgroundColor
+        p.hasShadow=true
+        p.minSize=transient ? NSSize(width:1,height:1):NSSize(width:660,height:450)
         p.delegate=self
-        p.contentViewController=NSHostingController(rootView:Dashboard(model:model))
+        let root:AnyView
+        switch page {
+        case .windows:root=AnyView(WindowSwitchSurface(model:model))
+        case .launcher:root=AnyView(AppLaunchSurface(model:model))
+        default:root=AnyView(Dashboard(model:model))
+        }
+        p.contentViewController=NSHostingController(rootView:root)
         return p
+    }
+    private func resizePanel(){
+        guard let panel,let display else{return}
+        let visible=display.visibleFrame
+        if model.page == .launcher && model.launcherFullscreen{
+            panel.setFrame(visible,display:true);return
+        }
+        let size:NSSize
+        if model.page == .windows {
+            size=SwitcherGrid.panelSize(count:model.filtered.count,available:visible.size,style:model.switcherStyle)
+        } else if model.page == .launcher {
+            size=NSSize(width:min(1100,visible.width-32),height:min(740,visible.height-32))
+        } else {
+            size=NSSize(width:min(980,visible.width-32),height:min(640,visible.height-32))
+        }
+        panel.setFrame(NSRect(x:visible.midX-size.width/2,y:visible.midY-size.height/2,width:size.width,height:size.height),display:true)
     }
     private func show(_ page:Page,hotkey:Bool=false,reverse:Bool=false){
         if !hotkey{heldSwitch=false;commitPending=false}
-        if panel==nil{panel=makePanel()}
-        guard let panel else{return}
-        let display=NSScreen.screens.first(where:{$0.frame.contains(NSEvent.mouseLocation)}) ?? NSScreen.main ?? NSScreen.screens.first
-        if let visible=display?.visibleFrame{
-            let width=min(980,visible.width-32),height=min(640,visible.height-32)
-            panel.setFrame(NSRect(x:visible.midX-width/2,y:visible.midY-height/2,width:width,height:height),display:true)
+        if surface != page || panel==nil {
+            panel?.orderOut(nil);panel?.delegate=nil
+            panel=makePanel(page);surface=page
         }
+        guard let panel else{return}
+        display=NSScreen.screens.first(where:{$0.frame.contains(NSEvent.mouseLocation)}) ?? NSScreen.main ?? NSScreen.screens.first
         model.show(page,hotkey:hotkey,reverse:reverse);isShowing=true
+        resizePanel()
         NSApp.activate(ignoringOtherApps:true);panel.makeKeyAndOrderFront(nil)
         if !fixture{installPanelMonitors()}
     }
@@ -126,7 +168,7 @@ private final class WorkspacePanel:NSPanel {
                 case kVK_Escape:self.hide();return nil
                 case kVK_Return,kVK_ANSI_KeypadEnter:
                     if self.model.page == .windows{self.model.focusSelection();return nil}
-                    if self.model.page == .launcher,let app=self.model.appEntries.first,!self.model.query.isEmpty{self.model.open(app);return nil}
+                    if self.model.page == .launcher,let app=self.model.launchItems.compactMap({$0.app}).first,!self.model.query.isEmpty{self.model.open(app);return nil}
                 case kVK_LeftArrow,kVK_UpArrow:
                     if self.model.page == .windows && self.model.query.isEmpty{self.model.cycle(-1);return nil}
                 case kVK_RightArrow,kVK_DownArrow:
@@ -164,14 +206,14 @@ private final class WorkspacePanel:NSPanel {
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool)->Bool{show(.launcher);return true}
     func applicationWillTerminate(_ notification:Notification){keys?.stop();removeMonitors();model.capture.stop();model.drag.stop()}
     private func renderFixture(to folder:URL){
-        guard let panel,let view=panel.contentView else{exit(2)}
         do{try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)}catch{exit(2)}
         var ok=true
         let pages:[Page]=[.windows,.layout,.launcher,.settings]
         func render(_ index:Int){
             if index==pages.count{print(ok ? "Synthetic dashboard renders: PASS":"Synthetic dashboard renders: FAIL");exit(ok ? 0:3)}
-            model.page=pages[index]
+            show(pages[index])
             DispatchQueue.main.asyncAfter(deadline:.now()+0.65){
+                guard let panel=self.panel,let view=panel.contentView else{ok=false;render(index+1);return}
                 panel.displayIfNeeded();view.layoutSubtreeIfNeeded();view.displayIfNeeded()
                 let bounds=view.bounds
                 if let rep=view.bitmapImageRepForCachingDisplay(in:bounds){

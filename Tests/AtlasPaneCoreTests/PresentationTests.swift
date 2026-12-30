@@ -1,0 +1,37 @@
+import XCTest
+import CoreGraphics
+@testable import AtlasPaneCore
+
+final class PresentationTests:XCTestCase {
+    func testWindowSwitcherIsBoundedByUsableDisplay(){
+        for n in [0,1,3,5,50,1000] {
+            for style in SwitcherStyle.allCases {
+                for display in [CGSize(width:1024,height:712),CGSize(width:1710,height:1072),CGSize(width:320,height:240)] {
+                    let p=SwitcherGrid.panelSize(count:n,available:display,style:style)
+                    XCTAssertGreaterThan(p.width,0);XCTAssertGreaterThan(p.height,0)
+                    XCTAssertLessThanOrEqual(p.width,display.width)
+                    XCTAssertLessThanOrEqual(p.height,display.height)
+                    XCTAssertGreaterThanOrEqual(SwitcherGrid.columns(count:n,width:p.width,style:style),1)
+                }
+            }
+        }
+        XCTAssertEqual(SwitcherGrid.columns(count:5,width:1400,style:.titles),1)
+        XCTAssertLessThan(SwitcherGrid.panelSize(count:2,available:CGSize(width:1710,height:1072),style:.thumbnails).width,980)
+    }
+    func testGroupingDoesNotDuplicateOrReorderFolderMembers(){
+        let a=AppEntry(path:"a",name:"A",bundleID:"a"),b=AppEntry(path:"b",name:"B",bundleID:"b")
+        let c=AppEntry(path:"c",name:"C",bundleID:"c"),d=AppEntry(path:"d",name:"D",bundleID:"d")
+        let result=LauncherItem.group(entries:[a,b,c,d],folderByID:["a":"Work","c":"Work"],groupFolders:true)
+        XCTAssertEqual(result.map(\.id),["folder:Work","app:b","app:d"])
+        XCTAssertEqual(result[0].members,[a,c])
+        let search=LauncherItem.group(entries:[a,c],folderByID:["a":"Work","c":"Work"],groupFolders:false)
+        XCTAssertEqual(search.map(\.id),["app:a","app:c"])
+    }
+    func testPagination(){
+        XCTAssertEqual(LauncherItem.pageCount(total:0,columns:7,rows:5),1)
+        XCTAssertEqual(LauncherItem.pageCount(total:35,columns:7,rows:5),1)
+        XCTAssertEqual(LauncherItem.pageCount(total:36,columns:7,rows:5),2)
+        XCTAssertEqual(LauncherItem.pageCount(total:70,columns:7,rows:5),2)
+        XCTAssertEqual(LauncherItem.pageCount(total:2,columns:0,rows:0),2)
+    }
+}
