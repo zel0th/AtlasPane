@@ -12,11 +12,11 @@ jobs:
   diagnostic:
     runs-on: xcode-27
     timeout-minutes: 25
-    env:
-      RUNNER_ENVIRONMENT: ${{ runner.environment }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - name: Verify hosted Apple Silicon and record exact diagnostic source
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(uname -m)" = arm64
@@ -38,6 +38,8 @@ jobs:
           mv dist/AtlasPane-0.1.0-macOS-arm64.zip dist/diagnostic-only-AtlasPane.zip
           shasum -a 256 dist/diagnostic-only-AtlasPane.zip | tee dist/diagnostic-provenance/diagnostic-zip-SHA256SUMS
       - name: Run all four synthetic packaged-app processes serially
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/synthetic_performance.py
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always()
