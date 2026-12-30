@@ -19,15 +19,20 @@ private final class WorkspacePanel:NSPanel {
     private var isShowing=false
     private let fixture:Bool
     private let qaPath:String?
+    private let profileCase:String?
+    private let profileStart:TimeInterval
     private lazy var model=AtlasModel(fixture:fixture)
-    init(fixture:Bool,qaPath:String?){self.fixture=fixture;self.qaPath=qaPath;super.init()}
+    init(fixture:Bool,qaPath:String?,profileCase:String?=nil,profileStart:TimeInterval=0){
+        self.fixture=fixture;self.qaPath=qaPath;self.profileCase=profileCase;self.profileStart=profileStart;super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification:Notification){
         if fixture{
             NSApp.setActivationPolicy(.regular)
             guard let qaPath else{NSApp.terminate(nil);return}
-            show(.windows)
-            renderFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true))
+            let folder=URL(fileURLWithPath:qaPath,isDirectory:true)
+            if let profileCase { runProfileFixture(to:folder,variation:profileCase) }
+            else { show(.windows); renderFixture(to:folder) }
             return
         }
         NSApp.setActivationPolicy(.accessory)
@@ -163,6 +168,55 @@ private final class WorkspacePanel:NSPanel {
     func windowWillClose(_ notification:Notification){hide()}
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool)->Bool{show(.launcher);return true}
     func applicationWillTerminate(_ notification:Notification){keys?.stop();removeMonitors();model.capture.stop();model.drag.stop()}
+    // This branch is enabled only by the isolated synthetic QA entry point.
+    // No AX, CG window enumeration, global hotkeys or real screen captures.
+    private func runProfileFixture(to folder:URL,variation:String){
+        guard fixture else{exit(2)}
+        let count=variation.hasPrefix("large") ? 96:4
+        let previews=variation.hasSuffix("previews")
+        do{try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)}catch{exit(2)}
+        func mark(_ phase:String){
+            let ms=(ProcessInfo.processInfo.systemUptime-profileStart)*1000
+            do{try Data("\(ms)\n".utf8).write(to:folder.appendingPathComponent(phase+".ms"),options:.atomic)}catch{exit(2)}
+        }
+        func display(){
+            panel?.displayIfNeeded();panel?.contentView?.layoutSubtreeIfNeeded();panel?.contentView?.displayIfNeeded()
+        }
+        mark("startup")
+        model.populateProfileFixture(count:count,previews:previews)
+        show(.windows)
+        display()
+        guard model.selected != nil,model.filtered.count==count,model.thumbnails.count==(previews ? min(count,16):0) else{exit(4)}
+        mark("visible")
+        func exercise(_ index:Int){
+            if index==20{
+                hide(restorePrevious:false);model.clearProfileFixture()
+                mark("closed")
+                DispatchQueue.main.asyncAfter(deadline:.now()+2){
+                    self.model.populateProfileFixture(count:count,previews:previews)
+                    self.show(.windows);display()
+                    guard self.model.selected != nil,self.model.filtered.count==count else{exit(4)}
+                    mark("reopen")
+                    DispatchQueue.main.asyncAfter(deadline:.now()+2){
+                        self.hide(restorePrevious:false);self.model.clearProfileFixture()
+                        mark("idle")
+                        DispatchQueue.main.asyncAfter(deadline:.now()+20){mark("done");exit(0)}
+                    }
+                }
+                return
+            }
+            switch index%5 {
+            case 0:model.page = .windows;model.query="";model.cycle(1)
+            case 1:model.query="Fixture 1";model.cycle(1)
+            case 2:model.page = .layout
+            case 3:model.page = .launcher;model.query=""
+            default:model.page = .settings
+            }
+            display()
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){exercise(index+1)}
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+2){mark("active");exercise(0)}
+    }
     private func renderFixture(to folder:URL){
         guard let panel,let view=panel.contentView else{exit(2)}
         do{try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)}catch{exit(2)}
@@ -192,8 +246,13 @@ private final class WorkspacePanel:NSPanel {
         let fixture=ProcessInfo.processInfo.environment["ATLAS_QA_FIXTURE"]=="1"
         let output=args.firstIndex(of:"--qa-dir").flatMap{args.indices.contains($0+1) ? args[$0+1]:nil}
         if fixture && output==nil{exit(2)}
+        let profile=args.firstIndex(of:"--qa-profile-case").flatMap{args.indices.contains($0+1) ? args[$0+1]:nil}
+        if args.contains("--qa-profile-case") {
+            guard fixture,let profile,["small-icons","small-previews","large-icons","large-previews"].contains(profile) else{exit(2)}
+        }
+        let start=ProcessInfo.processInfo.systemUptime
         let app=NSApplication.shared
-        let delegate=AtlasController(fixture:fixture,qaPath:output)
+        let delegate=AtlasController(fixture:fixture,qaPath:output,profileCase:profile,profileStart:start)
         app.delegate=delegate;withExtendedLifetime(delegate){app.run()}
     }
 }
