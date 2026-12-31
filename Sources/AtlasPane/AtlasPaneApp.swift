@@ -44,6 +44,14 @@ private final class WorkspacePanel:NSPanel {
     private var commitPending=false
     private var isShowing=false
     private var launcherCoverActive=false
+    private enum LauncherPhase {case closed,opening,visible,closing}
+    private var launcherPhase:LauncherPhase = .closed
+    private var launcherSelectedDisplayID:UInt32?
+    private var launcherOpenGeneration:UInt64=0
+    private var launcherOpenDeadline:TimeInterval=0
+    private var launcherOpenRetryPending=false
+    private var launcherGeometryCheckPending=false
+    private var launcherOpenStableFrame:(display:NSRect,target:NSRect)?
     private let fixture:Bool
 #if ATLAS_LAUNCHER_QA
     private var qaLauncherTrace:[[String:Any]]=[]
@@ -282,7 +290,13 @@ private final class WorkspacePanel:NSPanel {
 #if ATLAS_LAUNCHER_QA
         guard fixture,ProcessInfo.processInfo.environment["ATLAS_LAUNCHER_QA"]=="1",qaLauncherTrace.count<64 else{return}
         var item:[String:Any]=["event":event,"active":NSApp.isActive,"showing":isShowing,
-                              "launcher":model.page == .launcher,"scopeActive":launcherCoverActive]
+                              "launcher":model.page == .launcher,"scopeActive":launcherCoverActive,
+                              "phase":String(describing:launcherPhase),
+                              "frameScopePresent":panel?.launcherFrameScope != nil]
+        if let id=launcherSelectedDisplayID{item["selectedDisplayID"]=id}
+        if let scope=panel?.launcherFrameScope{
+            item["targetFrame"]=[scope.target.minX,scope.target.minY,scope.target.width,scope.target.height]
+        }
         if let panel{
             item["key"]=panel.isKeyWindow;item["visible"]=panel.isVisible;item["level"]=panel.level.rawValue
             let f=panel.frame;item["frame"]=[f.minX,f.minY,f.width,f.height]
@@ -290,23 +304,81 @@ private final class WorkspacePanel:NSPanel {
         qaLauncherTrace.append(item)
 #endif
     }
-    private func applyLauncherCoverIfActive(){
-        // Never order a raised panel over another active application.
-        guard isShowing,model.page == .launcher,model.launcherFullscreen,
-              let panel,panel.isVisible,panel.isKeyWindow,NSApp.isActive,
-              let scope=panel.launcherFrameScope,
-              NSScreen.screens.contains(where:{displayNumber($0)==scope.displayID && $0.frame==scope.displayFrame}) else{return}
+    private var launcherOpening:Bool{launcherPhase == .opening}
+    private func startLauncherOpening(on screen:NSScreen?){
+        launcherOpenGeneration &+= 1
+        launcherOpenRetryPending=false;launcherGeometryCheckPending=false;launcherOpenStableFrame=nil
+        launcherSelectedDisplayID=screen.flatMap{displayNumber($0)}
+        launcherOpenDeadline=ProcessInfo.processInfo.systemUptime+2
+        launcherPhase = .opening
+        traceLauncher("opening_started")
+    }
+    private func scheduleLauncherOpening(){
+        guard launcherOpening,!launcherOpenRetryPending else{return}
+        let generation=launcherOpenGeneration
+        launcherOpenRetryPending=true
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.06){[weak self] in
+            guard let self,self.launcherOpenGeneration==generation,self.launcherOpening else{return}
+            self.launcherOpenRetryPending=false
+            self.advanceLauncherOpening()
+        }
+    }
+    private func advanceLauncherOpening(){
+        guard launcherOpening,isShowing,model.page == .launcher,model.launcherFullscreen,
+              let panel else{return}
+        guard ProcessInfo.processInfo.systemUptime<launcherOpenDeadline else{
+            traceLauncher("opening_timeout");hide(restorePrevious:false);return
+        }
+        // Activation can change work-area geometry and send screen notifications
+        // before makeKey takes effect. Never elevate or dismiss on that transient.
+        guard NSApp.isActive,panel.isVisible else{
+            launcherOpenStableFrame=nil;scheduleLauncherOpening();return
+        }
+        if !panel.isKeyWindow{
+            launcherOpenStableFrame=nil
+            panel.makeKeyAndOrderFront(nil)
+            scheduleLauncherOpening();return
+        }
+        guard let id=launcherSelectedDisplayID,
+              let current=NSScreen.screens.first(where:{displayNumber($0)==id}) else{
+            launcherOpenStableFrame=nil;scheduleLauncherOpening();return
+        }
+        let target=model.launcherDisplayArea.frame(display:current.frame,visible:current.visibleFrame,coverMenuBar:true)
+        guard !target.isEmpty,current.frame.contains(target) else{
+            launcherOpenStableFrame=nil;scheduleLauncherOpening();return
+        }
+        // Require two consecutive active/key observations of the same selected
+        // display/work area. No retargeting to a different display.
+        guard let stable=launcherOpenStableFrame,stable.display==current.frame,stable.target==target else{
+            launcherOpenStableFrame=(current.frame,target);scheduleLauncherOpening();return
+        }
+        display=current
+        model.launcherTopInset=current.safeAreaInsets.top
+        let sizeChanged=panel.frame.size != target.size
+        panel.launcherFrameScope=(id,current.frame,target)
         panel.isFloatingPanel=false
-        if panel.frame != scope.target{panel.setFrame(scope.target,display:true)}
-        guard panel.frame==scope.target else{traceLauncher("cover_frame_rejected");return}
+        if panel.frame != target{panel.setFrame(target,display:true)}
+        guard panel.frame==target,NSApp.isActive,panel.isVisible,panel.isKeyWindow else{
+            traceLauncher("cover_frame_rejected");scheduleLauncherOpening();return
+        }
         if panel.level != launcherCoverLevel{panel.level=launcherCoverLevel}
         launcherCoverActive=true
+        launcherPhase = .visible
+        launcherOpenStableFrame=nil
         traceLauncher("cover_applied")
+        if sizeChanged{
+            model.loadWallpaper(url:NSWorkspace.shared.desktopImageURL(for:current),targetSize:panel.contentView?.bounds.size ?? target.size)
+        }
     }
     private func resetLauncherCover(_ panel:WorkspacePanel?){
+        launcherPhase = .closing
+        launcherOpenGeneration &+= 1
+        launcherOpenRetryPending=false;launcherGeometryCheckPending=false;launcherOpenStableFrame=nil
+        launcherSelectedDisplayID=nil
         launcherCoverActive=false
         panel?.launcherFrameScope=nil
         panel?.isFloatingPanel=true;panel?.level = .floating
+        launcherPhase = .closed
     }
     private func resizePanel(){
         guard let panel,let display else{return}
@@ -318,7 +390,10 @@ private final class WorkspacePanel:NSPanel {
                 panel.launcherFrameScope=(id,display.frame,target)
                 panel.setFrame(target,display:true)
             }else{
-                resetLauncherCover(panel);panel.setFrame(visible,display:true)
+                // Retain the opening generation while the selected display
+                // is being resolved; the bounded active/key check will either
+                // validate a fresh scope or close the panel.
+                panel.launcherFrameScope=nil;panel.setFrame(visible,display:true)
             }
             traceLauncher("resize_fullscreen")
             return
@@ -342,12 +417,14 @@ private final class WorkspacePanel:NSPanel {
         if !fixture{model.engine.rememberFrontmost()}
         if !hotkey{heldSwitch=false;commitPending=false}
         if surface != page || panel==nil {
-            panel?.launcherFrameScope=nil;panel?.orderOut(nil);resetLauncherCover(panel);panel?.delegate=nil
+            resetLauncherCover(panel);panel?.orderOut(nil);panel?.delegate=nil
             panel=makePanel(page);surface=page
         }
         guard let panel else{return}
         let cursor=NSScreen.screens.first(where:{$0.frame.contains(NSEvent.mouseLocation)})
         display=(page == .launcher && !model.launcherOnCursorScreen ? NSScreen.screens.first:cursor) ?? NSScreen.main ?? NSScreen.screens.first
+        if page == .launcher && model.launcherFullscreen{startLauncherOpening(on:display)}
+        else{resetLauncherCover(panel)}
         model.launcherTopInset=page == .launcher && model.launcherFullscreen ? display?.safeAreaInsets.top ?? 0:0
         model.show(page,hotkey:hotkey,reverse:reverse);isShowing=true
         if page == .settings && model.preferenceSection == .layouts {model.loadWindows()}
@@ -356,7 +433,7 @@ private final class WorkspacePanel:NSPanel {
         traceLauncher("before_activate")
         NSApp.activate(ignoringOtherApps:true);panel.makeKeyAndOrderFront(nil)
         traceLauncher("after_make_key")
-        applyLauncherCoverIfActive()
+        scheduleLauncherOpening()
 #if ATLAS_SWITCH_QA
         if !fixture || interactiveFixture{installPanelMonitors()}
 #else
@@ -430,7 +507,7 @@ private final class WorkspacePanel:NSPanel {
         guard isShowing else{return}
         traceLauncher("hide")
         isShowing=false;heldSwitch=false;commitPending=false;removeMonitors();model.closePanel()
-        panel?.launcherFrameScope=nil;panel?.orderOut(nil);resetLauncherCover(panel)
+        resetLauncherCover(panel);panel?.orderOut(nil)
         // If no focus request preceded dismissal, don't leave an accessory app
         // holding activation. Previous front app is not raised by the normal close.
         if restorePrevious,let previous=model.engine.lastFront,NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier,!previous.isTerminated{previous.activate(options:[])}
@@ -439,13 +516,14 @@ private final class WorkspacePanel:NSPanel {
     func windowDidBecomeKey(_ notification:Notification){
         guard isShowing,let window=notification.object as? NSWindow,window===panel else{return}
         traceLauncher("window_became_key")
-        applyLauncherCoverIfActive()
+        scheduleLauncherOpening()
         if !fixture{model.refreshPermissions()}
     }
     func applicationDidResignActive(_ notification:Notification){
         traceLauncher("application_resigned")
         // A queued notification after reacquiring activation is stale.
         guard !NSApp.isActive,isShowing,model.page == .launcher,model.launcherFullscreen else{return}
+        if launcherOpening{launcherOpenStableFrame=nil;scheduleLauncherOpening();return}
         hide(restorePrevious:false)
     }
     func applicationDidHide(_ notification:Notification){
@@ -454,20 +532,37 @@ private final class WorkspacePanel:NSPanel {
     }
     func applicationDidChangeScreenParameters(_ notification:Notification){
         traceLauncher("screen_parameters")
-        guard isShowing,model.page == .launcher,model.launcherFullscreen,
-              let scope=panel?.launcherFrameScope else{return}
-        // Ignore harmless notifications; close on actual display disconnect,
-        // frame change or a changed Dock/work-area reservation.
-        guard let current=NSScreen.screens.first(where:{displayNumber($0)==scope.displayID}),
-              current.frame==scope.displayFrame,
-              model.launcherDisplayArea.frame(display:current.frame,visible:current.visibleFrame,coverMenuBar:true)==scope.target else{
-            traceLauncher("screen_geometry_changed");hide(restorePrevious:false);return
+        guard isShowing,model.page == .launcher,model.launcherFullscreen else{return}
+        if launcherOpening{
+            // The state machine validates the live selected display after
+            // activation. A stale pre-activation NSScreen is not authoritative.
+            launcherOpenStableFrame=nil;scheduleLauncherOpening();return
         }
-        display=current
+        guard launcherPhase == .visible,let scope=panel?.launcherFrameScope else{return}
+        // A genuine disconnect cannot be retargeted to another screen.
+        guard NSScreen.screens.contains(where:{displayNumber($0)==scope.displayID}) else{
+            traceLauncher("screen_disconnected");hide(restorePrevious:false);return
+        }
+        // Coalesce a burst of post-activation notifications; validate the
+        // live geometry once, never reposition a raised panel on scroll.
+        guard !launcherGeometryCheckPending else{return}
+        launcherGeometryCheckPending=true
+        let generation=launcherOpenGeneration
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.12){[weak self] in
+            guard let self,self.launcherOpenGeneration==generation,self.launcherPhase == .visible else{return}
+            self.launcherGeometryCheckPending=false
+            guard let scope=self.panel?.launcherFrameScope,
+                  let current=NSScreen.screens.first(where:{displayNumber($0)==scope.displayID}),
+                  current.frame==scope.displayFrame,
+                  self.model.launcherDisplayArea.frame(display:current.frame,visible:current.visibleFrame,coverMenuBar:true)==scope.target else{
+                self.traceLauncher("screen_geometry_changed");self.hide(restorePrevious:false);return
+            }
+            self.display=current
+        }
     }
     func applicationDidBecomeActive(_ notification:Notification){
         traceLauncher("application_became_active")
-        applyLauncherCoverIfActive()
+        scheduleLauncherOpening()
         guard !fixture else{return}
         let hadAccess=model.trusted;model.refreshPermissions()
         if isShowing,model.page == .settings,model.preferenceSection == .general{model.refreshLoginItem()}
@@ -608,7 +703,14 @@ private final class WorkspacePanel:NSPanel {
         let folderID="launcher.item.folder:"+folderName
         func tileID(_ i:Int)->String{"launcher.item.app:"+entries[i].id}
         func settle(_ step:@escaping()->Void){
-            DispatchQueue.main.asyncAfter(deadline:.now()+0.8){if !finished{step()}}
+            let deadline=ProcessInfo.processInfo.systemUptime+2.4
+            func afterLayout(){
+                guard !finished else{return}
+                if self.launcherOpening,ProcessInfo.processInfo.systemUptime<deadline{
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.08,execute:afterLayout)
+                }else{step()}
+            }
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.8,execute:afterLayout)
         }
         func probe(_ action:String,_ id:String,_ label:String,_ completion:@escaping()->Void){
             guard !finished,isShowing,model.page == .launcher,let panel,panel.isVisible,panel.isKeyWindow,
@@ -730,7 +832,9 @@ private final class WorkspacePanel:NSPanel {
             let expected=self.model.launcherDisplayArea.frame(display:display.frame,visible:work,coverMenuBar:true)
             report["menuBarFrameCoversTop"]=abs(frame.maxY-display.frame.maxY)<1
             report["menuBarFrameExpected"]=abs(frame.minX-expected.minX)<1 && abs(frame.minY-expected.minY)<1 && abs(frame.width-expected.width)<1 && abs(frame.height-expected.height)<1
-            report["menuBarScopedAboveMenuLevel"]=launcher.level==self.launcherCoverLevel && self.launcherCoverActive
+            report["menuBarScopedAboveMenuLevel"]=launcher.level==self.launcherCoverLevel && self.launcherCoverActive && self.launcherPhase == .visible && launcher.launcherFrameScope != nil
+            report["menuBarOpeningCompleted"]=self.launcherPhase == .visible
+            report["menuBarSelectedDisplayRetained"]=self.launcherSelectedDisplayID==displayNumber(display)
             report["menuBarExpectedLevel"]=self.launcherCoverLevel.rawValue
             report["menuBarObservedLevel"]=launcher.level.rawValue
             report["menuBarPanelVisible"]=launcher.isVisible
@@ -758,7 +862,8 @@ private final class WorkspacePanel:NSPanel {
                     (candidates.allSatisfy{$0>index} ? "native_launcher_above_detected_menu_layers_not_compositor":"fail_menu_layer_order")
             }else{report["menuBarStackingOutcome"]="inconclusive_owned_panel_missing"}
             guard (report["menuBarFrameCoversTop"] as? Bool == true),(report["menuBarFrameExpected"] as? Bool == true),
-                  (report["menuBarScopedAboveMenuLevel"] as? Bool == true),launcher.isVisible,launcher.isKeyWindow,NSApp.isActive,
+                  (report["menuBarScopedAboveMenuLevel"] as? Bool == true),
+                  (report["menuBarSelectedDisplayRetained"] as? Bool == true),launcher.isVisible,launcher.isKeyWindow,NSApp.isActive,
                   (report["menuBarStackingOutcome"] as? String) != "fail_menu_layer_order",
                   NSApp.presentationOptions==originalPresentation,frameSafe else{finish("fail_menu_bar_scope");return}
             self.show(.settings)
