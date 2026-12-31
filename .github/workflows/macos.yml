@@ -74,3 +74,14 @@ jobs:
           name: atlaspane-disposable-switch-report
           path: dist/switch-report
           if-no-files-found: warn
+      - name: Measure actual idle CPU and physical footprint
+        continue-on-error: true
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/profile-hosted.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: atlaspane-idle-profile
+          path: dist/idle-profile
+          if-no-files-found: warn

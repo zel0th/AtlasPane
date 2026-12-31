@@ -48,3 +48,15 @@ reset their list position. Paged mode uses a model page index and scrolling
 mode uses a stable item anchor. Live scrolling restoration still needs
 disposable interaction validation; deterministic timeout and new settings
 render only confirm those narrower aspects.
+
+## Native idle measurement
+
+The hosted-only profile launches an isolated copy of the exact packaged
+app as a normal status accessory, with first-run UI skipped and capture/drag
+disabled. Registered shortcuts remain enabled. After a ten-second warm-up
+the profiler takes 13 native rusage samples over at least sixty seconds,
+checks process identity and absence of a visible owned panel each time,
+and separately reports CPU time (fraction of one core), physical footprint
+and RSS, and the wakeup counters. Sampled memory peak is not a kernel
+high-water mark. This is only an idle observation on a hosted runner, not
+an active launcher/switcher performance test or the owner's Mac.
