@@ -47,8 +47,9 @@ extension Placement {
     @Published var windows:[WindowEntry]=[]
     @Published var selected:UUID?
     @Published var thumbnails:[UUID:NSImage]=[:]
-    @Published var apps:[AppEntry]=[]
-    @Published var organizer=Organizer(){didSet{persist(organizer,key:"organizer")}}
+    private var launcherProjection=LauncherProjectionCache()
+    @Published var apps:[AppEntry]=[]{didSet{launcherProjection.invalidate()}}
+    @Published var organizer=Organizer(){didSet{launcherProjection.invalidate();persist(organizer,key:"organizer")}}
     @Published var layouts:[SavedLayout]=[]{didSet{persist(layouts,key:"layouts")}}
     @Published var query=""
     @Published var selectedFolder:String?=nil
@@ -244,12 +245,15 @@ extension Placement {
     }
     var appEntries:[AppEntry]{organizer.entries(apps,query:query,folder:selectedFolder,showHidden:showHidden)}
     var launchItems:[LauncherItem] {
-        let entries=organizer.entries(apps,query:query,folder:query.isEmpty ? selectedFolder:nil,showHidden:showHidden || (!query.isEmpty && launcherSearchHidden))
-        return LauncherItem.group(entries:entries,folderByID:organizer.folders,groupFolders:query.isEmpty && selectedFolder==nil)
+        guard visible,page == .launcher else{
+            return LauncherProjectionCache.project(apps:apps,organizer:organizer,query:query,folder:selectedFolder,showHidden:showHidden,searchHidden:launcherSearchHidden)
+        }
+        return launcherProjection.items(apps:apps,organizer:organizer,query:query,folder:selectedFolder,showHidden:showHidden,searchHidden:launcherSearchHidden)
     }
     var folderNames:[String]{Array(Set(organizer.folders.values)).sorted()}
     func show(_ p:Page,hotkey:Bool=false,reverse:Bool=false){
         if p != .launcher && page == .launcher {
+            launcherProjection.invalidate()
             if visible {launcherLastClosed=Date()}
             wallpaperRevision+=1;wallpaper=nil
         }
@@ -291,6 +295,7 @@ extension Placement {
         }
     }
     func closePanel(){
+        launcherProjection.invalidate()
         if visible && page == .launcher {launcherLastClosed=Date()}
         visible=false;generation+=1;capture.stop();wallpaperRevision+=1;wallpaper=nil
         if !fixture{thumbnails.removeAll();windows.removeAll();selected=nil;icons.clear()}

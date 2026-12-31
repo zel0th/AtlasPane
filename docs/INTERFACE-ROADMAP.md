@@ -104,3 +104,5 @@ this does not establish global WindowServer pointer behavior. A scroll event
 without the correct local window association is reported inconclusive.
 
 Folder cards use material-adaptive foreground labels (not the wallpaper label color); when the actual grid content fits, scrolling and its indicator are disabled. Larger folders retain vertical scrolling. The global-switch QA records component predicates separately without loosening its original success gate.
+
+Launcher projection optimization: one visible-panel result keyed by query/folder/visibility; catalog and organizer mutations invalidate it, panel close clears it. No background tasks or indefinite search cache. Native test compares exact ordered/grouped items across changes and reports narrow repeated-read wall time, not whole-app memory/CPU.

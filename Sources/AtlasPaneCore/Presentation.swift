@@ -69,6 +69,27 @@ public struct LauncherItem:Identifiable,Equatable {
     }
 }
 
+// One projection only, not an unbounded per-query cache. The model invalidates
+// when the source catalog or organizer changes, and releases it on panel close.
+public struct LauncherProjectionCache {
+    private struct Key:Equatable {
+        let query:String, folder:String?, showHidden:Bool, searchHidden:Bool
+    }
+    private var cached:(key:Key,items:[LauncherItem])?
+    public init(){}
+    public mutating func invalidate(){cached=nil}
+    public static func project(apps:[AppEntry],organizer:Organizer,query:String,folder:String?,showHidden:Bool,searchHidden:Bool)->[LauncherItem]{
+        let entries=organizer.entries(apps,query:query,folder:query.isEmpty ? folder:nil,showHidden:showHidden || (!query.isEmpty && searchHidden))
+        return LauncherItem.group(entries:entries,folderByID:organizer.folders,groupFolders:query.isEmpty && folder==nil)
+    }
+    public mutating func items(apps:[AppEntry],organizer:Organizer,query:String,folder:String?,showHidden:Bool,searchHidden:Bool)->[LauncherItem]{
+        let key=Key(query:query,folder:folder,showHidden:showHidden,searchHidden:searchHidden)
+        if let cached,cached.key==key{return cached.items}
+        let result=Self.project(apps:apps,organizer:organizer,query:query,folder:folder,showHidden:showHidden,searchHidden:searchHidden)
+        cached=(key,result);return result
+    }
+}
+
 public extension Organizer {
     var validForImport:Bool {
         let ids=Array(favorites)+Array(hidden)+Array(folders.keys)+Array(aliases.keys)+order

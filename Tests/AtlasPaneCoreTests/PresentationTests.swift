@@ -45,6 +45,64 @@ final class PresentationTests:XCTestCase {
         let search=LauncherItem.group(entries:[a,c],folderByID:["a":"Work","c":"Work"],groupFolders:false)
         XCTAssertEqual(search.map(\.id),["app:a","app:c"])
     }
+    func testLauncherProjectionCacheMatchesReferenceAcrossKeysAndMutations(){
+        var apps=(0..<220).map{AppEntry(path:"app-\($0)",name:"Application \($0)",bundleID:"fixture.\($0)")}
+        var organizer=Organizer()
+        organizer.folders=["app-1":"Work","app-2":"Work","app-3":"Other"]
+        organizer.hidden=["app-2","app-7"];organizer.favorites=["app-1","app-9"]
+        organizer.aliases=["app-5":"Renamed"];organizer.order=["app-9","app-3","app-1"]
+        var cache=LauncherProjectionCache()
+        func verify(){
+            for q in ["","App","Renamed","fixture.2","no matches"]{
+                for folder in [nil,"Work","Other"] as [String?] {
+                    for hidden in [false,true]{
+                        for searchHidden in [false,true] {
+                            let entries=organizer.entries(apps,query:q,folder:q.isEmpty ? folder:nil,showHidden:hidden || (!q.isEmpty && searchHidden))
+                            let expected=LauncherItem.group(entries:entries,folderByID:organizer.folders,groupFolders:q.isEmpty && folder==nil)
+                            for _ in 0..<2{
+                                XCTAssertEqual(cache.items(apps:apps,organizer:organizer,query:q,folder:folder,showHidden:hidden,searchHidden:searchHidden),expected)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        verify()
+        organizer.aliases["app-4"]="New name";organizer.hidden.remove("app-2")
+        organizer.favorites.insert("app-11");organizer.folders["app-8"]="Work";organizer.order.reverse()
+        cache.invalidate();verify()
+        apps.removeFirst();apps.append(.init(path:"new",name:"New",bundleID:"new"))
+        cache.invalidate();verify()
+        cache.invalidate();verify()
+    }
+    func testLauncherProjectionRepeatedReadBenchmark(){
+        // Actual native wall-clock measurement in XCTest, not whole-app CPU/RAM.
+        // Alternating baseline/cache order reduces warm-up bias.
+        for count in [220,1000] {
+            let apps=(0..<count).map{AppEntry(path:"qa-\($0)",name:"Application \($0 % 71)-\($0)",bundleID:"qa.\($0)")}
+            var organizer=Organizer()
+            for i in 0..<count where i%5==0 {organizer.folders["qa-\(i)"]="Folder \(i%17)"}
+            for i in 0..<count where i%13==0 {organizer.hidden.insert("qa-\(i)")}
+            let expected=LauncherProjectionCache.project(apps:apps,organizer:organizer,query:"",folder:nil,showHidden:false,searchHidden:true)
+            var before:[UInt64]=[],after:[UInt64]=[]
+            for run in 0..<7 {
+                for cached in (run%2==0 ? [false,true]:[true,false]) {
+                    var cache=LauncherProjectionCache()
+                    let start=DispatchTime.now().uptimeNanoseconds
+                    var checksum=0
+                    for _ in 0..<40 {
+                        let result=cached ? cache.items(apps:apps,organizer:organizer,query:"",folder:nil,showHidden:false,searchHidden:true) :
+                            LauncherProjectionCache.project(apps:apps,organizer:organizer,query:"",folder:nil,showHidden:false,searchHidden:true)
+                        checksum+=result.count
+                    }
+                    let elapsed=DispatchTime.now().uptimeNanoseconds-start
+                    XCTAssertEqual(checksum,expected.count*40)
+                    if run>0 {if cached{after.append(elapsed)}else{before.append(elapsed)}}
+                }
+            }
+            print("ATLAS_LAUNCHER_PROJECTION_BENCH count=\(count) reads=40 baseline_ns=\(before.sorted()[3]) cached_ns=\(after.sorted()[3]) samples=6")
+        }
+    }
     func testPagination(){
         XCTAssertEqual(LauncherItem.pageCount(total:0,columns:7,rows:5),1)
         XCTAssertEqual(LauncherItem.pageCount(total:35,columns:7,rows:5),1)
