@@ -663,6 +663,12 @@ private final class WorkspacePanel:NSPanel {
                 }
                 self.switchWait(3,condition:{self.switchPresses==1 && self.isShowing && self.panel?.isKeyWindow==true && self.switchFixtureOwnFront() && self.model.selected==eb.id}){opened in
                     self.switchReport["panelKeyAndBSelectedBeforeRelease"]=opened
+                    // Independent component outcomes: distinguish activation, rendering and selection.
+                    self.switchReport["panelShowing"]=self.isShowing
+                    self.switchReport["panelKey"]=self.panel?.isKeyWindow == true
+                    self.switchReport["ownFront"]=self.switchFixtureOwnFront()
+                    self.switchReport["selectedB"]=self.model.selected==eb.id
+                    self.switchReport["optionStillHeld"]=NSEvent.modifierFlags.contains(.option)
                     guard opened,self.switchFixtureOwnFront(),NSEvent.modifierFlags.contains(.option) else {
                         self.finishSwitchFixture(self.switchPresses>0 ? "fail_global_open_or_selection":"inconclusive_hotkey_not_delivered",to:folder);return
                     }

@@ -187,6 +187,7 @@ struct AppLaunchSurface:View {
             let displayed=model.launcherPaged ? Array(items.dropFirst(first).prefix(cols*rows)):items
             let usedRows=max(1,min(rows,(displayed.count+cols-1)/cols))
             let folderGridHeight=min(folderHeightBudget,cellHeight*CGFloat(usedRows))
+            let folderContentFits=cellHeight*CGFloat(max(1,(displayed.count+cols-1)/cols))<=folderGridHeight+0.5
             ZStack{
                 Group{
                     if model.launcherBackdrop == .wallpaper,let wallpaper=model.wallpaper{
@@ -230,7 +231,7 @@ struct AppLaunchSurface:View {
                                 LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:8),count:cols),spacing:0){
                                     ForEach(displayed){item in
                                         Group{
-                                            if let app=item.app{appTile(app,size:iconSize,height:cellHeight)}
+                                            if let app=item.app{appTile(app,size:iconSize,height:cellHeight,inFolder:inFolder)}
                                             else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight)}
                                         }.id(item.id)
                                     }
@@ -242,7 +243,8 @@ struct AppLaunchSurface:View {
                                 get:{model.launcherPaged ? nil:model.launcherAnchor},
                                 set:{model.recordLauncherAnchor($0)}
                             ),anchor:.top)
-                            .scrollDisabled(model.launcherPaged && (inFolder ? cellHeight*CGFloat(usedRows)<=folderGridHeight : cellHeight*CGFloat(rows)<=geo.size.height-100))
+                            .scrollDisabled(inFolder ? folderContentFits : model.launcherPaged && cellHeight*CGFloat(rows)<=geo.size.height-100)
+                            .scrollIndicators(inFolder && folderContentFits ? .hidden : .automatic)
                             .frame(height:inFolder ? folderGridHeight:nil)
                         }
                         if model.launcherPaged && pages>1{
@@ -298,16 +300,16 @@ struct AppLaunchSurface:View {
         let path=model.fixture ? model.icons.fixturePath(bundleID:app.bundleID):app.path
         return Image(nsImage:model.icons.icon(path:path,fixtureSymbol:model.icons.fixtureSymbol(bundleID:app.bundleID))).resizable().scaledToFit().frame(width:size,height:size)
     }
-    private func name(_ value:String)->some View{
+    private func name(_ value:String,inFolder:Bool=false)->some View{
         Text(value).font(.system(size:13,weight:.medium)).lineLimit(2).multilineTextAlignment(.center)
-            .foregroundStyle(model.wallpaper != nil ? Color.white:Color.primary)
-            .shadow(color:model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)
+            .foregroundStyle(!inFolder && model.wallpaper != nil ? Color.white:Color.primary)
+            .shadow(color:!inFolder && model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)
     }
-    private func appTile(_ app:AppEntry,size:CGFloat,height:CGFloat)->some View{
+    private func appTile(_ app:AppEntry,size:CGFloat,height:CGFloat,inFolder:Bool)->some View{
         Button{model.open(app)}label:{
             VStack(spacing:6){
                 icon(app,size:size)
-                if !model.launcherHideNames{name(model.organizer.name(app))}
+                if !model.launcherHideNames{name(model.organizer.name(app),inFolder:inFolder)}
             }.frame(maxWidth:.infinity,minHeight:height).opacity(model.organizer.hidden.contains(app.id) ? 0.53:1)
         }.buttonStyle(.plain).accessibilityLabel(model.organizer.name(app)).accessibilityIdentifier("launcher.item.app:"+app.id).launcherFixtureRect("launcher.item.app:"+app.id,model:model)
         .contextMenu{

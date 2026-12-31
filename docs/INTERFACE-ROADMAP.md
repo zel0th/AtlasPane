@@ -102,3 +102,5 @@ only inside its own actual key panel via AppKit, derived from real measured
 visible view geometry. It requires local-monitor delivery and state changes;
 this does not establish global WindowServer pointer behavior. A scroll event
 without the correct local window association is reported inconclusive.
+
+Folder cards use material-adaptive foreground labels (not the wallpaper label color); when the actual grid content fits, scrolling and its indicator are disabled. Larger folders retain vertical scrolling. The global-switch QA records component predicates separately without loosening its original success gate.
