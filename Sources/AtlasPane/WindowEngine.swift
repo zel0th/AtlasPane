@@ -148,6 +148,12 @@ enum AX {
                            bundleID:app.bundleIdentifier ?? "",title:title,frame:f,minimized:minimized,
                            hidden:app.isHidden,fullscreen:AX.bool(w,"AXFullScreen"),captureID:capture)
     }
+    #if ATLAS_SWITCH_QA
+    func fixtureEntries(app:NSRunningApplication)->[WindowEntry]{
+        guard app.bundleIdentifier=="com.zel0th.AtlasPane.QAFocusTarget",Self.trusted,!app.isTerminated else{return []}
+        return Self.collect(apps:[app],recent:[])
+    }
+    #endif
     private let queryQueue=DispatchQueue(label:"AtlasPane.windowQuery",qos:.userInitiated)
     func list(completion:@escaping([WindowEntry])->Void) {
         guard Self.trusted else {completion([]);return}
@@ -332,11 +338,13 @@ enum AX {
     }
 }
 
+enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,completed(Int)}
 @MainActor final class ThumbnailCapture {
     private struct Target { let id:UUID, identity:CaptureIdentity, app:NSRunningApplication }
     private struct Request {
         let targets:[Target]
         let deliver:(UUID,NSImage)->Void
+        let finish:(ThumbnailOutcome)->Void
     }
     private var task: Task<Void,Never>?
     private var requests=LatestRequestQueue<Request>()
@@ -347,15 +355,15 @@ enum AX {
         // screenshot on cancellation. Keep this task until it actually returns.
         task?.cancel()
     }
-    func start(_ entries:[WindowEntry],deliver:@escaping(UUID,NSImage)->Void) {
+    func start(_ entries:[WindowEntry],deliver:@escaping(UUID,NSImage)->Void,finish:@escaping(ThumbnailOutcome)->Void) {
         stop()
-        guard CGPreflightScreenCaptureAccess() else{return}
+        guard CGPreflightScreenCaptureAccess() else{finish(.noPermission);return}
         let targets=Array(entries.compactMap {e -> Target? in
             guard let app=e.app,!app.isTerminated,let launched=app.launchDate,let id=e.captureID,let frame=e.frame else{return nil}
             return Target(id:e.id,identity:CaptureIdentity(windowID:id,pid:app.processIdentifier,launchDate:launched,frame:frame,title:e.title),app:app)
         }.prefix(16))
-        guard !targets.isEmpty else{return}
-        requests.enqueue(Request(targets:targets,deliver:deliver))
+        guard !targets.isEmpty else{finish(.noTargets);return}
+        requests.enqueue(Request(targets:targets,deliver:deliver,finish:finish))
         pump()
     }
     private func pump(){
@@ -363,7 +371,7 @@ enum AX {
         task=Task {[weak self] in
             guard let self else{return}
             defer {self.requests.finish(work.ticket);self.task=nil;self.pump()}
-            await self.run(work.value,ticket:work.ticket)
+            if let outcome=await self.run(work.value,ticket:work.ticket),self.requests.isCurrent(work.ticket),!Task.isCancelled {work.value.finish(outcome)}
         }
     }
     private func canCapture(_ ticket:Int)->Bool {
@@ -386,11 +394,14 @@ enum AX {
               let frame=CGRect(dictionaryRepresentation:bounds as CFDictionary) else{return false}
         return identity.matches(windowID:id,pid:pid,launchDate:app.launchDate,frame:frame,title:d[kCGWindowName as String] as? String)
     }
-    private func run(_ request:Request,ticket:Int) async {
-        guard canCapture(ticket),
-              let sc=try? await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true) else{return}
+    private func run(_ request:Request,ticket:Int) async -> ThumbnailOutcome? {
+        guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
+        guard CGPreflightScreenCaptureAccess() else{return .noPermission}
+        guard let sc=try? await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true) else{return CGPreflightScreenCaptureAccess() ? .unavailable:.noPermission}
+        var delivered=0
         for target in request.targets{
-            guard canCapture(ticket) else{return}
+            guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
+            guard CGPreflightScreenCaptureAccess() else{return .noPermission}
             let identity=target.identity
             guard let app=NSRunningApplication(processIdentifier:identity.pid),
                   let window=sc.windows.first(where:{$0.windowID==identity.windowID}),
@@ -408,8 +419,9 @@ enum AX {
                 // Guard resident decoded frame costs even if a future API
                 // doesn't honor the requested size exactly.
                 guard image.width<=640,image.height<=480 else{continue}
-                request.deliver(target.id,NSImage(cgImage:image,size:.zero))
+                request.deliver(target.id,NSImage(cgImage:image,size:.zero));delivered+=1
             }
         }
+        return CGPreflightScreenCaptureAccess() ? .completed(delivered):.noPermission
     }
 }

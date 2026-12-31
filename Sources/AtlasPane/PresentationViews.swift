@@ -73,8 +73,12 @@ struct WindowSwitchSurface:View {
                         }.onChange(of:model.selected){_,id in if let id{proxy.scrollTo(id,anchor:.center)}}
                     }
                     if !model.message.isEmpty{Text(model.message).font(.caption).lineLimit(2)}
-                    else if model.captureEnabled && !model.screenGranted && model.switcherStyle == .thumbnails {
-                        Button(L("Enable window previews","Разрешить миниатюры")){model.requestScreen();model.syncCapture()}.controlSize(.small)
+                    if model.switcherStyle == .thumbnails {
+                        if !model.captureEnabled || !model.screenGranted {
+                            Button(L("Enable window previews","Разрешить миниатюры")){model.enablePreviews()}.controlSize(.small)
+                        } else if model.thumbnailOutcome == .noTargets || model.thumbnailOutcome == .completed(0) || model.thumbnailOutcome == .unavailable {
+                            Text(L("Window previews unavailable; icons shown instead.","Миниатюры недоступны; показаны значки.")).font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }.padding(12)
@@ -166,6 +170,7 @@ private extension View {
 
 struct AppLaunchSurface:View {
     @ObservedObject var model:AtlasModel
+    @Environment(\.displayScale) private var displayScale
     @State private var editApp:AppEntry?
     @State private var editFolder=false
     @State private var editText=""
@@ -180,9 +185,10 @@ struct AppLaunchSurface:View {
         let inFolder=folder != nil
         GeometryReader { geo in
             let gridWidth=geo.size.width*0.84*CGFloat(model.launcherGridWidth/100)
-            let folderHeightBudget=max(100,geo.size.height-154)
+            let contentHeight=max(100,geo.size.height-model.launcherTopInset)
+            let folderHeightBudget=max(100,contentHeight-154)
             let cellHeight=inFolder ? max(58,min(124,folderHeightBudget/CGFloat(rows))) :
-                max(64,(geo.size.height-104)/CGFloat(rows))
+                max(64,(contentHeight-104)/CGFloat(rows))
             let iconSize=max(28,min(115,min(cellHeight-(model.launcherHideNames ? 12:32),gridWidth/CGFloat(cols)-14)))
             let position=min(model.launcherPage,pages-1)
             let first=position*cols*rows
@@ -194,8 +200,17 @@ struct AppLaunchSurface:View {
             ZStack{
                 Group{
                     if model.launcherBackdrop == .wallpaper,let wallpaper=model.wallpaper{
-                        Image(nsImage:wallpaper).resizable().scaledToFill().frame(width:geo.size.width,height:geo.size.height)
-                            .blur(radius:model.launcherBlur).clipped().overlay(.black.opacity(0.12))
+                        let image=Image(nsImage:wallpaper).resizable().scaledToFill().frame(width:geo.size.width,height:geo.size.height)
+#if ATLAS_LAUNCHER_QA
+                        if model.fixture && model.qaLiveWallpaperBlur {
+                            // Reference path for a bounded hosted A/B only.
+                            image.blur(radius:model.launcherBlur).clipped().overlay(.black.opacity(0.12))
+                        }else{image.clipped().overlay(.black.opacity(0.12))}
+#else
+                        // Wallpaper is decoded and blurred once off-main.
+                        // No panel-sized live effect during scrolling.
+                        image.clipped().overlay(.black.opacity(0.12))
+#endif
                     }else{Rectangle().fill(.ultraThinMaterial)}
                 }.contentShape(Rectangle()).onTapGesture{
                     if inFolder{leaveFolder()}
@@ -257,7 +272,7 @@ struct AppLaunchSurface:View {
                                 get:{model.launcherPaged ? nil:model.launcherAnchor},
                                 set:{model.recordLauncherAnchor($0)}
                             ),anchor:.top)
-                            .scrollDisabled(inFolder ? folderContentFits : model.launcherPaged && cellHeight*CGFloat(rows)<=geo.size.height-100)
+                            .scrollDisabled(inFolder ? folderContentFits : model.launcherPaged && cellHeight*CGFloat(rows)<=contentHeight-100)
                             // .hidden is only a preference on macOS and still
                             // displays a legacy white track with a mouse.
                             // .never affects this grid alone, not scrolling or AX.
@@ -285,6 +300,7 @@ struct AppLaunchSurface:View {
                         }
                     }
                 }
+                .padding(.top,model.launcherTopInset)
                 .padding(.bottom,inFolder ? 0:16)
                 .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:inFolder ? .center:.top)
             }
@@ -315,7 +331,7 @@ struct AppLaunchSurface:View {
     }
     private func icon(_ app:AppEntry,size:CGFloat)->some View{
         let path=model.fixture ? model.icons.fixturePath(bundleID:app.bundleID):app.path
-        return Image(nsImage:model.icons.icon(path:path,fixtureSymbol:model.icons.fixtureSymbol(bundleID:app.bundleID))).resizable().scaledToFit().frame(width:size,height:size)
+        return Image(nsImage:model.icons.icon(path:path,fixtureSymbol:model.icons.fixtureSymbol(bundleID:app.bundleID),pixelSize:Int(ceil(size*displayScale)))).resizable().scaledToFit().frame(width:size,height:size)
     }
     private func name(_ value:String,inFolder:Bool=false)->some View{
         Text(value).font(.system(size:13,weight:.medium)).lineLimit(2).multilineTextAlignment(.center)

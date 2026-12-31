@@ -210,13 +210,25 @@ enum AppCatalog {
 
 @MainActor final class IconCache {
     private let cache=NSCache<NSString,NSImage>()
-    init(){cache.countLimit=96;cache.totalCostLimit=12*1024*1024}
-    func icon(path:String?,bundleID:String?=nil,fixtureSymbol:String="app.fill")->NSImage {
-        guard let path else{return NSImage(systemSymbolName:fixtureSymbol,accessibilityDescription:nil) ?? NSImage(size:NSSize(width:48,height:48))}
-        if let i=cache.object(forKey:path as NSString){return i}
-        let source=NSWorkspace.shared.icon(forFile:path)
-        let image=NSImage(size:NSSize(width:64,height:64),flipped:false){rect in source.draw(in:rect);return true}
-        cache.setObject(image,forKey:path as NSString,cost:64*64*4)
+    init(){cache.countLimit=192;cache.totalCostLimit=48*1024*1024}
+    func icon(path:String?,bundleID:String?=nil,fixtureSymbol:String="app.fill",pixelSize:Int=128)->NSImage {
+        let pixels=pixelSize<=64 ? 64 : pixelSize<=128 ? 128 : 256
+        let key=(path.map{"file:"+$0} ?? "symbol:"+fixtureSymbol)+":"+String(pixels)
+        if let existing=cache.object(forKey:key as NSString){return existing}
+        let source=path.map{NSWorkspace.shared.icon(forFile:$0)} ?? NSImage(systemSymbolName:fixtureSymbol,accessibilityDescription:nil) ?? NSImage(size:NSSize(width:48,height:48))
+        // Synthetic symbols remain vector; real file icons get one concrete
+        // HiDPI raster instead of an NSImage drawing closure on every draw.
+        if path==nil {cache.setObject(source,forKey:key as NSString,cost:pixels*pixels*4);return source}
+        guard let rep=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:pixels,pixelsHigh:pixels,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0),
+              let context=NSGraphicsContext(bitmapImageRep:rep) else{return source}
+        NSGraphicsContext.saveGraphicsState();NSGraphicsContext.current=context;context.imageInterpolation = .high
+        let rect=CGRect(x:0,y:0,width:CGFloat(pixels),height:CGFloat(pixels))
+        context.cgContext.clear(rect)
+        source.draw(in:rect,from:.zero,operation:.sourceOver,fraction:1)
+        NSGraphicsContext.restoreGraphicsState()
+        let size=NSSize(width:CGFloat(pixels)/2,height:CGFloat(pixels)/2);rep.size=size
+        let image=NSImage(size:size);image.addRepresentation(rep)
+        cache.setObject(image,forKey:key as NSString,cost:rep.bytesPerRow*rep.pixelsHigh)
         return image
     }
     // Only the explicit synthetic fixture resolves a fixed set of system bundle IDs.

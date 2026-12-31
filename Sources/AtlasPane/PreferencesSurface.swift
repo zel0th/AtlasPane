@@ -98,7 +98,8 @@ struct PreferencesSurface:View {
         Section(L("Permissions","Разрешения")){
             permissionRow(L("Accessibility","Универсальный доступ"),detail:L("Required to list and focus windows.","Для списка окон и переключения."),granted:model.trusted,request:model.requestAX)
             permissionRow(L("Window management","Управление окнами"),detail:L("Uses Accessibility; individual apps may deny access.","Использует универсальный доступ; отдельные приложения могут ограничить управление."),granted:model.trusted,request:model.requestAX)
-            permissionRow(L("Screen recording (optional)","Запись экрана (необязательно)"),detail:L("Only for window previews.","Только для миниатюр окон."),granted:model.screenGranted,request:model.requestScreen)
+            permissionRow(L("Screen recording (optional)","Запись экрана (необязательно)"),detail:model.screenAccessDetail,granted:model.screenGranted,request:model.requestScreen)
+            Toggle(L("Show window thumbnails","Показывать миниатюры окон"),isOn:$model.captureEnabled)
             if model.switcherShortcut == .command {
                 permissionRow(L("Input Monitoring (optional)","Мониторинг ввода (необязательно)"),detail:L("Only for optional Command-Tab.","Только для необязательного ⌘Tab."),granted:model.inputGranted,request:model.requestInput)
             }
@@ -143,6 +144,10 @@ struct PreferencesSurface:View {
             }.pickerStyle(.segmented)
             Toggle(L("Capture thumbnails while the switcher is visible","Создавать миниатюры при открытом переключателе"),isOn:$model.captureEnabled)
             Text(L("Thumbnails require optional screen recording permission.","Для миниатюр требуется отдельное разрешение записи экрана.")).font(.caption).foregroundStyle(.secondary)
+            if model.captureEnabled && !model.screenGranted {
+                Button(L("Open screen recording settings","Открыть разрешение записи экрана")){model.requestScreen()}
+                Text(model.screenAccessDetail).font(.caption).foregroundStyle(.secondary)
+            }
         }
         Section(L("Controls","Управление")){
             Picker(L("Switcher shortcut","Сочетание переключателя"),selection:$model.switcherShortcut){
@@ -241,7 +246,7 @@ struct PreferencesSurface:View {
                 Text(L("Keep Dock area clear","Оставлять место для Dock")).tag(LauncherDisplayArea.workArea)
                 Text(L("Include Dock area","Включать область Dock")).tag(LauncherDisplayArea.includeDockArea)
             }.disabled(!model.launcherFullscreen)
-            Text(L("Does not change system Dock visibility.","Не изменяет системные настройки отображения Dock.")).font(.caption).foregroundStyle(.secondary)
+            Text(L("The launcher covers the selected screen’s menu bar while open. System Dock settings are unchanged.","Меню приложений закрывает строку меню выбранного экрана только на время открытия. Системные настройки Dock не меняются.")).font(.caption).foregroundStyle(.secondary)
             Picker(L("Sort by","Сортировать по"),selection:$model.launcherOrdering){
                 Text(L("Custom","Пользовательский")).tag(LauncherOrdering.custom)
                 Text(L("Alphabetical","Алфавитный")).tag(LauncherOrdering.alphabetical)

@@ -145,6 +145,19 @@ final class PresentationTests:XCTestCase {
         XCTAssertEqual(LauncherDisplayArea.workArea.frame(display:display,visible:noDock),noDock)
         XCTAssertEqual(LauncherDisplayArea.includeDockArea.frame(display:display,visible:noDock),noDock)
     }
+    func testLauncherCoversOnlySelectedMenuBarAndPreservesDock(){
+        let external=CGRect(x:-2560,y:420,width:2560,height:1440)
+        let bottom=CGRect(x:-2560,y:500,width:2560,height:1324)
+        let left=CGRect(x:-2490,y:420,width:2490,height:1404)
+        let right=CGRect(x:-2560,y:420,width:2490,height:1404)
+        let selector=LauncherDisplayArea.workArea
+        XCTAssertEqual(selector.frame(display:external,visible:bottom,coverMenuBar:true),CGRect(x:-2560,y:500,width:2560,height:1360))
+        XCTAssertEqual(selector.frame(display:external,visible:left,coverMenuBar:true),CGRect(x:-2490,y:420,width:2490,height:1440))
+        XCTAssertEqual(selector.frame(display:external,visible:right,coverMenuBar:true),CGRect(x:-2560,y:420,width:2490,height:1440))
+        XCTAssertEqual(LauncherDisplayArea.includeDockArea.frame(display:external,visible:bottom,coverMenuBar:true),external)
+        let internalDisplay=CGRect(x:0,y:0,width:1440,height:932)
+        XCTAssertTrue(selector.frame(display:external,visible:bottom,coverMenuBar:true).intersection(internalDisplay).isEmpty)
+    }
     func testFreeGridMoveSwapAndStableHoles(){
         let apps=(0..<6).map{AppEntry(path:"a\($0)",name:"App \($0)",bundleID:"a\($0)")}
         let items=LauncherItem.group(entries:apps,folderByID:["a0":"Work","a1":"Work"],groupFolders:true)

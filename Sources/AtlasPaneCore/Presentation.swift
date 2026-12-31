@@ -97,13 +97,15 @@ public enum LauncherOrdering:String,CaseIterable,Codable,Hashable {
 }
 public enum LauncherDisplayArea:String,CaseIterable,Codable,Hashable {
     case workArea, includeDockArea
-    // Reserve the menu-bar top edge even in Dock-area mode. Never modify
-    // global Dock visibility, level or auto-hide preferences.
-    public func frame(display:CGRect,visible:CGRect)->CGRect {
+    // The full-screen launcher can cover only its own display's menu-bar
+    // strip, while workArea still preserves all Dock reservations. No
+    // presentation options or global settings need to change.
+    public func frame(display:CGRect,visible:CGRect,coverMenuBar:Bool=false)->CGRect {
         let safe=display.intersection(visible)
         guard !display.isEmpty,!display.isInfinite,!display.isNull,!safe.isNull,!safe.isEmpty else{return visible}
-        guard self == .includeDockArea else{return safe}
-        return CGRect(x:display.minX,y:display.minY,width:display.width,height:safe.maxY-display.minY)
+        let top=coverMenuBar ? display.maxY:safe.maxY
+        let reserved=self == .workArea ? safe:display
+        return CGRect(x:reserved.minX,y:reserved.minY,width:reserved.width,height:top-reserved.minY)
     }
 }
 

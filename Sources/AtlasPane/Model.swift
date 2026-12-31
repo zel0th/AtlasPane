@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import CoreGraphics
 import ImageIO
 import ServiceManagement
@@ -47,6 +48,7 @@ extension Placement {
     @Published var windows:[WindowEntry]=[]
     @Published var selected:UUID?
     @Published var thumbnails:[UUID:NSImage]=[:]
+    @Published private(set) var thumbnailOutcome:ThumbnailOutcome?
     private var launcherProjection=LauncherProjectionCache()
     private var freeGridCache:(padding:Int,showHidden:Bool,cells:[LauncherGridCell])?
     @Published var apps:[AppEntry]=[]{didSet{launcherProjection.invalidate();freeGridCache=nil}}
@@ -70,28 +72,41 @@ extension Placement {
     @Published private(set) var loginEnabled=false
     @Published private(set) var loginNeedsApproval=false
     @Published var excluded=""
-    @Published var captureEnabled=false{didSet{saveSettings();syncCapture()}}
+    @Published var captureEnabled=true{didSet{saveSettings();syncCapture()}}
     @Published var dragEnabled=false{didSet{saveSettings();if !fixture{drag.configure(enabled:dragEnabled)}}}
     @Published var keysEnabled=true{didSet{saveSettings();settingsChanged?()}}
     @Published var switcherShortcut:SwitcherShortcut = .option{didSet{saveSettings();settingsChanged?()}}
     @Published var holdToSwitch=true{didSet{saveSettings()}}
     @Published var gap:Double=8{didSet{saveSettings();drag.gap=gap}}
-    @Published var switcherStyle:SwitcherStyle = .thumbnails{didSet{saveSettings()}}
+    @Published var switcherStyle:SwitcherStyle = .thumbnails{didSet{saveSettings();syncCapture()}}
     @Published var launcherFullscreen=true{didSet{saveSettings()}}
+    // Transient screen geometry only, not a user preference. The wallpaper
+    // covers the notch area while launcher controls stay within safe bounds.
+    @Published var launcherTopInset:CGFloat=0
     @Published var launcherFreePlacement=false{didSet{saveSettings();freeGridCache=nil}}
     @Published var launcherOrdering:LauncherOrdering = .custom{didSet{saveSettings()}}
     @Published var launcherDisplayArea:LauncherDisplayArea = .workArea{didSet{saveSettings()}}
     @Published var launcherPaged=false{didSet{saveSettings()}}
     @Published var launcherResumePolicy:LauncherResumePolicy = .afterFiveMinutes{didSet{saveSettings()}}
     @Published var launcherPage=0
-    @Published var launcherAnchor:String?
+    private(set) var launcherAnchor:String?
 #if ATLAS_LAUNCHER_QA
     // Actual rendered geometry, diagnostic-only; deliberately not published.
     var qaLauncherRects:[String:CGRect]=[:]
+    var qaLiveWallpaperBlur=false
+    func qaSetWallpaper(_ image:CGImage){
+        guard fixture else{return}
+        wallpaper=NSImage(cgImage:image,size:NSSize(width:CGFloat(image.width),height:CGFloat(image.height)))
+    }
 #endif
 
     private var launcherLastClosed:Date?
-    func resetLauncherPosition(){launcherPage=0;launcherAnchor=nil}
+    func resetLauncherPosition(){
+        let resetAnchor=launcherAnchor != nil
+        if resetAnchor && launcherPage==0{objectWillChange.send()}
+        launcherAnchor=nil
+        if launcherPage != 0{launcherPage=0}
+    }
     func recordLauncherAnchor(_ anchor:String?){
         // A removed/hidden scroll view can send nil during teardown; do not
         // lose the last visible item. Explicit query/folder/reset paths clear it.
@@ -122,6 +137,7 @@ extension Placement {
     var windowReady:(()->Void)?
 #if ATLAS_SWITCH_QA
     var qaFocus:((WindowEntry)->Void)?
+    var qaCaptureTargetPID:pid_t?
 #endif
     private var visible=false
     private var generation=0
@@ -165,7 +181,7 @@ extension Placement {
         }
         if let d=store.data(forKey:"organizer"),let o=try? JSONDecoder().decode(Organizer.self,from:d){organizer=o}
         if let d=store.data(forKey:"layouts"),let a=try? JSONDecoder().decode([SavedLayout].self,from:d){layouts=Array(a.prefix(40))}
-        captureEnabled=store.bool(forKey:"capture")
+        captureEnabled=store.object(forKey:"capture") as? Bool ?? true
         dragEnabled=store.bool(forKey:"drag")
         keysEnabled=store.object(forKey:"keys") as? Bool ?? true
         switcherShortcut=SwitcherShortcut.load(raw:store.string(forKey:"switcherShortcut"),legacyAlternative:store.bool(forKey:"alternateKeys"))
@@ -243,7 +259,10 @@ extension Placement {
         let changed=refreshPermissions()
         if !changed,switcherShortcut == .command,!commandTabReady {settingsChanged?()}
         if trusted,visible,(page == .windows || (page == .settings && preferenceSection == .layouts)){loadWindows()}
-        if !fixture {message=trusted ? L("Accessibility verified. Individual apps may still deny access.","Универсальный доступ подтверждён. Отдельные приложения могут запрещать управление.") : missingWindowAccessMessage}
+        if !fixture {
+            let axMessage=trusted ? L("Accessibility verified. Individual apps may still deny access.","Универсальный доступ подтверждён. Отдельные приложения могут запрещать управление.") : missingWindowAccessMessage
+            message=axMessage+" "+screenAccessDetail
+        }
     }
     private func openPrivacy(_ anchor:String,_ pane:String){
         guard !fixture else{return}
@@ -266,12 +285,25 @@ extension Placement {
         message=trusted ? L("Accessibility verified. Individual apps may still deny access.","Универсальный доступ подтверждён. Отдельные приложения могут запрещать управление.") : missingWindowAccessMessage
         openPrivacy("Privacy_Accessibility",L("Accessibility","Универсальный доступ"))
     }
+    var screenAccessDetail:String {
+        screenGranted ? L("Current AtlasPane process is authorized; images are only temporary previews.","Текущий процесс AtlasPane авторизован; изображения только для временных миниатюр.") :
+        L("If already allowed in System Settings, quit AtlasPane completely and reopen it. Updates may require allowing the current app again.","Если доступ уже разрешён, полностью выйди из AtlasPane и запусти снова. После обновления может понадобиться разрешить текущую версию.")
+    }
+    func enablePreviews(){
+        guard !fixture else{return}
+        if switcherStyle != .thumbnails{switcherStyle = .thumbnails}
+        if !captureEnabled{captureEnabled=true}
+        if !screenGranted{requestScreen()}
+    }
     func requestScreen(){
         guard !fixture else{return}
         refreshPermissions()
-        if !screenGranted,!screenPrompted {screenPrompted=true;_ = CGRequestScreenCaptureAccess()}
-        refreshPermissions()
-        message=L("Enable AtlasPane for thumbnails only; macOS may ask you to reopen it.","Разрешите AtlasPane запись экрана только для миниатюр; macOS может попросить перезапустить приложение.")
+        if !screenGranted {
+            if !captureEnabled{captureEnabled=true}
+            if !screenPrompted{screenPrompted=true;_ = CGRequestScreenCaptureAccess()}
+            refreshPermissions()
+        }
+        message=screenAccessDetail
         openPrivacy("Privacy_ScreenCapture",L("Screen & System Audio Recording","Запись экрана и системного звука"))
     }
     func requestInput(){
@@ -353,6 +385,7 @@ extension Placement {
             if qaFocus != nil,p == .windows,hotkey,let index=SwitcherSelection.index(start:0,steps:reverse ? -1:1,count:filtered.count){
                 selected=filtered[index].id
             }
+            if qaCaptureTargetPID != nil,p == .windows{syncCapture()}
 #endif
             return
         }
@@ -418,7 +451,7 @@ extension Placement {
             }
         }
     }
-    func loadWallpaper(url:URL?){
+    func loadWallpaper(url:URL?,targetSize:CGSize){
         wallpaperRevision+=1;wallpaper=nil
         guard launcherBackdrop == .wallpaper else{return}
         if fixture{
@@ -428,16 +461,17 @@ extension Placement {
             };return
         }
         guard let url,url.isFileURL else{return}
-        let rev=wallpaperRevision
+        let rev=wallpaperRevision,blur=launcherBlur
         DispatchQueue.global(qos:.utility).async{
             let options=[kCGImageSourceShouldCache:false] as CFDictionary
             guard let source=CGImageSourceCreateWithURL(url as CFURL,options),
                   let cg=CGImageSourceCreateThumbnailAtIndex(source,0,
                   [kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceCreateThumbnailWithTransform:true,
                    kCGImageSourceThumbnailMaxPixelSize:2560,kCGImageSourceShouldCacheImmediately:true] as CFDictionary) else{return}
+            let prepared=LauncherWallpaperRenderer.prepare(cg,blur:blur,targetSize:targetSize)
             DispatchQueue.main.async{[weak self] in
                 guard let self,self.visible,self.page == .launcher,self.wallpaperRevision==rev else{return}
-                self.wallpaper=NSImage(cgImage:cg,size:NSSize(width:CGFloat(cg.width),height:CGFloat(cg.height)))
+                self.wallpaper=NSImage(cgImage:prepared,size:NSSize(width:CGFloat(prepared.width),height:CGFloat(prepared.height)))
             }
         }
     }
@@ -497,14 +531,32 @@ extension Placement {
         persist(organizer,key:"organizerBackup");organizer=old;message=L("Previous layout restored.","Предыдущий макет восстановлен.")
     }
     func syncCapture(){
-        guard !fixture else{return}
-        capture.stop();thumbnails.removeAll()
+        if fixture {
+#if ATLAS_SWITCH_QA
+            guard qaCaptureTargetPID != nil else{return}
+#else
+            return
+#endif
+        }
+        capture.stop()
+        if !thumbnails.isEmpty{thumbnails.removeAll()}
+        if thumbnailOutcome != nil{thumbnailOutcome=nil}
         guard visible,page == .windows,switcherStyle == .thumbnails,captureEnabled,screenGranted else{return}
+        var entries=filtered
+#if ATLAS_SWITCH_QA
+        if fixture,let pid=qaCaptureTargetPID{
+            entries=entries.filter{$0.app?.processIdentifier==pid && $0.bundleID=="com.zel0th.AtlasPane.QAFocusTarget"}
+        }
+#endif
         let token=generation
-        capture.start(filtered){[weak self] id,image in
+        capture.start(entries,deliver:{[weak self] id,image in
             guard let self,self.visible,self.generation==token,self.page == .windows else{return}
             self.thumbnails[id]=image
-        }
+        },finish:{[weak self] outcome in
+            guard let self,self.visible,self.generation==token,self.page == .windows else{return}
+            self.thumbnailOutcome=outcome
+            if outcome == .noPermission,!self.fixture{self.refreshPermissions()}
+        })
     }
     func cycle(_ delta:Int){
         // Buffer the step before computing/filtering/sorting any old catalog.
@@ -604,5 +656,18 @@ extension Placement {
             }
             return true
         }
+    }
+}
+
+// One bounded decode + blur per launcher opening, not a live 5K effect.
+enum LauncherWallpaperRenderer {
+    static func prepare(_ image:CGImage,blur:Double,targetSize:CGSize)->CGImage {
+        guard blur>0,targetSize.width>0,targetSize.height>0 else{return image}
+        let scale=max(targetSize.width/CGFloat(image.width),targetSize.height/CGFloat(image.height))
+        guard scale>0 else{return image}
+        let input=CIImage(cgImage:image)
+        let output=input.clampedToExtent().applyingGaussianBlur(sigma:blur/Double(scale)).cropped(to:input.extent)
+        let context=CIContext(options:[.cacheIntermediates:false])
+        return context.createCGImage(output,from:input.extent) ?? image
     }
 }

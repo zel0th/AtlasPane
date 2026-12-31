@@ -31,9 +31,9 @@ jobs:
         run: bash scripts/qa.sh
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: atlaspane-preview-0.1.1
+          name: atlaspane-preview-0.1.2
           path: |
-            dist/AtlasPane-0.1.1-macOS-arm64.zip
+            dist/AtlasPane-0.1.2-macOS-arm64.zip
             dist/SHA256SUMS
           if-no-files-found: error
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
@@ -85,8 +85,7 @@ jobs:
           name: atlaspane-idle-profile
           path: dist/idle-profile
           if-no-files-found: warn
-      - name: Actual launcher folder, page and scroll restoration
-        continue-on-error: true
+      - name: Native launcher lifecycle, scroll restoration and synthetic 5K A/B
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash scripts/launcher-qa.sh

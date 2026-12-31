@@ -53,6 +53,9 @@ private final class WorkspacePanel:NSPanel {
             }
 #endif
 #if ATLAS_LAUNCHER_QA
+            if ProcessInfo.processInfo.environment["ATLAS_LAUNCHER_PERF_QA"]=="1" {
+                LauncherPerfFixture.run(to:URL(fileURLWithPath:qaPath,isDirectory:true));return
+            }
             if ProcessInfo.processInfo.environment["ATLAS_LAUNCHER_QA"]=="1" {
                 renderLauncherFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true));return
             }
@@ -244,12 +247,19 @@ private final class WorkspacePanel:NSPanel {
         p.contentViewController=NSHostingController(rootView:root)
         return p
     }
+    // AppKit presentationOptions hide the Dock whenever they hide the
+    // menu bar. Scope coverage to the selected launcher window instead.
+    private var launcherCoverLevel:NSWindow.Level {
+        NSWindow.Level(rawValue:max(NSWindow.Level.mainMenu.rawValue,NSWindow.Level.statusBar.rawValue)+1)
+    }
     private func resizePanel(){
         guard let panel,let display else{return}
         let visible=display.visibleFrame
         if model.page == .launcher && model.launcherFullscreen{
-            panel.setFrame(model.launcherDisplayArea.frame(display:display.frame,visible:visible),display:true);return
+            panel.level=launcherCoverLevel
+            panel.setFrame(model.launcherDisplayArea.frame(display:display.frame,visible:visible,coverMenuBar:true),display:true);return
         }
+        panel.level = .floating
         let size:NSSize
         if model.page == .windows {
             size=SwitcherGrid.panelSize(count:model.filtered.count,available:visible.size,style:model.switcherStyle,searchable:!model.holdToSwitch)
@@ -268,21 +278,25 @@ private final class WorkspacePanel:NSPanel {
         if !fixture{model.engine.rememberFrontmost()}
         if !hotkey{heldSwitch=false;commitPending=false}
         if surface != page || panel==nil {
-            panel?.orderOut(nil);panel?.delegate=nil
+            panel?.orderOut(nil);panel?.level = .floating;panel?.delegate=nil
             panel=makePanel(page);surface=page
         }
         guard let panel else{return}
         let cursor=NSScreen.screens.first(where:{$0.frame.contains(NSEvent.mouseLocation)})
         display=(page == .launcher && !model.launcherOnCursorScreen ? NSScreen.screens.first:cursor) ?? NSScreen.main ?? NSScreen.screens.first
+        model.launcherTopInset=page == .launcher && model.launcherFullscreen ? display?.safeAreaInsets.top ?? 0:0
         model.show(page,hotkey:hotkey,reverse:reverse);isShowing=true
         if page == .settings && model.preferenceSection == .layouts {model.loadWindows()}
-        if page == .launcher {model.loadWallpaper(url:display.flatMap{NSWorkspace.shared.desktopImageURL(for:$0)})}
         resizePanel()
+        if page == .launcher {model.loadWallpaper(url:display.flatMap{NSWorkspace.shared.desktopImageURL(for:$0)},targetSize:panel.contentView?.bounds.size ?? panel.frame.size)}
         NSApp.activate(ignoringOtherApps:true);panel.makeKeyAndOrderFront(nil)
 #if ATLAS_SWITCH_QA
         if !fixture || interactiveFixture{installPanelMonitors()}
 #else
         if !fixture{installPanelMonitors()}
+#endif
+#if ATLAS_LAUNCHER_QA
+        if fixture,ProcessInfo.processInfo.environment["ATLAS_LAUNCHER_QA"]=="1"{installPanelMonitors()}
 #endif
     }
     private func installPanelMonitors(){
@@ -348,12 +362,24 @@ private final class WorkspacePanel:NSPanel {
     private func hide(restorePrevious:Bool=true){
         guard isShowing else{return}
         isShowing=false;heldSwitch=false;commitPending=false;removeMonitors();model.closePanel()
-        panel?.orderOut(nil)
+        panel?.orderOut(nil);panel?.level = .floating
         // If no focus request preceded dismissal, don't leave an accessory app
         // holding activation. Previous front app is not raised by the normal close.
         if restorePrevious,let previous=model.engine.lastFront,NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier,!previous.isTerminated{previous.activate(options:[])}
     }
     func windowWillClose(_ notification:Notification){hide()}
+    func windowDidBecomeKey(_ notification:Notification){
+        guard !fixture,isShowing,let window=notification.object as? NSWindow,window===panel else{return}
+        model.refreshPermissions()
+    }
+    func applicationDidResignActive(_ notification:Notification){
+        // A high-level launcher must never remain over another active app.
+        if isShowing,model.page == .launcher,model.launcherFullscreen{hide(restorePrevious:false)}
+    }
+    func applicationDidChangeScreenParameters(_ notification:Notification){
+        // Avoid keeping a raised frame over a different screen after unplug.
+        if isShowing,model.page == .launcher,model.launcherFullscreen{hide(restorePrevious:false)}
+    }
     func applicationDidBecomeActive(_ notification:Notification){
         guard !fixture else{return}
         let hadAccess=model.trusted;model.refreshPermissions()
@@ -362,7 +388,7 @@ private final class WorkspacePanel:NSPanel {
            model.page == .windows || (model.page == .settings && model.preferenceSection == .layouts){model.loadWindows()}
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool)->Bool{show(.launcher);return true}
-    func applicationWillTerminate(_ notification:Notification){keys?.stop();commandTab?.stop();removeMonitors();model.capture.stop();model.drag.stop()}
+    func applicationWillTerminate(_ notification:Notification){hide(restorePrevious:false);keys?.stop();commandTab?.stop();removeMonitors();model.capture.stop();model.drag.stop()}
     private func renderFixture(to folder:URL){
         do{try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)}catch{exit(2)}
         var ok=true
@@ -489,6 +515,8 @@ private final class WorkspacePanel:NSPanel {
         model.launcherResumePolicy = .remember
         model.launcherBackdrop = .wallpaper
         model.dismiss={[weak self] in self?.hide()}
+        model.dismissAfterActivation={[weak self] in self?.hide(restorePrevious:false)}
+        let originalPresentation=NSApp.presentationOptions
         let folderID="launcher.item.folder:"+folderName
         func tileID(_ i:Int)->String{"launcher.item.app:"+entries[i].id}
         func settle(_ step:@escaping()->Void){
@@ -604,8 +632,66 @@ private final class WorkspacePanel:NSPanel {
                 }
             }
         }
+        // Actual native owner-panel lifecycle, separately from visual
+        // compositor/real hardware scroll diagnostics. No global setting
+        // mutation and no screenshot of any other application.
         show(.launcher)
         settle{
+            guard let launcher=self.panel,let display=self.display else{finish("inconclusive_launcher_geometry");return}
+            let work=display.visibleFrame,frame=launcher.frame
+            let expected=self.model.launcherDisplayArea.frame(display:display.frame,visible:work,coverMenuBar:true)
+            report["menuBarFrameCoversTop"]=abs(frame.maxY-display.frame.maxY)<1
+            report["menuBarFrameExpected"]=abs(frame.minX-expected.minX)<1 && abs(frame.minY-expected.minY)<1 && abs(frame.width-expected.width)<1 && abs(frame.height-expected.height)<1
+            report["menuBarScopedAboveMenuLevel"]=launcher.level==self.launcherCoverLevel
+            report["presentationOptionsUnchanged"]=NSApp.presentationOptions==originalPresentation
+            report["launcherFrame"]=[frame.minX,frame.minY,frame.width,frame.height]
+            report["visibleFrame"]=[work.minX,work.minY,work.width,work.height]
+            let frameSafe=NSScreen.screens.filter{$0.frame != display.frame}.allSatisfy{frame.intersection($0.frame).isEmpty}
+            report["otherDisplaysNotCovered"]=frameSafe
+            // WindowServer order is useful but not proof of transparent
+            // material composition. Only inspect candidate system-layer
+            // bounds, never capture or log the contents of other windows.
+            if let rows=CGWindowListCopyWindowInfo(.optionOnScreenOnly,kCGNullWindowID) as? [[String:Any]],
+               let index=rows.firstIndex(where:{($0[kCGWindowNumber as String] as? NSNumber)?.intValue==launcher.windowNumber}){
+                let strip=WindowEngine.quartz(CGRect(x:display.frame.minX,y:display.frame.maxY-48,width:display.frame.width,height:48))
+                let candidates=rows.enumerated().filter{_,row in
+                    guard let layer=(row[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                          layer >= NSWindow.Level.mainMenu.rawValue,layer <= NSWindow.Level.statusBar.rawValue,
+                          let bounds=row[kCGWindowBounds as String] as? NSDictionary,
+                          let rect=CGRect(dictionaryRepresentation:bounds as CFDictionary) else{return false}
+                    return rect.height>1 && rect.height<80 && rect.intersection(strip).width>100
+                }.map(\.offset)
+                report["menuBarStackingOutcome"]=candidates.isEmpty ? "inconclusive_no_visible_menu_layers" :
+                    (candidates.allSatisfy{$0>index} ? "native_launcher_above_detected_menu_layers_not_compositor":"inconclusive_menu_layer_order")
+            }
+            guard (report["menuBarFrameCoversTop"] as? Bool == true),(report["menuBarFrameExpected"] as? Bool == true),
+                  (report["menuBarScopedAboveMenuLevel"] as? Bool == true),NSApp.presentationOptions==originalPresentation,frameSafe else{finish("fail_menu_bar_scope");return}
+            self.show(.settings)
+            report["menuBarRestoredOnSettings"]=(!launcher.isVisible && launcher.level == .floating && NSApp.presentationOptions==originalPresentation)
+            self.show(.launcher)
+            guard let active=self.panel else{finish("inconclusive_launcher_escape_panel");return}
+            let now=ProcessInfo.processInfo.systemUptime
+            if let esc=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:now,windowNumber:active.windowNumber,context:nil,characters:"\u{1B}",charactersIgnoringModifiers:"\u{1B}",isARepeat:false,keyCode:UInt16(kVK_Escape)){
+                NSApp.sendEvent(esc)
+            }
+            report["menuBarRestoredOnEscape"]=(!active.isVisible && active.level == .floating && !self.isShowing && NSApp.presentationOptions==originalPresentation)
+            self.show(.launcher)
+            if let activated=self.panel{
+                self.model.dismissAfterActivation?()
+                report["menuBarRestoredOnLaunchCallback"]=(!activated.isVisible && activated.level == .floating && NSApp.presentationOptions==originalPresentation)
+            }
+            self.show(.launcher)
+            if let resigned=self.panel{
+                // Exercise the same delegate path as an actual app switch;
+                // do not activate any unrelated application.
+                self.applicationDidResignActive(Notification(name:NSApplication.didResignActiveNotification,object:NSApp))
+                report["menuBarRestoredOnResignDelegate"]=(!resigned.isVisible && resigned.level == .floating && NSApp.presentationOptions==originalPresentation)
+            }
+            let lifecycle=["menuBarRestoredOnSettings","menuBarRestoredOnEscape","menuBarRestoredOnLaunchCallback","menuBarRestoredOnResignDelegate"].allSatisfy{report[$0] as? Bool == true}
+            report["menuBarLifecycleOutcome"]=lifecycle ? "pass_owned_panel_geometry_and_dismissal_paths":"fail_owned_panel_dismissal_path"
+            guard lifecycle else{finish("fail_menu_bar_lifecycle");return}
+            self.show(.launcher)
+            settle{
             probe("press",folderID,"actualFolderOpen"){
                 guard self.model.selectedFolder==folderName,self.model.launcherPage==0 else{finish("fail_folder_open");return}
                 probe("visible",tileID(0),"firstFolderPageVisible"){
@@ -624,7 +710,8 @@ private final class WorkspacePanel:NSPanel {
                 }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline:.now()+40){finish("inconclusive_overall_watchdog")}
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+45){finish("inconclusive_overall_watchdog")}
     }
 }
 #endif
@@ -664,7 +751,7 @@ private final class WorkspacePanel:NSPanel {
         // Release only a key this fixture actually posted, while its own app
         // is still foreground. Do not inject input into any unrelated app.
         if switchModifierDown{_ = postSwitchKey(switchModifierKey,down:false,flags:[],modifier:true);switchModifierDown=false}
-        keys?.stop();commandTab?.stop();removeMonitors()
+        keys?.stop();commandTab?.stop();removeMonitors();model.capture.stop()
         if let target=switchTarget,target.isRunning{target.terminate()}
         switchReport["outcome"]=outcome
         switchReport["globalShortcutPresses"]=switchPresses
@@ -716,8 +803,18 @@ private final class WorkspacePanel:NSPanel {
             guard let self else{return}
             guard ready,let a,let b,let targetApp else{self.finishSwitchFixture("inconclusive_owned_window_preflight",to:folder);return}
             self.switchReport["distinctAAndBAndAInitiallyFront"]=true
-            let ea=WindowEntry(app:targetApp,element:a,appName:"QA target",bundleID:targetApp.bundleIdentifier ?? "",title:"AtlasPane QA Window A",frame:AX.frame(a))
-            let eb=WindowEntry(app:targetApp,element:b,appName:"QA target",bundleID:targetApp.bundleIdentifier ?? "",title:"AtlasPane QA Window B",frame:AX.frame(b))
+            let qaRows=self.model.engine.fixtureEntries(app:targetApp)
+            let resolvedA=qaRows.first{entry in entry.element.map{CFEqual($0,a)} == true}
+            let resolvedB=qaRows.first{entry in entry.element.map{CFEqual($0,b)} == true}
+            let ea=resolvedA ?? WindowEntry(app:targetApp,element:a,appName:"QA target",bundleID:targetApp.bundleIdentifier ?? "",title:"AtlasPane QA Window A",frame:AX.frame(a))
+            let eb=resolvedB ?? WindowEntry(app:targetApp,element:b,appName:"QA target",bundleID:targetApp.bundleIdentifier ?? "",title:"AtlasPane QA Window B",frame:AX.frame(b))
+            if self.switchMode == .option {
+                let access=CGPreflightScreenCaptureAccess()
+                self.switchReport["thumbnailScreenPreflight"]=access
+                self.switchReport["thumbnailExactCaptureIDs"]=ea.captureID != nil && eb.captureID != nil && ea.captureID != eb.captureID
+                self.model.screenGranted=access;self.model.qaCaptureTargetPID=proc.processIdentifier
+                self.model.captureEnabled=true;self.model.switcherStyle = .thumbnails
+            }
             self.model.windows=[ea,eb];self.model.selected=ea.id
             self.model.qaFocus={[weak self] w in
                 guard let self else{return}
@@ -769,11 +866,32 @@ private final class WorkspacePanel:NSPanel {
                     guard opened,self.switchFixtureOwnFront(),self.switchMode.held(NSEvent.modifierFlags) else {
                         self.finishSwitchFixture(self.switchPresses>0 ? "fail_global_open_or_selection":"inconclusive_hotkey_not_delivered",to:folder);return
                     }
-                    guard self.postSwitchKey(self.switchModifierKey,down:false,flags:[],modifier:true) else{self.finishSwitchFixture("inconclusive_post_release",to:folder);return}
-                    self.switchModifierDown=false
-                    self.switchWait(3,condition:{self.switchReleases>0}){released in
-                        if !released{self.finishSwitchFixture(self.switchMode.held(NSEvent.modifierFlags) ? "inconclusive_release_not_delivered":"fail_release_not_committed",to:folder)}
+                    func release(){
+                        guard self.switchFixtureOwnFront(),self.switchMode.held(NSEvent.modifierFlags),
+                              self.postSwitchKey(self.switchModifierKey,down:false,flags:[],modifier:true) else {
+                            self.finishSwitchFixture("inconclusive_post_release",to:folder);return
+                        }
+                        self.switchModifierDown=false
+                        self.switchWait(3,condition:{self.switchReleases>0}){released in
+                            if !released{self.finishSwitchFixture(self.switchMode.held(NSEvent.modifierFlags) ? "inconclusive_release_not_delivered":"fail_release_not_committed",to:folder)}
+                        }
                     }
+                    if self.switchMode == .option {
+                        self.switchWait(3,condition:{self.model.thumbnails[eb.id] != nil || self.model.thumbnailOutcome != nil}){_ in
+                            if let image=self.model.thumbnails[eb.id],
+                               let rep=image.representations.first,rep.pixelsWide>0,rep.pixelsHigh>0,rep.pixelsWide<=640,rep.pixelsHigh<=480,
+                               let cg=image.cgImage(forProposedRect:nil,context:nil,hints:nil),
+                               let color=NSBitmapImageRep(cgImage:cg).colorAt(x:cg.width/2,y:cg.height/2)?.usingColorSpace(.deviceRGB) {
+                                self.switchReport["thumbnailDimensions"]=[rep.pixelsWide,rep.pixelsHigh]
+                                self.switchReport["thumbnailCenterBlue"]=Double(color.blueComponent)
+                                self.switchReport["thumbnailCenterRed"]=Double(color.redComponent)
+                                self.switchReport["thumbnailOutcome"]=color.blueComponent>color.redComponent+0.15 ? "pass_exact_owned_B_blue_content":"fail_unexpected_thumbnail_content"
+                            }else{
+                                self.switchReport["thumbnailOutcome"]=self.model.screenGranted ? "inconclusive_or_failed_no_exact_B_thumbnail":"inconclusive_permission_not_granted"
+                            }
+                            release()
+                        }
+                    }else{release()}
                 }
             }
         }

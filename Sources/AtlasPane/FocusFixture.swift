@@ -35,6 +35,9 @@ import AtlasPaneCore
         let a=NSWindow(contentRect:NSRect(x:100,y:180,width:320,height:220),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
         let b=NSWindow(contentRect:NSRect(x:450,y:220,width:320,height:220),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
         a.title=FocusFixture.titleA;b.title=FocusFixture.titleB
+        // Distinct, synthetic content for exact-window thumbnail QA.
+        a.contentView?.wantsLayer=true;a.contentView?.layer?.backgroundColor=NSColor.systemRed.cgColor
+        b.contentView?.wantsLayer=true;b.contentView?.layer?.backgroundColor=NSColor.systemBlue.cgColor
         a.isReleasedWhenClosed=false;b.isReleasedWhenClosed=false
         windows=[a,b]
         b.orderFront(nil);NSApp.activate(ignoringOtherApps:true);a.makeKeyAndOrderFront(nil)

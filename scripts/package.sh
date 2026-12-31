@@ -19,4 +19,4 @@ plutil -lint "$root/Info.plist"
 codesign --force --sign - --timestamp=none dist/AtlasPane.app
 codesign --verify --deep --strict --verbose=2 dist/AtlasPane.app
 [[ "$(lipo -archs "$bin")" = arm64 ]]
-(cd dist && ditto -c -k --keepParent AtlasPane.app AtlasPane-0.1.1-macOS-arm64.zip && shasum -a 256 AtlasPane-0.1.1-macOS-arm64.zip > SHA256SUMS)
+(cd dist && ditto -c -k --keepParent AtlasPane.app AtlasPane-0.1.2-macOS-arm64.zip && shasum -a 256 AtlasPane-0.1.2-macOS-arm64.zip > SHA256SUMS)

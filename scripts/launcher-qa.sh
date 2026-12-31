@@ -19,3 +19,8 @@ ATLAS_QA_FIXTURE=1 ATLAS_LAUNCHER_QA=1 \
  "$app/Contents/MacOS/AtlasPane" --qa-dir "$PWD/dist/launcher-report"
 test -s dist/launcher-report/report.json
 cat dist/launcher-report/report.json
+
+mkdir -p dist/launcher-report/perf
+ATLAS_QA_FIXTURE=1 ATLAS_LAUNCHER_PERF_QA=1 "$app/Contents/MacOS/AtlasPane" --qa-dir "$PWD/dist/launcher-report/perf"
+test -s dist/launcher-report/perf/report.json
+cat dist/launcher-report/perf/report.json
