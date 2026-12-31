@@ -363,7 +363,12 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
         diagnostics=["inputEntries":entries.count]
         guard CGPreflightScreenCaptureAccess() else{finish(.noPermission);return}
         let targets=Array(entries.compactMap {e -> Target? in
-            guard let app=e.app,!app.isTerminated,let launched=app.launchDate,let id=e.captureID,let frame=e.frame else{return nil}
+            guard let app=e.app else{diagnostics["missingApp",default:0]+=1;return nil}
+            guard !app.isTerminated else{diagnostics["terminatedApp",default:0]+=1;return nil}
+            guard let launched=app.launchDate else{diagnostics["missingLaunchDate",default:0]+=1;return nil}
+            guard let id=e.captureID else{diagnostics["missingCaptureID",default:0]+=1;return nil}
+            guard let frame=e.frame else{diagnostics["missingFrame",default:0]+=1;return nil}
+            diagnostics["eligibleTargets",default:0]+=1
             return Target(id:e.id,identity:CaptureIdentity(windowID:id,pid:app.processIdentifier,launchDate:launched,frame:frame,title:e.title),app:app)
         }.prefix(16))
         diagnostics["targets"]=targets.count

@@ -35,6 +35,7 @@ option=json.loads((root/"report.json").read_text())
 command=json.loads((root/"command/report.json").read_text())
 for mode,report in (("option",option),("command",command)):
     assert report.get("mode")==mode, report
+    assert report.get("launchServicesTarget") is True and report.get("targetLaunchDateVerified") is True, report
     assert report.get("outcome")=="pass_global_open_panel_release_exact_B", report
     assert report.get("exactBFrontAfterRelease") is True and report.get("releaseCommits")==1, report
 if option.get("thumbnailScreenPreflight") is False:
@@ -43,6 +44,9 @@ if option.get("thumbnailScreenPreflight") is False:
 else:
     assert option.get("thumbnailScreenPreflight") is True, option
     assert option.get("thumbnailExactCaptureIDs") is True, option
+    diagnostic=option.get("thumbnailDiagnostics", {})
+    assert diagnostic.get("inputEntries")==2 and diagnostic.get("eligibleTargets")==2 and diagnostic.get("targets")==2, option
+    assert diagnostic.get("missingLaunchDate",0)==0, option
     assert option.get("thumbnailOutcome")=="pass_exact_owned_B_blue_content", option
     print("SCK acceptance passed: exact B blue-window thumbnail")
 PY

@@ -7,9 +7,28 @@ import ApplicationServices
 #endif
 import AtlasPaneCore
 
+@MainActor private func displayNumber(_ screen:NSScreen)->UInt32? {
+    (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+}
 private final class WorkspacePanel:NSPanel {
+    // This scope is set only for a fullscreen launcher, for one selected
+    // display and its validated work-area/Dock policy; cleared on exit.
+    var launcherFrameScope:(displayID:UInt32,displayFrame:NSRect,target:NSRect)?
     override var canBecomeKey:Bool{true}
     override var canBecomeMain:Bool{true}
+    override func constrainFrameRect(_ frameRect:NSRect,to screen:NSScreen?)->NSRect {
+        if let scope=launcherFrameScope,
+           NSScreen.screens.contains(where:{displayNumber($0)==scope.displayID && $0.frame==scope.displayFrame}),
+           screen.map({displayNumber($0)==scope.displayID}) ?? true,
+           scope.displayFrame.contains(scope.target),
+           abs(frameRect.width-scope.target.width)<1,abs(frameRect.height-scope.target.height)<1 {
+            // Prevent AppKit from shifting this explicitly scoped full
+            // screen frame under the system menu bar. No other window
+            // or requested frame uses this constraint exception.
+            return scope.target
+        }
+        return super.constrainFrameRect(frameRect,to:screen)
+    }
 }
 @MainActor final class AtlasController:NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate{
     private var status:NSStatusItem?
@@ -26,10 +45,13 @@ private final class WorkspacePanel:NSPanel {
     private var isShowing=false
     private var launcherCoverActive=false
     private let fixture:Bool
+#if ATLAS_LAUNCHER_QA
+    private var qaLauncherTrace:[[String:Any]]=[]
+#endif
 #if ATLAS_SWITCH_QA
     private var interactiveFixture=false
     private var switchReport:[String:Any]=[:]
-    private var switchTarget:Process?
+    private var switchTarget:NSRunningApplication?
     private var switchModifierDown=false
     private var switchMode:SwitcherShortcut = .option
     private var switchModifierKey:Int{switchMode == .command ? kVK_Command:kVK_Option}
@@ -256,24 +278,50 @@ private final class WorkspacePanel:NSPanel {
     private var launcherCoverLevel:NSWindow.Level {
         NSWindow.Level(rawValue:max(NSWindow.Level.mainMenu.rawValue,NSWindow.Level.statusBar.rawValue)+1)
     }
+    private func traceLauncher(_ event:String){
+#if ATLAS_LAUNCHER_QA
+        guard fixture,ProcessInfo.processInfo.environment["ATLAS_LAUNCHER_QA"]=="1",qaLauncherTrace.count<64 else{return}
+        var item:[String:Any]=["event":event,"active":NSApp.isActive,"showing":isShowing,
+                              "launcher":model.page == .launcher,"scopeActive":launcherCoverActive]
+        if let panel{
+            item["key"]=panel.isKeyWindow;item["visible"]=panel.isVisible;item["level"]=panel.level.rawValue
+            let f=panel.frame;item["frame"]=[f.minX,f.minY,f.width,f.height]
+        }
+        qaLauncherTrace.append(item)
+#endif
+    }
     private func applyLauncherCoverIfActive(){
         // Never order a raised panel over another active application.
         guard isShowing,model.page == .launcher,model.launcherFullscreen,
-              let panel,panel.isVisible,panel.isKeyWindow,NSApp.isActive else{return}
+              let panel,panel.isVisible,panel.isKeyWindow,NSApp.isActive,
+              let scope=panel.launcherFrameScope,
+              NSScreen.screens.contains(where:{displayNumber($0)==scope.displayID && $0.frame==scope.displayFrame}) else{return}
         panel.isFloatingPanel=false
+        if panel.frame != scope.target{panel.setFrame(scope.target,display:true)}
+        guard panel.frame==scope.target else{traceLauncher("cover_frame_rejected");return}
         if panel.level != launcherCoverLevel{panel.level=launcherCoverLevel}
         launcherCoverActive=true
+        traceLauncher("cover_applied")
     }
     private func resetLauncherCover(_ panel:WorkspacePanel?){
         launcherCoverActive=false
+        panel?.launcherFrameScope=nil
         panel?.isFloatingPanel=true;panel?.level = .floating
     }
     private func resizePanel(){
         guard let panel,let display else{return}
         let visible=display.visibleFrame
         if model.page == .launcher && model.launcherFullscreen{
+            let target=model.launcherDisplayArea.frame(display:display.frame,visible:visible,coverMenuBar:true)
             panel.isFloatingPanel=false
-            panel.setFrame(model.launcherDisplayArea.frame(display:display.frame,visible:visible,coverMenuBar:true),display:true);return
+            if let id=displayNumber(display),display.frame.contains(target),!target.isEmpty {
+                panel.launcherFrameScope=(id,display.frame,target)
+                panel.setFrame(target,display:true)
+            }else{
+                resetLauncherCover(panel);panel.setFrame(visible,display:true)
+            }
+            traceLauncher("resize_fullscreen")
+            return
         }
         resetLauncherCover(panel)
         let size:NSSize
@@ -294,7 +342,7 @@ private final class WorkspacePanel:NSPanel {
         if !fixture{model.engine.rememberFrontmost()}
         if !hotkey{heldSwitch=false;commitPending=false}
         if surface != page || panel==nil {
-            panel?.orderOut(nil);resetLauncherCover(panel);panel?.delegate=nil
+            panel?.launcherFrameScope=nil;panel?.orderOut(nil);resetLauncherCover(panel);panel?.delegate=nil
             panel=makePanel(page);surface=page
         }
         guard let panel else{return}
@@ -305,7 +353,9 @@ private final class WorkspacePanel:NSPanel {
         if page == .settings && model.preferenceSection == .layouts {model.loadWindows()}
         resizePanel()
         if page == .launcher {model.loadWallpaper(url:display.flatMap{NSWorkspace.shared.desktopImageURL(for:$0)},targetSize:panel.contentView?.bounds.size ?? panel.frame.size)}
+        traceLauncher("before_activate")
         NSApp.activate(ignoringOtherApps:true);panel.makeKeyAndOrderFront(nil)
+        traceLauncher("after_make_key")
         applyLauncherCoverIfActive()
 #if ATLAS_SWITCH_QA
         if !fixture || interactiveFixture{installPanelMonitors()}
@@ -378,8 +428,9 @@ private final class WorkspacePanel:NSPanel {
     }
     private func hide(restorePrevious:Bool=true){
         guard isShowing else{return}
+        traceLauncher("hide")
         isShowing=false;heldSwitch=false;commitPending=false;removeMonitors();model.closePanel()
-        panel?.orderOut(nil);resetLauncherCover(panel)
+        panel?.launcherFrameScope=nil;panel?.orderOut(nil);resetLauncherCover(panel)
         // If no focus request preceded dismissal, don't leave an accessory app
         // holding activation. Previous front app is not raised by the normal close.
         if restorePrevious,let previous=model.engine.lastFront,NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier,!previous.isTerminated{previous.activate(options:[])}
@@ -387,18 +438,35 @@ private final class WorkspacePanel:NSPanel {
     func windowWillClose(_ notification:Notification){hide()}
     func windowDidBecomeKey(_ notification:Notification){
         guard isShowing,let window=notification.object as? NSWindow,window===panel else{return}
+        traceLauncher("window_became_key")
         applyLauncherCoverIfActive()
         if !fixture{model.refreshPermissions()}
     }
     func applicationDidResignActive(_ notification:Notification){
-        // A high-level launcher must never remain over another active app.
-        if isShowing,model.page == .launcher,model.launcherFullscreen,launcherCoverActive{hide(restorePrevious:false)}
+        traceLauncher("application_resigned")
+        // A queued notification after reacquiring activation is stale.
+        guard !NSApp.isActive,isShowing,model.page == .launcher,model.launcherFullscreen else{return}
+        hide(restorePrevious:false)
     }
-    func applicationDidChangeScreenParameters(_ notification:Notification){
-        // Avoid keeping a raised frame over a different screen after unplug.
+    func applicationDidHide(_ notification:Notification){
+        traceLauncher("application_hidden")
         if isShowing,model.page == .launcher,model.launcherFullscreen{hide(restorePrevious:false)}
     }
+    func applicationDidChangeScreenParameters(_ notification:Notification){
+        traceLauncher("screen_parameters")
+        guard isShowing,model.page == .launcher,model.launcherFullscreen,
+              let scope=panel?.launcherFrameScope else{return}
+        // Ignore harmless notifications; close on actual display disconnect,
+        // frame change or a changed Dock/work-area reservation.
+        guard let current=NSScreen.screens.first(where:{displayNumber($0)==scope.displayID}),
+              current.frame==scope.displayFrame,
+              model.launcherDisplayArea.frame(display:current.frame,visible:current.visibleFrame,coverMenuBar:true)==scope.target else{
+            traceLauncher("screen_geometry_changed");hide(restorePrevious:false);return
+        }
+        display=current
+    }
     func applicationDidBecomeActive(_ notification:Notification){
+        traceLauncher("application_became_active")
         applyLauncherCoverIfActive()
         guard !fixture else{return}
         let hadAccess=model.trusted;model.refreshPermissions()
@@ -494,6 +562,7 @@ private final class WorkspacePanel:NSPanel {
         var monitor:Any?
         func finish(_ outcome:String){
             guard !finished else{return};finished=true;report["outcome"]=outcome
+            report["launcherLifecycleTrace"]=qaLauncherTrace
             if let monitor{NSEvent.removeMonitor(monitor)}
             hide(restorePrevious:false)
             do{
@@ -693,49 +762,59 @@ private final class WorkspacePanel:NSPanel {
                   (report["menuBarStackingOutcome"] as? String) != "fail_menu_layer_order",
                   NSApp.presentationOptions==originalPresentation,frameSafe else{finish("fail_menu_bar_scope");return}
             self.show(.settings)
-            report["menuBarRestoredOnSettings"]=(!launcher.isVisible && launcher.level == .floating && NSApp.presentationOptions==originalPresentation)
-            self.show(.launcher)
-            guard let active=self.panel else{finish("inconclusive_launcher_escape_panel");return}
-            let now=ProcessInfo.processInfo.systemUptime
-            if let esc=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:now,windowNumber:active.windowNumber,context:nil,characters:"\u{1B}",charactersIgnoringModifiers:"\u{1B}",isARepeat:false,keyCode:UInt16(kVK_Escape)){
-                NSApp.sendEvent(esc)
-            }
-            report["menuBarRestoredOnEscape"]=(!active.isVisible && active.level == .floating && !self.isShowing && NSApp.presentationOptions==originalPresentation)
-            self.show(.launcher)
-            if let activated=self.panel{
-                self.model.dismissAfterActivation?()
-                report["menuBarRestoredOnLaunchCallback"]=(!activated.isVisible && activated.level == .floating && NSApp.presentationOptions==originalPresentation)
-            }
-            self.show(.launcher)
-            if let resigned=self.panel{
-                // Exercise the same delegate path as an actual app switch;
-                // do not activate any unrelated application.
-                self.applicationDidResignActive(Notification(name:NSApplication.didResignActiveNotification,object:NSApp))
-                report["menuBarRestoredOnResignDelegate"]=(!resigned.isVisible && resigned.level == .floating && NSApp.presentationOptions==originalPresentation)
-            }
-            let lifecycle=["menuBarRestoredOnSettings","menuBarRestoredOnEscape","menuBarRestoredOnLaunchCallback","menuBarRestoredOnResignDelegate"].allSatisfy{report[$0] as? Bool == true}
-            report["menuBarLifecycleOutcome"]=lifecycle ? "pass_owned_panel_geometry_and_dismissal_paths":"fail_owned_panel_dismissal_path"
-            guard lifecycle else{finish("fail_menu_bar_lifecycle");return}
+            report["menuBarRestoredOnSettings"]=(!launcher.isVisible && launcher.level == .floating && launcher.launcherFrameScope==nil && self.model.page == .settings && NSApp.presentationOptions==originalPresentation)
             self.show(.launcher)
             settle{
-            probe("press",folderID,"actualFolderOpen"){
-                guard self.model.selectedFolder==folderName,self.model.launcherPage==0 else{finish("fail_folder_open");return}
-                probe("visible",tileID(0),"firstFolderPageVisible"){
-                    probe("press","launcher.next","actualNextPage"){
-                        guard self.model.launcherPage==1 else{finish("fail_next_page");return}
-                        probe("visible",tileID(35),"secondFolderPageVisible"){
-                            recreateLauncher()
+                guard let active=self.panel,active.isVisible,active.isKeyWindow else{finish("inconclusive_launcher_escape_panel");return}
+                let now=ProcessInfo.processInfo.systemUptime
+                if let esc=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:now,windowNumber:active.windowNumber,context:nil,characters:"\u{1B}",charactersIgnoringModifiers:"\u{1B}",isARepeat:false,keyCode:UInt16(kVK_Escape)){
+                    NSApp.sendEvent(esc)
+                }
+                report["menuBarRestoredOnEscape"]=(!active.isVisible && active.level == .floating && active.launcherFrameScope==nil && !self.isShowing && NSApp.presentationOptions==originalPresentation)
+                self.show(.launcher)
+                settle{
+                    guard let activated=self.panel,activated.isVisible,activated.isKeyWindow else{finish("inconclusive_launch_callback_panel");return}
+                    self.model.dismissAfterActivation?()
+                    report["menuBarRestoredOnLaunchCallback"]=(!activated.isVisible && activated.level == .floating && activated.launcherFrameScope==nil && NSApp.presentationOptions==originalPresentation)
+                    self.show(.launcher)
+                    settle{
+                        guard let resigned=self.panel,resigned.isVisible,resigned.isKeyWindow,NSApp.isActive else{finish("inconclusive_resign_panel");return}
+                        // A stale notification must not dismiss an active launcher.
+                        self.applicationDidResignActive(Notification(name:NSApplication.didResignActiveNotification,object:NSApp))
+                        report["menuBarRetainedOnStaleResign"]=(resigned.isVisible && self.isShowing && NSApp.isActive)
+                        // Exercise actual own-app hide/deactivation on the disposable
+                        // runner, not an unrelated application's windows.
+                        NSApp.hide(nil)
+                        settle{
+                            report["menuBarRestoredOnOwnAppHide"]=(!resigned.isVisible && resigned.level == .floating && resigned.launcherFrameScope==nil && !self.isShowing && NSApp.isHidden && NSApp.presentationOptions==originalPresentation)
+                            report["menuBarAppInactiveAfterOwnHide"]=(!NSApp.isActive)
+                            let lifecycle=["menuBarRestoredOnSettings","menuBarRestoredOnEscape","menuBarRestoredOnLaunchCallback","menuBarRetainedOnStaleResign","menuBarRestoredOnOwnAppHide"].allSatisfy{report[$0] as? Bool == true}
+                            report["menuBarLifecycleOutcome"]=lifecycle ? "pass_owned_panel_geometry_and_dismissal_paths":"fail_owned_panel_dismissal_path"
+                            guard lifecycle else{finish("fail_menu_bar_lifecycle");return}
+                            NSApp.unhide(nil);self.show(.launcher)
                             settle{
-                                guard self.model.selectedFolder==folderName,self.model.launcherPage==1 else{finish("fail_folder_page_restore");return}
-                                probe("visible",tileID(35),"restoredSecondFolderPageVisible"){
-                                    resetGate()
+                                probe("press",folderID,"actualFolderOpen"){
+                                    guard self.model.selectedFolder==folderName,self.model.launcherPage==0 else{finish("fail_folder_open");return}
+                                    probe("visible",tileID(0),"firstFolderPageVisible"){
+                                        probe("press","launcher.next","actualNextPage"){
+                                            guard self.model.launcherPage==1 else{finish("fail_next_page");return}
+                                            probe("visible",tileID(35),"secondFolderPageVisible"){
+                                                recreateLauncher()
+                                                settle{
+                                                    guard self.model.selectedFolder==folderName,self.model.launcherPage==1 else{finish("fail_folder_page_restore");return}
+                                                    probe("visible",tileID(35),"restoredSecondFolderPageVisible"){
+                                                        resetGate()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+45){finish("inconclusive_overall_watchdog")}
     }
@@ -746,8 +825,9 @@ private final class WorkspacePanel:NSPanel {
 // Only compiled and run by the disposable hosted diagnostic. No system
 // permissions are requested, no owner's apps or windows enumerated.
 @MainActor private extension AtlasController {
-    func switchFixtureFront(_ target:Process)->Bool {
-        NSWorkspace.shared.frontmostApplication?.processIdentifier==target.processIdentifier
+    func switchFixtureFront(_ target:NSRunningApplication)->Bool {
+        guard !target.isTerminated,let front=NSWorkspace.shared.frontmostApplication else{return false}
+        return front.processIdentifier==target.processIdentifier && front.isEqual(target)
     }
     func switchFixtureOwnFront()->Bool {
         NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier
@@ -778,7 +858,7 @@ private final class WorkspacePanel:NSPanel {
         // is still foreground. Do not inject input into any unrelated app.
         if switchModifierDown{_ = postSwitchKey(switchModifierKey,down:false,flags:[],modifier:true);switchModifierDown=false}
         keys?.stop();commandTab?.stop();removeMonitors();model.capture.stop()
-        if let target=switchTarget,target.isRunning{target.terminate()}
+        if let target=switchTarget,!target.isTerminated{_ = target.terminate()}
         switchReport["outcome"]=outcome
         switchReport["globalShortcutPresses"]=switchPresses
         if switchMode == .option{switchReport["carbonPresses"]=switchPresses}
@@ -807,15 +887,40 @@ private final class WorkspacePanel:NSPanel {
         interactiveFixture=true
         model.holdToSwitch=true;model.switcherShortcut=switchMode;model.switcherStyle = .titles
         model.thumbnails.removeAll()
-        let proc=Process();proc.executableURL=executable;proc.arguments=["--qa-focus-target"]
-        proc.environment=["ATLAS_FOCUS_QA":"1","PATH":"/usr/bin:/bin","HOME":NSHomeDirectory(),"TMPDIR":NSTemporaryDirectory()]
-        do{try proc.run()}catch{finishSwitchFixture("inconclusive_fixture_launch",to:folder);return}
-        switchTarget=proc
+        // NSRunningApplication.launchDate is available only for apps
+        // launched by LaunchServices. A raw Process helper is therefore
+        // ineligible under production's strict process-identity guard.
+        let config=NSWorkspace.OpenConfiguration()
+        config.arguments=["--qa-focus-target"]
+        config.environment=["ATLAS_FOCUS_QA":"1","PATH":"/usr/bin:/bin","HOME":NSHomeDirectory(),"TMPDIR":NSTemporaryDirectory()]
+        config.createsNewApplicationInstance=true;config.allowsRunningApplicationSubstitution=false
+        config.activates=true;config.promptsUserIfNeeded=false;config.addsToRecentItems=false
+        NSWorkspace.shared.openApplication(at:bundle,configuration:config){[weak self] app,error in
+            Task{@MainActor [weak self] in
+                guard let self,!self.switchFinished else{return}
+                guard error==nil,let app,!app.isTerminated,app.processIdentifier>0,
+                      app.bundleIdentifier=="com.zel0th.AtlasPane.QAFocusTarget",
+                      app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL==bundle.resolvingSymlinksInPath().standardizedFileURL else{
+                    self.finishSwitchFixture("inconclusive_fixture_launchservices_identity",to:folder);return
+                }
+                self.switchTarget=app
+                self.switchReport["launchServicesTarget"]=true
+                self.switchWait(5,condition:{!app.isTerminated && app.launchDate != nil}){ready in
+                    self.switchReport["targetLaunchDateVerified"]=ready
+                    guard ready else{self.finishSwitchFixture("inconclusive_fixture_launchdate",to:folder);return}
+                    self.runSwitchFixtureTarget(app,to:folder)
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+32){[weak self] in self?.finishSwitchFixture("inconclusive_watchdog",to:folder)}
+    }
+    func runSwitchFixtureTarget(_ proc:NSRunningApplication,to folder:URL){
         let ax=AXUIElementCreateApplication(proc.processIdentifier)
         AXUIElementSetMessagingTimeout(ax,0.12)
         var a:AXUIElement?,b:AXUIElement?,targetApp:NSRunningApplication?
         func discover()->Bool{
-            guard proc.isRunning,let app=NSRunningApplication(processIdentifier:proc.processIdentifier),
+            guard !proc.isTerminated,let app=NSRunningApplication(processIdentifier:proc.processIdentifier),
+                  app.isEqual(proc),app.launchDate != nil,app.launchDate==proc.launchDate,
                   app.bundleIdentifier=="com.zel0th.AtlasPane.QAFocusTarget",self.switchFixtureFront(proc),
                   let rows=AX.get(ax,kAXWindowsAttribute) as? [AXUIElement] else{return false}
             let own=rows.prefix(8).filter{w in var pid:pid_t=0;return AXUIElementGetPid(w,&pid) == .success && pid==proc.processIdentifier && AX.string(w,kAXRoleAttribute)==kAXWindowRole}
@@ -927,7 +1032,7 @@ private final class WorkspacePanel:NSPanel {
                 }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline:.now()+25){[weak self] in self?.finishSwitchFixture("inconclusive_watchdog",to:folder)}
+        // Overall watchdog is installed before LaunchServices opens target.
     }
 }
 #endif

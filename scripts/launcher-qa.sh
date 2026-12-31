@@ -33,6 +33,8 @@ root=pathlib.Path("dist/launcher-report")
 launcher=json.loads((root/"report.json").read_text())
 perf=json.loads((root/"perf/report.json").read_text())
 assert launcher.get("menuBarLifecycleOutcome")=="pass_owned_panel_geometry_and_dismissal_paths", launcher
+assert launcher.get("menuBarRetainedOnStaleResign") is True and launcher.get("menuBarRestoredOnOwnAppHide") is True, launcher
+assert launcher.get("menuBarAppInactiveAfterOwnHide") is True, launcher
 assert launcher.get("menuBarScopedAboveMenuLevel") is True and launcher.get("presentationOptionsUnchanged") is True, launcher
 assert launcher.get("menuBarStackingOutcome")!="fail_menu_layer_order", launcher
 assert launcher.get("pagedFolderOutcome")=="pass_folder_page_and_reset", launcher
