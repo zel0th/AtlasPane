@@ -219,9 +219,9 @@ enum AppCatalog {
         // Synthetic symbols remain vector; real file icons get one concrete
         // HiDPI raster instead of an NSImage drawing closure on every draw.
         if path==nil {cache.setObject(source,forKey:key as NSString,cost:pixels*pixels*4);return source}
-        guard let rep=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:pixels,pixelsHigh:pixels,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0),
+        guard let rep=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:pixels,pixelsHigh:pixels,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0),
               let context=NSGraphicsContext(bitmapImageRep:rep) else{return source}
-        NSGraphicsContext.saveGraphicsState();NSGraphicsContext.current=context;context.imageInterpolation = .high
+        NSGraphicsContext.saveGraphicsState();NSGraphicsContext.current=context;context.imageInterpolation = NSImageInterpolation.high
         let rect=CGRect(x:0,y:0,width:CGFloat(pixels),height:CGFloat(pixels))
         context.cgContext.clear(rect)
         source.draw(in:rect,from:.zero,operation:.sourceOver,fraction:1)

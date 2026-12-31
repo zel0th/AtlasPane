@@ -68,7 +68,7 @@ import AtlasPaneCore
             window.orderOut(nil);exit(hardPass ? 0:3)
         }
         guard abs(host.bounds.width-logical.width)<1,abs(host.bounds.height-logical.height)<1,
-              let bitmap=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:5120,pixelsHigh:2880,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)
+              let bitmap=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:5120,pixelsHigh:2880,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)
         else{report["renderOutcome"]="inconclusive_host_geometry_or_bitmap";finish();return}
         bitmap.size=logical;report["bitmapPixels"]=[bitmap.pixelsWide,bitmap.pixelsHigh]
         func render()->Double{let start=ProcessInfo.processInfo.systemUptime;host.layoutSubtreeIfNeeded();host.cacheDisplay(in:host.bounds,to:bitmap);return (ProcessInfo.processInfo.systemUptime-start)*1000}
