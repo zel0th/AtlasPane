@@ -904,15 +904,21 @@ private final class WorkspacePanel:NSPanel {
                     }
                     if self.switchMode == .option {
                         self.switchWait(3,condition:{self.model.thumbnails[eb.id] != nil || self.model.thumbnailOutcome != nil}){_ in
+                            self.switchReport["thumbnailCaptureStatus"]=String(describing:self.model.thumbnailOutcome)
+                            self.switchReport["thumbnailDiagnostics"]=self.model.capture.diagnostics
+                            self.switchReport["thumbnailCount"]=self.model.thumbnails.count
+                            self.switchReport["thumbnailImageDelivered"]=self.model.thumbnails[eb.id] != nil
                             if let image=self.model.thumbnails[eb.id],
-                               let rep=image.representations.first,rep.pixelsWide>0,rep.pixelsHigh>0,rep.pixelsWide<=640,rep.pixelsHigh<=480,
-                               let cg=image.cgImage(forProposedRect:nil,context:nil,hints:nil),
+                               let cg=image.representations.compactMap({$0 as? NSBitmapImageRep}).first?.cgImage ?? image.cgImage(forProposedRect:nil,context:nil,hints:nil),
+                               cg.width>0,cg.height>0,cg.width<=640,cg.height<=480,
                                let color=NSBitmapImageRep(cgImage:cg).colorAt(x:cg.width/2,y:cg.height/2)?.usingColorSpace(.deviceRGB) {
-                                self.switchReport["thumbnailDimensions"]=[rep.pixelsWide,rep.pixelsHigh]
+                                self.switchReport["thumbnailDimensions"]=[cg.width,cg.height]
+                                self.switchReport["thumbnailColorSampled"]=true
                                 self.switchReport["thumbnailCenterBlue"]=Double(color.blueComponent)
                                 self.switchReport["thumbnailCenterRed"]=Double(color.redComponent)
                                 self.switchReport["thumbnailOutcome"]=color.blueComponent>color.redComponent+0.15 ? "pass_exact_owned_B_blue_content":"fail_unexpected_thumbnail_content"
                             }else{
+                                self.switchReport["thumbnailColorSampled"]=false
                                 self.switchReport["thumbnailOutcome"]=self.model.screenGranted ? "inconclusive_or_failed_no_exact_B_thumbnail":"inconclusive_permission_not_granted"
                             }
                             release()

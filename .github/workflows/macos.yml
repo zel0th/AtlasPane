@@ -26,6 +26,7 @@ jobs:
       - name: Build and deterministic unit tests
         run: swift test
       - name: Package and verify
+        id: package
         run: bash scripts/package.sh
       - name: Synthetic AppKit/SwiftUI surface renders
         run: bash scripts/qa.sh
@@ -85,6 +86,7 @@ jobs:
           path: dist/idle-profile
           if-no-files-found: warn
       - name: Native launcher lifecycle, scroll restoration and synthetic 5K A/B
+        if: ${{ always() && !cancelled() && steps.package.outcome == 'success' }}
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash scripts/launcher-qa.sh

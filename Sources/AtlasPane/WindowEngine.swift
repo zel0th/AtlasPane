@@ -348,6 +348,9 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
     }
     private var task: Task<Void,Never>?
     private var requests=LatestRequestQueue<Request>()
+    // Numeric stage counters only; no application, window names, IDs,
+    // error descriptions or images. Used by the disposable native test.
+    private(set) var diagnostics:[String:Int]=[:]
 
     func stop(){
         requests.invalidate()
@@ -357,11 +360,13 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
     }
     func start(_ entries:[WindowEntry],deliver:@escaping(UUID,NSImage)->Void,finish:@escaping(ThumbnailOutcome)->Void) {
         stop()
+        diagnostics=["inputEntries":entries.count]
         guard CGPreflightScreenCaptureAccess() else{finish(.noPermission);return}
         let targets=Array(entries.compactMap {e -> Target? in
             guard let app=e.app,!app.isTerminated,let launched=app.launchDate,let id=e.captureID,let frame=e.frame else{return nil}
             return Target(id:e.id,identity:CaptureIdentity(windowID:id,pid:app.processIdentifier,launchDate:launched,frame:frame,title:e.title),app:app)
         }.prefix(16))
+        diagnostics["targets"]=targets.count
         guard !targets.isEmpty else{finish(.noTargets);return}
         requests.enqueue(Request(targets:targets,deliver:deliver,finish:finish))
         pump()
@@ -374,53 +379,84 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
             if let outcome=await self.run(work.value,ticket:work.ticket),self.requests.isCurrent(work.ticket),!Task.isCancelled {work.value.finish(outcome)}
         }
     }
-    private func canCapture(_ ticket:Int)->Bool {
-        !Task.isCancelled && requests.isCurrent(ticket) && CGPreflightScreenCaptureAccess()
-    }
-    private func freshWindowMatches(_ target:Target)->Bool {
+    private func sameLiveApp(_ target:Target)->Bool {
         let identity=target.identity
-        // One fresh CG entry, not another full desktop census. Revalidate live
-        // process identity, owner, onscreen status, geometry and title just
-        // before asking ScreenCaptureKit for this screenshot.
         guard let app=NSRunningApplication(processIdentifier:identity.pid),!app.isTerminated,
-              !target.app.isTerminated,app.isEqual(target.app),
-              let dicts=CGWindowListCopyWindowInfo([.optionIncludingWindow],identity.windowID) as? [[String:Any]],dicts.count==1,
-              let d=dicts.first,
-              (d[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue==true,
+              !target.app.isTerminated,app.isEqual(target.app),app.launchDate==identity.launchDate else{return false}
+        return true
+    }
+    // .optionIncludingWindow alone is not a documented one-window query:
+    // Apple requires above/below options with it. Request on-screen
+    // metadata, select exactly one known ID and discard all other rows.
+    // The returned Bool is the only value leaving the utility task.
+    nonisolated private static func freshCGIdentityMatches(_ identity:CaptureIdentity)->Bool {
+        guard let rows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] else{return false}
+        let matches=rows.filter{($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value==identity.windowID}
+        guard matches.count==1,let d=matches.first,
+              (d[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue != false,
               (d[kCGWindowLayer as String] as? NSNumber)?.intValue==0,
               let id=(d[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
               let pid=(d[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
               let bounds=d[kCGWindowBounds as String] as? NSDictionary,
               let frame=CGRect(dictionaryRepresentation:bounds as CFDictionary) else{return false}
-        return identity.matches(windowID:id,pid:pid,launchDate:app.launchDate,frame:frame,title:d[kCGWindowName as String] as? String)
+        // Actual process launch date is revalidated by sameLiveApp on
+        // both sides of this metadata-only off-main query.
+        return identity.matches(windowID:id,pid:pid,launchDate:identity.launchDate,frame:frame,title:d[kCGWindowName as String] as? String)
+    }
+    private func freshWindowMatches(_ target:Target) async -> Bool {
+        guard sameLiveApp(target),!Task.isCancelled else{return false}
+        let identity=target.identity
+        let matched=await Task.detached(priority:.utility){Self.freshCGIdentityMatches(identity)}.value
+        return matched && !Task.isCancelled && sameLiveApp(target)
     }
     private func run(_ request:Request,ticket:Int) async -> ThumbnailOutcome? {
+        var stages=diagnostics
+        func count(_ key:String){stages[key,default:0]+=1}
+        defer{if requests.isCurrent(ticket){diagnostics=stages}}
         guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
         guard CGPreflightScreenCaptureAccess() else{return .noPermission}
-        guard let sc=try? await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true) else{return CGPreflightScreenCaptureAccess() ? .unavailable:.noPermission}
+        let sc:SCShareableContent
+        do{sc=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)}
+        catch{stages["shareableErrorCode"]=(error as NSError).code;return CGPreflightScreenCaptureAccess() ? .unavailable:.noPermission}
         var delivered=0
         for target in request.targets{
             guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
             guard CGPreflightScreenCaptureAccess() else{return .noPermission}
             let identity=target.identity
-            guard let app=NSRunningApplication(processIdentifier:identity.pid),
-                  let window=sc.windows.first(where:{$0.windowID==identity.windowID}),
-                  let pid=window.owningApplication?.processID,!app.isTerminated,app.isEqual(target.app),
-                  identity.matches(windowID:window.windowID,pid:pid,launchDate:app.launchDate,frame:window.frame,title:window.title),
-                  freshWindowMatches(target) else{continue}
-            let c=SCStreamConfiguration()
+            guard sameLiveApp(target) else{count("processRejected");continue}
+            guard let window=sc.windows.first(where:{$0.windowID==identity.windowID}) else{count("windowMissingFromSC");continue}
+            guard let pid=window.owningApplication?.processID,pid==identity.pid else{count("scOwnerRejected");continue}
+            guard CaptureIdentity.sameBounds(identity.frame,window.frame) else{count("scBoundsRejected");continue}
+            guard identity.matches(windowID:window.windowID,pid:pid,launchDate:identity.launchDate,frame:window.frame,title:window.title) else{count("scTitleRejected");continue}
+            count("scIdentityMatched")
+            let freshBefore=await freshWindowMatches(target)
+            guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
+            guard CGPreflightScreenCaptureAccess() else{return .noPermission}
+            guard freshBefore,sameLiveApp(target) else{count("freshBeforeRejected");continue}
+            count("freshBeforeMatched")
+            let config=SCStreamConfiguration()
             let aspect=max(window.frame.width,1)/max(window.frame.height,1)
-            c.width=max(1,Int(min(320,240*aspect)))
-            c.height=max(1,Int(min(240,320/aspect)))
-            c.showsCursor=false
+            config.width=max(1,Int(min(320,240*aspect)))
+            config.height=max(1,Int(min(240,320/aspect)))
+            config.showsCursor=false;config.scalesToFit=true;config.ignoreShadowsSingleWindow=true
             let filter=SCContentFilter(desktopIndependentWindow:window)
-            if let image=try? await SCScreenshotManager.captureImage(contentFilter:filter,configuration:c),
-               canCapture(ticket),freshWindowMatches(target){
-                // Guard resident decoded frame costs even if a future API
-                // doesn't honor the requested size exactly.
-                guard image.width<=640,image.height<=480 else{continue}
-                request.deliver(target.id,NSImage(cgImage:image,size:.zero));delivered+=1
+            let image:CGImage
+            do{image=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)}
+            catch{count("captureError");stages["lastCaptureErrorCode"]=(error as NSError).code;continue}
+            count("captureReturned")
+            guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
+            guard CGPreflightScreenCaptureAccess() else{return .noPermission}
+            let freshAfter=await freshWindowMatches(target)
+            guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
+            guard CGPreflightScreenCaptureAccess() else{return .noPermission}
+            guard freshAfter,sameLiveApp(target) else{count("freshAfterRejected");continue}
+            count("freshAfterMatched")
+            // Bound resident decoded frame costs even if the API ignores
+            // the requested output dimensions. No whole-screen fallback.
+            guard image.width>0,image.height>0,image.width<=640,image.height<=480 else{
+                count("oversizeRejected");stages["lastWidth"]=image.width;stages["lastHeight"]=image.height;continue
             }
+            request.deliver(target.id,NSImage(cgImage:image,size:.zero));delivered+=1;count("delivered")
         }
         return CGPreflightScreenCaptureAccess() ? .completed(delivered):.noPermission
     }
