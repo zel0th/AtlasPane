@@ -209,6 +209,16 @@ struct PreferencesSurface:View {
     @ViewBuilder private var launcherSection:some View {
         Section(L("Display","Режим отображения")){
             Toggle(L("Full screen","Полноэкранный режим"),isOn:$model.launcherFullscreen)
+            Picker(L("Screen area","Область экрана"),selection:$model.launcherDisplayArea){
+                Text(L("Keep Dock area clear","Оставлять место для Dock")).tag(LauncherDisplayArea.workArea)
+                Text(L("Include Dock area","Включать область Dock")).tag(LauncherDisplayArea.includeDockArea)
+            }.disabled(!model.launcherFullscreen)
+            Text(L("Does not change system Dock visibility.","Не изменяет системные настройки отображения Dock.")).font(.caption).foregroundStyle(.secondary)
+            Picker(L("Sort by","Сортировать по"),selection:$model.launcherOrdering){
+                Text(L("Custom","Пользовательский")).tag(LauncherOrdering.custom)
+                Text(L("Alphabetical","Алфавитный")).tag(LauncherOrdering.alphabetical)
+            }
+            Text(L("Favorites stay first. Custom order is preserved when switching modes.","Избранное всегда в начале. Пользовательский порядок сохраняется при смене режима.")).font(.caption).foregroundStyle(.secondary)
             Toggle(L("Paged instead of scrolling","Постраничный просмотр вместо прокрутки"),isOn:$model.launcherPaged)
             Stepper(L("Columns","Столбцы")+": \(model.columns)",value:$model.columns,in:4...10)
             Stepper(L("Rows","Строки")+": \(model.launcherRows)",value:$model.launcherRows,in:3...8)

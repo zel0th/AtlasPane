@@ -75,6 +75,8 @@ extension Placement {
     @Published var gap:Double=8{didSet{saveSettings();drag.gap=gap}}
     @Published var switcherStyle:SwitcherStyle = .thumbnails{didSet{saveSettings()}}
     @Published var launcherFullscreen=true{didSet{saveSettings()}}
+    @Published var launcherOrdering:LauncherOrdering = .custom{didSet{saveSettings()}}
+    @Published var launcherDisplayArea:LauncherDisplayArea = .workArea{didSet{saveSettings()}}
     @Published var launcherPaged=false{didSet{saveSettings()}}
     @Published var launcherResumePolicy:LauncherResumePolicy = .afterFiveMinutes{didSet{saveSettings()}}
     @Published var launcherPage=0
@@ -168,6 +170,8 @@ extension Placement {
         excluded=store.string(forKey:"excluded") ?? ""
         switcherStyle=SwitcherStyle(rawValue:store.string(forKey:"switcherStyle") ?? "") ?? .thumbnails
         launcherFullscreen=store.object(forKey:"launcherFullscreen") as? Bool ?? true
+        launcherOrdering=LauncherOrdering(rawValue:store.string(forKey:"launcherOrdering") ?? "") ?? .custom
+        launcherDisplayArea=LauncherDisplayArea(rawValue:store.string(forKey:"launcherDisplayArea") ?? "") ?? .workArea
         launcherPaged=store.bool(forKey:"launcherPaged")
         launcherResumePolicy=LauncherResumePolicy.load(from:store)
         launcherRows=min(max(store.object(forKey:"launcherRows") as? Int ?? 5,3),8)
@@ -202,6 +206,7 @@ extension Placement {
         store.set(holdToSwitch,forKey:"holdToSwitch");store.set(gap,forKey:"gap");store.set(columns,forKey:"columns")
         store.set(switcherStyle.rawValue,forKey:"switcherStyle")
         store.set(launcherFullscreen,forKey:"launcherFullscreen");store.set(launcherPaged,forKey:"launcherPaged")
+        store.set(launcherOrdering.rawValue,forKey:"launcherOrdering");store.set(launcherDisplayArea.rawValue,forKey:"launcherDisplayArea")
         launcherResumePolicy.save(to:store)
         store.set(launcherRows,forKey:"launcherRows");store.set(launcherHideNames,forKey:"launcherHideNames")
         store.set(launcherBackdrop.rawValue,forKey:"launcherBackdrop");store.set(launcherBlur,forKey:"launcherBlur")
@@ -246,9 +251,9 @@ extension Placement {
     var appEntries:[AppEntry]{organizer.entries(apps,query:query,folder:selectedFolder,showHidden:showHidden)}
     var launchItems:[LauncherItem] {
         guard visible,page == .launcher else{
-            return LauncherProjectionCache.project(apps:apps,organizer:organizer,query:query,folder:selectedFolder,showHidden:showHidden,searchHidden:launcherSearchHidden)
+            return LauncherProjectionCache.project(apps:apps,organizer:organizer,query:query,folder:selectedFolder,showHidden:showHidden,searchHidden:launcherSearchHidden,customOrder:launcherOrdering == .custom)
         }
-        return launcherProjection.items(apps:apps,organizer:organizer,query:query,folder:selectedFolder,showHidden:showHidden,searchHidden:launcherSearchHidden)
+        return launcherProjection.items(apps:apps,organizer:organizer,query:query,folder:selectedFolder,showHidden:showHidden,searchHidden:launcherSearchHidden,customOrder:launcherOrdering == .custom)
     }
     var folderNames:[String]{Array(Set(organizer.folders.values)).sorted()}
     func show(_ p:Page,hotkey:Bool=false,reverse:Bool=false){
@@ -478,6 +483,7 @@ extension Placement {
         }
     }
     func moveApp(_ source:String,before target:String){
+        guard launcherOrdering == .custom else{return}
         guard apps.contains(where:{$0.id==source}),apps.contains(where:{$0.id==target}) else{return}
         if organizer.order.isEmpty{
             organizer.order=organizer.entries(apps,query:"",folder:nil,showHidden:true).map(\.id)

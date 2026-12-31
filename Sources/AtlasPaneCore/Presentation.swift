@@ -69,23 +69,38 @@ public struct LauncherItem:Identifiable,Equatable {
     }
 }
 
+public enum LauncherOrdering:String,CaseIterable,Codable,Hashable {
+    case custom, alphabetical
+}
+public enum LauncherDisplayArea:String,CaseIterable,Codable,Hashable {
+    case workArea, includeDockArea
+    // Reserve the menu-bar top edge even in Dock-area mode. Never modify
+    // global Dock visibility, level or auto-hide preferences.
+    public func frame(display:CGRect,visible:CGRect)->CGRect {
+        let safe=display.intersection(visible)
+        guard !display.isEmpty,!display.isInfinite,!display.isNull,!safe.isNull,!safe.isEmpty else{return visible}
+        guard self == .includeDockArea else{return safe}
+        return CGRect(x:display.minX,y:display.minY,width:display.width,height:safe.maxY-display.minY)
+    }
+}
+
 // One projection only, not an unbounded per-query cache. The model invalidates
 // when the source catalog or organizer changes, and releases it on panel close.
 public struct LauncherProjectionCache {
     private struct Key:Equatable {
-        let query:String, folder:String?, showHidden:Bool, searchHidden:Bool
+        let query:String, folder:String?, showHidden:Bool, searchHidden:Bool, customOrder:Bool
     }
     private var cached:(key:Key,items:[LauncherItem])?
     public init(){}
     public mutating func invalidate(){cached=nil}
-    public static func project(apps:[AppEntry],organizer:Organizer,query:String,folder:String?,showHidden:Bool,searchHidden:Bool)->[LauncherItem]{
-        let entries=organizer.entries(apps,query:query,folder:query.isEmpty ? folder:nil,showHidden:showHidden || (!query.isEmpty && searchHidden))
+    public static func project(apps:[AppEntry],organizer:Organizer,query:String,folder:String?,showHidden:Bool,searchHidden:Bool,customOrder:Bool=true)->[LauncherItem]{
+        let entries=organizer.entries(apps,query:query,folder:query.isEmpty ? folder:nil,showHidden:showHidden || (!query.isEmpty && searchHidden),customOrder:customOrder)
         return LauncherItem.group(entries:entries,folderByID:organizer.folders,groupFolders:query.isEmpty && folder==nil)
     }
-    public mutating func items(apps:[AppEntry],organizer:Organizer,query:String,folder:String?,showHidden:Bool,searchHidden:Bool)->[LauncherItem]{
-        let key=Key(query:query,folder:folder,showHidden:showHidden,searchHidden:searchHidden)
+    public mutating func items(apps:[AppEntry],organizer:Organizer,query:String,folder:String?,showHidden:Bool,searchHidden:Bool,customOrder:Bool=true)->[LauncherItem]{
+        let key=Key(query:query,folder:folder,showHidden:showHidden,searchHidden:searchHidden,customOrder:customOrder)
         if let cached,cached.key==key{return cached.items}
-        let result=Self.project(apps:apps,organizer:organizer,query:query,folder:folder,showHidden:showHidden,searchHidden:searchHidden)
+        let result=Self.project(apps:apps,organizer:organizer,query:query,folder:folder,showHidden:showHidden,searchHidden:searchHidden,customOrder:customOrder)
         cached=(key,result);return result
     }
 }

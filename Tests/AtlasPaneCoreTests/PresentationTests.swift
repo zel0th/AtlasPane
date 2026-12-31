@@ -103,6 +103,30 @@ final class PresentationTests:XCTestCase {
             print("ATLAS_LAUNCHER_PROJECTION_BENCH count=\(count) reads=40 baseline_ns=\(before.sorted()[3]) cached_ns=\(after.sorted()[3]) samples=6")
         }
     }
+    func testAlphabeticalLauncherPreservesCustomOrderAndCacheKey(){
+        let apps=[AppEntry(path:"a",name:"Alpha",bundleID:"a"),AppEntry(path:"b",name:"Beta",bundleID:"b"),AppEntry(path:"z",name:"Zulu",bundleID:"z")]
+        var organizer=Organizer()
+        organizer.order=["b","a","z"];organizer.favorites=["z"]
+        var cache=LauncherProjectionCache()
+        func ids(_ custom:Bool)->[String]{
+            cache.items(apps:apps,organizer:organizer,query:"",folder:nil,showHidden:false,searchHidden:true,customOrder:custom).map(\.id)
+        }
+        XCTAssertEqual(ids(true),["app:z","app:b","app:a"])
+        XCTAssertEqual(ids(false),["app:z","app:a","app:b"])
+        XCTAssertEqual(ids(true),["app:z","app:b","app:a"])
+        XCTAssertEqual(organizer.order,["b","a","z"])
+    }
+    func testLauncherScreenAreaAlwaysReservesTopEdge(){
+        let display=CGRect(x:-1200,y:-300,width:1200,height:800)
+        let bottomDock=CGRect(x:-1200,y:-235,width:1200,height:706)
+        XCTAssertEqual(LauncherDisplayArea.workArea.frame(display:display,visible:bottomDock),bottomDock)
+        XCTAssertEqual(LauncherDisplayArea.includeDockArea.frame(display:display,visible:bottomDock),CGRect(x:-1200,y:-300,width:1200,height:771))
+        let leftDock=CGRect(x:-1130,y:-300,width:1130,height:771)
+        XCTAssertEqual(LauncherDisplayArea.includeDockArea.frame(display:display,visible:leftDock),CGRect(x:-1200,y:-300,width:1200,height:771))
+        let noDock=CGRect(x:-1200,y:-300,width:1200,height:771)
+        XCTAssertEqual(LauncherDisplayArea.workArea.frame(display:display,visible:noDock),noDock)
+        XCTAssertEqual(LauncherDisplayArea.includeDockArea.frame(display:display,visible:noDock),noDock)
+    }
     func testPagination(){
         XCTAssertEqual(LauncherItem.pageCount(total:0,columns:7,rows:5),1)
         XCTAssertEqual(LauncherItem.pageCount(total:35,columns:7,rows:5),1)

@@ -205,7 +205,7 @@ private final class WorkspacePanel:NSPanel {
         guard let panel,let display else{return}
         let visible=display.visibleFrame
         if model.page == .launcher && model.launcherFullscreen{
-            panel.setFrame(visible,display:true);return
+            panel.setFrame(model.launcherDisplayArea.frame(display:display.frame,visible:visible),display:true);return
         }
         let size:NSSize
         if model.page == .windows {

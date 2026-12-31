@@ -127,9 +127,9 @@ public struct Organizer: Codable, Equatable {
     public var order: [String] = []
     public init() {}
     public func name(_ app: AppEntry) -> String { aliases[app.id] ?? app.name }
-    public func entries(_ entries: [AppEntry], query: String, folder: String?, showHidden: Bool = false) -> [AppEntry] {
+    public func entries(_ entries: [AppEntry], query: String, folder: String?, showHidden: Bool = false, customOrder: Bool = true) -> [AppEntry] {
         var rank: [String: Int] = [:]
-        for (i, id) in order.enumerated() where rank[id] == nil { rank[id] = i }
+        if customOrder { for (i, id) in order.enumerated() where rank[id] == nil { rank[id] = i } }
         return entries.filter { e in
             (showHidden || !hidden.contains(e.id)) &&
             (folder == nil || folders[e.id] == folder) &&
