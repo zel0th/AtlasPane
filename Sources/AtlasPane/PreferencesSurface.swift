@@ -219,6 +219,8 @@ struct PreferencesSurface:View {
                 Text(L("Alphabetical","Алфавитный")).tag(LauncherOrdering.alphabetical)
             }
             Text(L("Favorites stay first. Custom order is preserved when switching modes.","Избранное всегда в начале. Пользовательский порядок сохраняется при смене режима.")).font(.caption).foregroundStyle(.secondary)
+            Toggle(L("Free placement","Свободное размещение"),isOn:$model.launcherFreePlacement).disabled(model.launcherOrdering != .custom)
+            Text(L("Move apps and folders into empty cells on the main grid. Use app settings to assign a folder.","Перемещайте приложения и папки в свободные ячейки главного меню. Назначение папки доступно в меню приложения.")).font(.caption).foregroundStyle(.secondary)
             Toggle(L("Paged instead of scrolling","Постраничный просмотр вместо прокрутки"),isOn:$model.launcherPaged)
             Stepper(L("Columns","Столбцы")+": \(model.columns)",value:$model.columns,in:4...10)
             Stepper(L("Rows","Строки")+": \(model.launcherRows)",value:$model.launcherRows,in:3...8)

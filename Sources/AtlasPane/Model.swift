@@ -48,8 +48,9 @@ extension Placement {
     @Published var selected:UUID?
     @Published var thumbnails:[UUID:NSImage]=[:]
     private var launcherProjection=LauncherProjectionCache()
-    @Published var apps:[AppEntry]=[]{didSet{launcherProjection.invalidate()}}
-    @Published var organizer=Organizer(){didSet{launcherProjection.invalidate();persist(organizer,key:"organizer")}}
+    private var freeGridCache:(padding:Int,showHidden:Bool,cells:[LauncherGridCell])?
+    @Published var apps:[AppEntry]=[]{didSet{launcherProjection.invalidate();freeGridCache=nil}}
+    @Published var organizer=Organizer(){didSet{launcherProjection.invalidate();freeGridCache=nil;persist(organizer,key:"organizer")}}
     @Published var layouts:[SavedLayout]=[]{didSet{persist(layouts,key:"layouts")}}
     @Published var query=""
     @Published var selectedFolder:String?=nil
@@ -75,6 +76,7 @@ extension Placement {
     @Published var gap:Double=8{didSet{saveSettings();drag.gap=gap}}
     @Published var switcherStyle:SwitcherStyle = .thumbnails{didSet{saveSettings()}}
     @Published var launcherFullscreen=true{didSet{saveSettings()}}
+    @Published var launcherFreePlacement=false{didSet{saveSettings();freeGridCache=nil}}
     @Published var launcherOrdering:LauncherOrdering = .custom{didSet{saveSettings()}}
     @Published var launcherDisplayArea:LauncherDisplayArea = .workArea{didSet{saveSettings()}}
     @Published var launcherPaged=false{didSet{saveSettings()}}
@@ -170,6 +172,7 @@ extension Placement {
         excluded=store.string(forKey:"excluded") ?? ""
         switcherStyle=SwitcherStyle(rawValue:store.string(forKey:"switcherStyle") ?? "") ?? .thumbnails
         launcherFullscreen=store.object(forKey:"launcherFullscreen") as? Bool ?? true
+        launcherFreePlacement=store.bool(forKey:"launcherFreePlacement")
         launcherOrdering=LauncherOrdering(rawValue:store.string(forKey:"launcherOrdering") ?? "") ?? .custom
         launcherDisplayArea=LauncherDisplayArea(rawValue:store.string(forKey:"launcherDisplayArea") ?? "") ?? .workArea
         launcherPaged=store.bool(forKey:"launcherPaged")
@@ -206,6 +209,7 @@ extension Placement {
         store.set(holdToSwitch,forKey:"holdToSwitch");store.set(gap,forKey:"gap");store.set(columns,forKey:"columns")
         store.set(switcherStyle.rawValue,forKey:"switcherStyle")
         store.set(launcherFullscreen,forKey:"launcherFullscreen");store.set(launcherPaged,forKey:"launcherPaged")
+        store.set(launcherFreePlacement,forKey:"launcherFreePlacement")
         store.set(launcherOrdering.rawValue,forKey:"launcherOrdering");store.set(launcherDisplayArea.rawValue,forKey:"launcherDisplayArea")
         launcherResumePolicy.save(to:store)
         store.set(launcherRows,forKey:"launcherRows");store.set(launcherHideNames,forKey:"launcherHideNames")
@@ -255,10 +259,24 @@ extension Placement {
         }
         return launcherProjection.items(apps:apps,organizer:organizer,query:query,folder:selectedFolder,showHidden:showHidden,searchHidden:launcherSearchHidden,customOrder:launcherOrdering == .custom)
     }
+    var freePlacementActive:Bool{launcherFreePlacement && launcherOrdering == .custom && selectedFolder==nil && query.isEmpty}
+    var freeGridCells:[LauncherGridCell]{
+        guard freePlacementActive else{return []}
+        let padding=min(10,max(4,columns))*(launcherPaged ? min(8,max(3,launcherRows)):1)
+        if let cached=freeGridCache,cached.padding==padding,cached.showHidden==showHidden{return cached.cells}
+        let cells=LauncherFreeGrid.cells(items:launchItems,saved:organizer.freeSlots ?? [:],padding:padding)
+        if visible && page == .launcher{freeGridCache=(padding,showHidden,cells)}
+        return cells
+    }
+    func moveFreeItem(_ id:String,to index:Int){
+        guard visible,page == .launcher,freePlacementActive,
+              let slots=LauncherFreeGrid.move(id,to:index,cells:freeGridCells) else{return}
+        organizer.freeSlots=slots
+    }
     var folderNames:[String]{Array(Set(organizer.folders.values)).sorted()}
     func show(_ p:Page,hotkey:Bool=false,reverse:Bool=false){
         if p != .launcher && page == .launcher {
-            launcherProjection.invalidate()
+            launcherProjection.invalidate();freeGridCache=nil
             if visible {launcherLastClosed=Date()}
             wallpaperRevision+=1;wallpaper=nil
         }
@@ -300,7 +318,7 @@ extension Placement {
         }
     }
     func closePanel(){
-        launcherProjection.invalidate()
+        launcherProjection.invalidate();freeGridCache=nil
         if visible && page == .launcher {launcherLastClosed=Date()}
         visible=false;generation+=1;capture.stop();wallpaperRevision+=1;wallpaper=nil
         if !fixture{thumbnails.removeAll();windows.removeAll();selected=nil;icons.clear()}

@@ -321,7 +321,7 @@ private final class WorkspacePanel:NSPanel {
         let scenes:[(page:Page,section:PreferenceSection,name:String,keepOpen:Bool)]=[
             (.windows,.general,"windows",false),(.windows,.general,"windows-search",true),
             (.layout,.layouts,"layout",false),(.launcher,.launcher,"launcher",false),
-            (.launcher,.launcher,"launcher-folder",false),
+            (.launcher,.launcher,"launcher-free-grid",false),(.launcher,.launcher,"launcher-folder",false),
             (.settings,.general,"settings",false),(.settings,.filters,"filters",false),
             (.settings,.launcher,"launcher-settings",false),(.settings,.launcherBehavior,"launcher-behavior",false)]
         func render(_ index:Int){
@@ -329,7 +329,13 @@ private final class WorkspacePanel:NSPanel {
             let scene=scenes[index]
             model.holdToSwitch = !scene.keepOpen
             if scene.page == .settings {model.preferenceSection=scene.section}
+            model.launcherFreePlacement=scene.name=="launcher-free-grid"
             show(scene.page)
+            if scene.name=="launcher-free-grid"{
+                if let id=model.launchItems.first?.id,let vacancy=model.freeGridCells.first(where:{$0.item==nil})?.index{
+                    model.moveFreeItem(id,to:vacancy)
+                }
+            }
             if scene.name=="launcher-folder"{
                 let title=L("Applications","Программы")
                 for app in model.apps.prefix(10){model.organizer.folders[app.id]=title}

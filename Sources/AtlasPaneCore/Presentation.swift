@@ -105,11 +105,59 @@ public struct LauncherProjectionCache {
     }
 }
 
+public struct LauncherGridCell:Identifiable,Equatable {
+    public let index:Int,item:LauncherItem?
+    public var id:String{item?.id ?? "empty:"+String(index)}
+}
+// Explicit linear positions, stable across page/column changes; only a single
+// root projection. Reserve a bounded grid and never lossy-truncate the catalog.
+public enum LauncherFreeGrid {
+    public static let maxSlots=2400
+    public static func cells(items:[LauncherItem],saved:[String:Int],padding:Int)->[LauncherGridCell]{
+        let step=max(1,min(80,padding))
+        var placed:[Int:LauncherItem]=[:],pending:[LauncherItem]=[]
+        for item in items{
+            if let slot=saved[item.id],slot>=0,slot<maxSlots,placed[slot]==nil{placed[slot]=item}
+            else{pending.append(item)}
+        }
+        var next=(placed.keys.max() ?? -1)+1
+        var gap=0
+        for item in pending{
+            if next<maxSlots{placed[next]=item;next+=1}
+            else{
+                while placed[gap] != nil{gap+=1}
+                placed[gap]=item
+            }
+        }
+        let used=(placed.keys.max() ?? -1)+1
+        // At least one visible empty destination, but never create an unbounded
+        // sparse array because of imported positions.
+        let length=min(max(maxSlots,items.count),max(step,((used+step)/step)*step))
+        return (0..<length).map{LauncherGridCell(index:$0,item:placed[$0])}
+    }
+    public static func move(_ id:String,to destination:Int,cells:[LauncherGridCell])->[String:Int]?{
+        guard destination>=0,destination<maxSlots,
+              let source=cells.first(where:{$0.item?.id==id}),source.index != destination,
+              source.index<maxSlots,let target=cells.first(where:{$0.index==destination}) else{return nil}
+        var result:[String:Int]=[:]
+        for cell in cells{
+            if let item=cell.item,cell.index<maxSlots{result[item.id]=cell.index}
+        }
+        result[id]=destination
+        if let occupant=target.item{result[occupant.id]=source.index}
+        return result
+    }
+}
+
 public extension Organizer {
     var validForImport:Bool {
         let ids=Array(favorites)+Array(hidden)+Array(folders.keys)+Array(aliases.keys)+order
         guard ids.count<=7200,folders.count<=1200,aliases.count<=1200,order.count<=1200,
               favorites.count<=1200,hidden.count<=1200 else{return false}
+        if let freeSlots {
+            guard freeSlots.count<=1200,freeSlots.keys.allSatisfy({$0.utf8.count<=4103 && ($0.hasPrefix("app:") || $0.hasPrefix("folder:"))}),
+                  freeSlots.values.allSatisfy({$0>=0 && $0<LauncherFreeGrid.maxSlots}),Set(freeSlots.values).count==freeSlots.count else{return false}
+        }
         return ids.allSatisfy{!$0.isEmpty && $0.utf8.count<=4096}
             && folders.values.allSatisfy{!$0.isEmpty && $0.count<=60}
             && aliases.values.allSatisfy{!$0.isEmpty && $0.count<=80}

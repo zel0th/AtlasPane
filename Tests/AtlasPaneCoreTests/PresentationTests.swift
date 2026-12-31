@@ -127,6 +127,42 @@ final class PresentationTests:XCTestCase {
         XCTAssertEqual(LauncherDisplayArea.workArea.frame(display:display,visible:noDock),noDock)
         XCTAssertEqual(LauncherDisplayArea.includeDockArea.frame(display:display,visible:noDock),noDock)
     }
+    func testFreeGridMoveSwapAndStableHoles(){
+        let apps=(0..<6).map{AppEntry(path:"a\($0)",name:"App \($0)",bundleID:"a\($0)")}
+        let items=LauncherItem.group(entries:apps,folderByID:["a0":"Work","a1":"Work"],groupFolders:true)
+        let cells=LauncherFreeGrid.cells(items:items,saved:[:],padding:7)
+        XCTAssertEqual(cells.count,7)
+        XCTAssertEqual(cells[0].item?.id,"folder:Work")
+        let moved=LauncherFreeGrid.move("folder:Work",to:6,cells:cells)!
+        let sparse=LauncherFreeGrid.cells(items:items,saved:moved,padding:7)
+        XCTAssertNil(sparse[0].item)
+        XCTAssertEqual(sparse[6].item?.id,"folder:Work")
+        XCTAssertEqual(sparse[1].item,cells[1].item)
+        let swapped=LauncherFreeGrid.move("folder:Work",to:1,cells:sparse)!
+        let final=LauncherFreeGrid.cells(items:items,saved:swapped,padding:4)
+        XCTAssertEqual(final[1].item?.id,"folder:Work")
+        XCTAssertEqual(final[6].item,cells[1].item)
+        XCTAssertNil(final[0].item)
+        XCTAssertNil(LauncherFreeGrid.move("not-in-grid",to:0,cells:final))
+        XCTAssertNil(LauncherFreeGrid.move("folder:Work",to:9999,cells:final))
+    }
+    func testFreeGridLegacyJSONAndBoundedImport() throws {
+        let old=Organizer()
+        var imported=try JSONDecoder().decode(Organizer.self,from:JSONEncoder().encode(old))
+        XCTAssertNil(imported.freeSlots)
+        imported.freeSlots=["app:a":2399,"folder:Work":3]
+        XCTAssertTrue(imported.validForImport)
+        XCTAssertEqual(try JSONDecoder().decode(Organizer.self,from:JSONEncoder().encode(imported)),imported)
+        imported.freeSlots=["app:a":3,"folder:Work":3]
+        XCTAssertFalse(imported.validForImport)
+        imported.freeSlots=["app:a":Int.max]
+        XCTAssertFalse(imported.validForImport)
+        let apps=[AppEntry(path:"a",name:"A",bundleID:"a"),AppEntry(path:"b",name:"B",bundleID:"b")]
+        let cells=LauncherFreeGrid.cells(items:LauncherItem.group(entries:apps,folderByID:[:],groupFolders:true),saved:["app:a":Int.max,"app:b":2399],padding:80)
+        XCTAssertEqual(cells.count,2400)
+        XCTAssertEqual(cells[2399].item?.id,"app:b")
+        XCTAssertEqual(cells.compactMap(\.item).count,2)
+    }
     func testPagination(){
         XCTAssertEqual(LauncherItem.pageCount(total:0,columns:7,rows:5),1)
         XCTAssertEqual(LauncherItem.pageCount(total:35,columns:7,rows:5),1)

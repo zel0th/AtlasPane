@@ -173,7 +173,9 @@ struct AppLaunchSurface:View {
     var body:some View {
         let items=model.launchItems
         let cols=min(10,max(4,model.columns)),rows=min(8,max(3,model.launcherRows))
-        let pages=LauncherItem.pageCount(total:items.count,columns:cols,rows:rows)
+        let free=model.freePlacementActive
+        let cells=free ? model.freeGridCells:[]
+        let pages=LauncherItem.pageCount(total:free ? cells.count:items.count,columns:cols,rows:rows)
         let folder=model.query.isEmpty ? model.selectedFolder:nil
         let inFolder=folder != nil
         GeometryReader { geo in
@@ -185,6 +187,7 @@ struct AppLaunchSurface:View {
             let position=min(model.launcherPage,pages-1)
             let first=position*cols*rows
             let displayed=model.launcherPaged ? Array(items.dropFirst(first).prefix(cols*rows)):items
+            let displayedCells=model.launcherPaged ? Array(cells.dropFirst(first).prefix(cols*rows)):cells
             let usedRows=max(1,min(rows,(displayed.count+cols-1)/cols))
             let folderGridHeight=min(folderHeightBudget,cellHeight*CGFloat(usedRows))
             let folderContentFits=cellHeight*CGFloat(max(1,(displayed.count+cols-1)/cols))<=folderGridHeight+0.5
@@ -229,11 +232,22 @@ struct AppLaunchSurface:View {
                         }else{
                             ScrollView{
                                 LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:8),count:cols),spacing:0){
-                                    ForEach(displayed){item in
-                                        Group{
-                                            if let app=item.app{appTile(app,size:iconSize,height:cellHeight,inFolder:inFolder)}
-                                            else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight)}
-                                        }.id(item.id)
+                                    if free{
+                                        ForEach(displayedCells){cell in
+                                            Group{
+                                                if let item=cell.item {
+                                                    if let app=item.app{appTile(app,size:iconSize,height:cellHeight,inFolder:false,freeIndex:cell.index)}
+                                                    else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight,freeIndex:cell.index)}
+                                                }else{emptyCell(cell.index,height:cellHeight)}
+                                            }.id(cell.id)
+                                        }
+                                    }else{
+                                        ForEach(displayed){item in
+                                            Group{
+                                                if let app=item.app{appTile(app,size:iconSize,height:cellHeight,inFolder:inFolder)}
+                                                else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight)}
+                                            }.id(item.id)
+                                        }
                                     }
                                 }.scrollTargetLayout().frame(maxWidth:gridWidth).frame(maxWidth:.infinity)
                                 .background(Color.clear.contentShape(Rectangle()).onTapGesture{
@@ -305,7 +319,7 @@ struct AppLaunchSurface:View {
             .foregroundStyle(!inFolder && model.wallpaper != nil ? Color.white:Color.primary)
             .shadow(color:!inFolder && model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)
     }
-    private func appTile(_ app:AppEntry,size:CGFloat,height:CGFloat,inFolder:Bool)->some View{
+    private func appTile(_ app:AppEntry,size:CGFloat,height:CGFloat,inFolder:Bool,freeIndex:Int?=nil)->some View{
         Button{model.open(app)}label:{
             VStack(spacing:6){
                 icon(app,size:size)
@@ -319,17 +333,17 @@ struct AppLaunchSurface:View {
             Button(L("Rename…","Переименовать…")){editFolder=false;editText=model.organizer.aliases[app.id] ?? "";editApp=app}
             Button(model.organizer.hidden.contains(app.id) ? L("Show again","Показать снова"):L("Hide from launcher","Скрыть в меню")){model.hideApp(app)}
             if !model.fixture{Button(L("Reveal in Finder","Показать в Finder")){NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:app.path)])}}
-        }.onDrag{NSItemProvider(object:app.id as NSString)}
+        }.onDrag{NSItemProvider(object:(freeIndex != nil ? "app:"+app.id:app.id) as NSString)}
         .onDrop(of:[UTType.text],isTargeted:nil){providers in
             guard let provider=providers.first else{return false}
             _=provider.loadObject(ofClass:NSString.self){value,_ in
                 guard let id=value as? String else{return}
-                Task{@MainActor in model.moveApp(id,before:app.id)}
+                Task{@MainActor in if let freeIndex{model.moveFreeItem(id,to:freeIndex)}else{model.moveApp(id,before:app.id)}}
             };return true
         }
     }
-    private func folderTile(_ folder:String,apps:[AppEntry],size:CGFloat,height:CGFloat)->some View{
-        Button{model.selectedFolder=folder;model.resetLauncherPosition()}label:{
+    @ViewBuilder private func folderTile(_ folder:String,apps:[AppEntry],size:CGFloat,height:CGFloat,freeIndex:Int?=nil)->some View{
+        let tile=Button{model.selectedFolder=folder;model.resetLauncherPosition()}label:{
             VStack(spacing:6){
                 LazyVGrid(columns:Array(repeating:GridItem(.fixed(size*0.22),spacing:size*0.065),count:3),spacing:size*0.065){
                     ForEach(Array(apps.prefix(9))){app in icon(app,size:size*0.22)}
@@ -338,12 +352,32 @@ struct AppLaunchSurface:View {
                 if !model.launcherHideNames{name(folder)}
             }.frame(maxWidth:.infinity,minHeight:height)
         }.buttonStyle(.plain).accessibilityLabel(folder).accessibilityIdentifier("launcher.item.folder:"+folder).launcherFixtureRect("launcher.item.folder:"+folder,model:model)
-        .onDrop(of:[UTType.text],isTargeted:nil){providers in
-            guard let provider=providers.first else{return false}
-            _=provider.loadObject(ofClass:NSString.self){value,_ in
-                guard let id=value as? String else{return}
-                Task{@MainActor in if let app=model.apps.first(where:{$0.id==id}){model.assign(app,folder:folder)}}
-            };return true
+        if let freeIndex {
+            tile.onDrag{NSItemProvider(object:("folder:"+folder) as NSString)}
+                .onDrop(of:[UTType.text],isTargeted:nil){providers in dropFree(providers,to:freeIndex)}
+        }else{
+            tile.onDrop(of:[UTType.text],isTargeted:nil){providers in
+                guard let provider=providers.first else{return false}
+                _=provider.loadObject(ofClass:NSString.self){value,_ in
+                    guard let id=value as? String else{return}
+                    Task{@MainActor in if let app=model.apps.first(where:{$0.id==id}){model.assign(app,folder:folder)}}
+                };return true
+            }
         }
+    }
+    private func emptyCell(_ index:Int,height:CGFloat)->some View{
+        RoundedRectangle(cornerRadius:12).strokeBorder(.white.opacity(0.16),style:StrokeStyle(lineWidth:1,dash:[4,5]))
+            .padding(6).frame(maxWidth:.infinity,minHeight:height,maxHeight:height)
+            .contentShape(Rectangle())
+            .accessibilityLabel(L("Empty cell","Свободная ячейка")+" "+String(index+1))
+            .accessibilityIdentifier("launcher.empty:"+String(index))
+            .onDrop(of:[UTType.text],isTargeted:nil){providers in dropFree(providers,to:index)}
+    }
+    private func dropFree(_ providers:[NSItemProvider],to index:Int)->Bool{
+        guard let provider=providers.first else{return false}
+        _=provider.loadObject(ofClass:NSString.self){value,_ in
+            guard let id=value as? String else{return}
+            Task{@MainActor in model.moveFreeItem(id,to:index)}
+        };return true
     }
 }

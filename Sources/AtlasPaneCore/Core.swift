@@ -125,6 +125,8 @@ public struct Organizer: Codable, Equatable {
     public var folders: [String: String] = [:] // stable app path -> folder name
     public var aliases: [String: String] = [:]
     public var order: [String] = []
+    // Optional for compatibility with earlier exported layouts.
+    public var freeSlots: [String:Int]? = nil
     public init() {}
     public func name(_ app: AppEntry) -> String { aliases[app.id] ?? app.name }
     public func entries(_ entries: [AppEntry], query: String, folder: String?, showHidden: Bool = false, customOrder: Bool = true) -> [AppEntry] {
