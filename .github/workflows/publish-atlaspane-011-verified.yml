@@ -1,0 +1,136 @@
+name: Publish verified AtlasPane 0.1.1 preview release
+on:
+  push:
+    branches: [codex/publish-0.1.1]
+    paths: ['.github/workflows/publish-atlaspane-011-verified.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: atlaspane-publish-011
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'zel0th/AtlasPane' && github.ref == 'refs/heads/codex/publish-0.1.1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: zel0th/AtlasPane
+    steps:
+      - name: Verify native run and assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=13149d0efc705cd22b83882ecfdc5ae8d772bb94
+          gh api repos/zel0th/AtlasPane/actions/runs/52940675922 > run.json
+          jq -e --arg sha "$sha" '.head_sha == $sha and .run_attempt == 1 and .status == "completed" and .conclusion == "success"' run.json >/dev/null
+          gh api repos/zel0th/AtlasPane/actions/runs/52940675922/attempts/1/jobs > jobs.json
+          jq -e 'any(.jobs[]; . as $job | .id == 163905829608 and .name == "native" and .conclusion == "success" and all(["Build and deterministic unit tests","Package and verify","Synthetic AppKit/SwiftUI surface renders"][]; . as $step | any($job.steps[]; .name == $step and .conclusion == "success")))' jobs.json >/dev/null
+          gh api repos/zel0th/AtlasPane/actions/artifacts/18320325704 > meta.json
+          jq -e --arg sha "$sha" '.workflow_run.id == 52940675922 and .workflow_run.head_sha == $sha and .expired == false and .size_in_bytes == 1005233 and .digest == "sha256:85acf40d84eefa3a3a6498c01adaa50abca3043140fa70e6da8ce8913ce14176"' meta.json >/dev/null
+          gh api repos/zel0th/AtlasPane/actions/artifacts/18320325704/zip > preview.zip
+          echo '85acf40d84eefa3a3a6498c01adaa50abca3043140fa70e6da8ce8913ce14176  preview.zip' | sha256sum -c
+          unzip -tq preview.zip
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('preview.zip') as z:
+              assert sorted(z.namelist()) == ['AtlasPane-0.1.1-macOS-arm64.zip','SHA256SUMS'], z.namelist()
+              z.extractall('release')
+          PY
+          cd release
+          test "$(wc -l < SHA256SUMS)" = 1
+          grep -Fx 'a65a8ef3cad5e66eb6ad561258b4bca1fa404bb5ed239bb0e22e97911e8bbd0e  AtlasPane-0.1.1-macOS-arm64.zip' SHA256SUMS
+          echo '572275ba06042794ddbd7a1ab1106db087bc4a7060540e51826641cd9322c6e5  SHA256SUMS' | sha256sum -c
+          test "$(wc -c < AtlasPane-0.1.1-macOS-arm64.zip)" = 1010713
+          sha256sum -c SHA256SUMS
+          unzip -tq AtlasPane-0.1.1-macOS-arm64.zip
+          python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile('AtlasPane-0.1.1-macOS-arm64.zip') as z:
+              root='AtlasPane.app/Contents/'
+              p=plistlib.loads(z.read(root+'Info.plist'))
+              assert p['CFBundleShortVersionString']=='0.1.1'
+              assert str(p['CFBundleVersion'])=='2'
+              assert p['CFBundleIdentifier']=='com.zel0th.AtlasPane'
+              assert root+'MacOS/AtlasPane' in z.namelist()
+              assert root+'_CodeSignature/CodeResources' in z.namelist()
+              assert z.read(root+'MacOS/AtlasPane')[:8].hex()=='cffaedfe0c000001'
+          PY
+          cd ..
+          gh api repos/zel0th/AtlasPane/actions/artifacts/18319783474 > screens.json
+          jq -e --arg sha "$sha" '.workflow_run.id == 52940675922 and .workflow_run.head_sha == $sha and .expired == false and .size_in_bytes == 6269793 and .digest == "sha256:fec7e9c00825d58e94fc12cbe85ee06dace6b9488ef1adec9b0ad957bb5f1934"' screens.json >/dev/null
+          gh api repos/zel0th/AtlasPane/actions/artifacts/18319783474/zip > screenshots.zip
+          echo 'fec7e9c00825d58e94fc12cbe85ee06dace6b9488ef1adec9b0ad957bb5f1934  screenshots.zip' | sha256sum -c
+          unzip -tq screenshots.zip
+          unzip -p screenshots.zip ru/settings.png > release/permissions-granted-ru.png
+          echo '09166c839cbf2ba68c7334c2f356b49f1c9a7da2629a8c64b58eee005de69509  release/permissions-granted-ru.png' | sha256sum -c
+          test "$(wc -c < release/permissions-granted-ru.png)" = 82908
+          unzip -p screenshots.zip ru/settings-denied.png > release/permissions-denied-ru.png
+          echo 'c3fdb20c9cbd4fc85fefa9866fd906f8ddf61b87a54ab4498e7a35e72de9fd24  release/permissions-denied-ru.png' | sha256sum -c
+          test "$(wc -c < release/permissions-denied-ru.png)" = 80641
+          unzip -p screenshots.zip ru/settings-dark.png > release/permissions-granted-dark-ru.png
+          echo 'a4050f37bf4e28ada6825bb24042203d9f62b6c497dd542296f8f5c6e5af719c  release/permissions-granted-dark-ru.png' | sha256sum -c
+          test "$(wc -c < release/permissions-granted-dark-ru.png)" = 85503
+          unzip -p screenshots.zip ru/settings-denied-dark.png > release/permissions-denied-dark-ru.png
+          echo '9cbd4dc9a6c4d24cdc896f72d8def46be6c8aae1688500c70eb971e0fb20fed9  release/permissions-denied-dark-ru.png' | sha256sum -c
+          test "$(wc -c < release/permissions-denied-dark-ru.png)" = 83296
+          unzip -p screenshots.zip ru/switcher-shortcuts.png > release/switcher-shortcuts-ru.png
+          echo '991a38a7e2b75917a7f55e84da6b11330f531eb3ad137b7d87cb9ff36dfbcd86  release/switcher-shortcuts-ru.png' | sha256sum -c
+          test "$(wc -c < release/switcher-shortcuts-ru.png)" = 90907
+          unzip -p screenshots.zip ru/launcher-scroll.png > release/launcher-scroll-ru.png
+          echo 'f5b9e82fcc66d3a7523a69299d1a53b7566eed6dfa1622068f004eb315cab4e9  release/launcher-scroll-ru.png' | sha256sum -c
+          test "$(wc -c < release/launcher-scroll-ru.png)" = 643271
+      - name: Publish only after remote asset verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.1.1
+          sha=13149d0efc705cd22b83882ecfdc5ae8d772bb94
+          if gh release view "$tag" >/dev/null 2>&1 || gh api repos/zel0th/AtlasPane/git/ref/tags/"$tag" >/dev/null 2>&1; then
+            echo "Release or tag already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          ## Русский
+          Предварительный выпуск AtlasPane 0.1.1 для macOS, Apple Silicon.
+          - Разрешения собраны в одном разделе настроек: Универсальный доступ, использующее его управление окнами, необязательная запись экрана для миниатюр. Разрешённые возможности отмечены зелёным.
+          - Кнопки открывают соответствующие системные настройки, состояние обновляется при возвращении в AtlasPane. Управление окнами сообщает, когда нет доступа, цели или размещение отклонено.
+          - По желанию можно выбрать Command-Tab вместо Option-Tab либо Control-Option-Tab. Для Command-Tab могут потребоваться дополнительные разрешения; системный переключатель сохраняется при ограничениях macOS.
+          - Убрана непрозрачная белая полоса прокрутки меню приложений; вертикальная прокрутка сохранена.
+          - Ограничения предварительной версии: выдача разрешений на реальном Mac и управление при отключённой записи экрана отдельно не проверены (в CI разрешения уже были предоставлены). Доставка реального жеста прокрутки и проверка стекла в CI не дали однозначного результата. Перетаскивание и несколько мониторов требуют проверки. Системный жест щипка и активные углы не реализованы.
+          ## English
+          AtlasPane 0.1.1 native Apple Silicon preview.
+          - Unified Accessibility/window-control and optional Screen Recording permissions, green granted checks, direct System Settings links and refreshed status on activation. Window placement failures now explain missing access, unavailable targets, or rejected placement.
+          - Optional Command-Tab replacement (Option-Tab remains default; Control-Option-Tab remains available). macOS may require Input Monitoring; protected input and OS restrictions can leave the system switcher in control.
+          - Removed the opaque white launcher scroll indicator while retaining native scrolling.
+          - Preview limits: permission granting on a real Mac and placement with Screen Recording disabled are not independently validated; hosted AX/recording access was already granted. Actual scroll gesture delivery and glass composition were inconclusive. Pointer drag and multiple displays require real-device testing. System pinch and hot corners are not implemented.
+          ## Screenshots / Скриншоты
+          Actual native hosted views with synthetic app/window data.
+          ![Permissions](https://github.com/zel0th/AtlasPane/releases/download/v0.1.1/permissions-granted-ru.png)
+          ![Denied permissions, dark appearance](https://github.com/zel0th/AtlasPane/releases/download/v0.1.1/permissions-denied-dark-ru.png)
+          ![Launcher without opaque white scrollbar](https://github.com/zel0th/AtlasPane/releases/download/v0.1.1/launcher-scroll-ru.png)
+          ## Verification
+          [Native macOS 27 Apple Silicon run](https://github.com/zel0th/AtlasPane/actions/runs/52940675922), attempt 1: 31/31 unit tests, strict ad hoc signature and ARM64 package verification; both EN/RU white-track pixel gates passed (0/714 bright neutral edge pixels). Both actual global Option-Tab and Command-Tab opened the key panel, selected and activated the exact test window on release. Disposable-window focus, left/right placement, restore, saved layout and stale-window rejection passed, as did launcher folder/page restoration. Screen Recording preflight was true; glass composition and actual wheel delivery were inconclusive. Hosted 60-second idle peak physical footprint about 10.91 MiB; CPU 0.000308% of one core. Ad hoc signed, not Apple-notarized.
+          NOTES
+          gh release create "$tag" release/AtlasPane-0.1.1-macOS-arm64.zip release/SHA256SUMS release/permissions-granted-ru.png release/permissions-denied-ru.png release/permissions-granted-dark-ru.png release/permissions-denied-dark-ru.png release/switcher-shortcuts-ru.png release/launcher-scroll-ru.png --target "$sha" --title 'AtlasPane 0.1.1 — Native preview' --notes-file notes.md --draft --prerelease
+          rid=$(gh api repos/zel0th/AtlasPane/releases --paginate | jq -s -er '[.[][] | select(.tag_name == "v0.1.1" and .draft == true)] | if length == 1 then .[0].id else error("Expected one matching draft") end')
+          gh api repos/zel0th/AtlasPane/releases/"$rid"/assets > assets.json
+          jq -e 'length == 8 and all(.[]; .state == "uploaded")' assets.json >/dev/null
+          for f in release/*; do
+            name=$(basename "$f")
+            digest=$(sha256sum "$f" | cut -d' ' -f1)
+            size=$(stat -c %s "$f")
+            jq -e --arg n "$name" --arg digest "sha256:$digest" --argjson size "$size" 'any(.[]; .name == $n and .digest == $digest and .size == $size)' assets.json >/dev/null
+          done
+          gh release edit "$tag" --draft=false --prerelease
+          gh api repos/zel0th/AtlasPane/releases/tags/"$tag" > published.json
+          jq -e --arg sha "$sha" '.tag_name=="v0.1.1" and .target_commitish==$sha and .draft==false and .prerelease==true and (.assets | length)==8' published.json >/dev/null
+          gh api repos/zel0th/AtlasPane/git/ref/tags/"$tag" | jq -e --arg sha "$sha" '.object.type=="commit" and .object.sha==$sha' >/dev/null
+          for f in release/*; do
+            name=$(basename "$f")
+            digest=$(sha256sum "$f" | cut -d' ' -f1)
+            size=$(stat -c %s "$f")
+            jq -e --arg n "$name" --arg digest "sha256:$digest" --argjson size "$size" 'any(.assets[]; .name==$n and .digest==$digest and .size==$size and .state=="uploaded")' published.json >/dev/null
+          done
+          jq '{tag_name, target_commitish, draft, prerelease, assets: [.assets[] | {name, size, digest}]}' published.json
