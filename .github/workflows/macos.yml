@@ -63,3 +63,14 @@ jobs:
           name: atlaspane-disposable-glass-report
           path: dist/glass-report
           if-no-files-found: warn
+      - name: Actual global Option-Tab and release on disposable windows
+        continue-on-error: true
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/switch-qa.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: atlaspane-disposable-switch-report
+          path: dist/switch-report
+          if-no-files-found: warn

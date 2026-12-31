@@ -97,6 +97,9 @@ extension Placement {
     var dismiss:(()->Void)?
     var dismissAfterActivation:(()->Void)?
     var windowReady:(()->Void)?
+#if ATLAS_SWITCH_QA
+    var qaFocus:((WindowEntry)->Void)?
+#endif
     private var visible=false
     private var generation=0
     private var pendingSteps=0
@@ -233,7 +236,14 @@ extension Placement {
         visible=true
         generation+=1
         page=p;query="";message="";refreshPermissions()
-        if fixture{return}
+        if fixture{
+#if ATLAS_SWITCH_QA
+            if qaFocus != nil,p == .windows,hotkey,let index=SwitcherSelection.index(start:0,steps:reverse ? -1:1,count:filtered.count){
+                selected=filtered[index].id
+            }
+#endif
+            return
+        }
         desiredStartOffset=0;pendingSteps=0
         switch p{
         case .windows:
@@ -395,7 +405,12 @@ extension Placement {
         if let w=a.first(where:{$0.id==selected}) ?? a.first{focus(w)}
     }
     func focus(_ w:WindowEntry){
-        if fixture{return}
+        if fixture{
+#if ATLAS_SWITCH_QA
+            qaFocus?(w)
+#endif
+            return
+        }
         guard page != .windows || (!loadingWindows && windows.contains(where:{$0.id==w.id})) else{return}
         if engine.activate(w){dismissAfterActivation?()}else{message=L("Couldn't focus this window. Refresh or verify Accessibility.","Не удалось активировать окно. Обновите список или проверьте доступ.")}
     }

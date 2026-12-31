@@ -2,6 +2,9 @@ import AppKit
 import SwiftUI
 import Carbon
 import Darwin
+#if ATLAS_SWITCH_QA
+import ApplicationServices
+#endif
 import AtlasPaneCore
 
 private final class WorkspacePanel:NSPanel {
@@ -20,6 +23,16 @@ private final class WorkspacePanel:NSPanel {
     private var commitPending=false
     private var isShowing=false
     private let fixture:Bool
+#if ATLAS_SWITCH_QA
+    private var interactiveFixture=false
+    private var switchReport:[String:Any]=[:]
+    private var switchTarget:Process?
+    private var switchOptionDown=false
+    private var switchFinished=false
+    private var switchPresses=0
+    private var switchLocalTabs=0
+    private var switchReleases=0
+#endif
     private let qaPath:String?
     private lazy var model=AtlasModel(fixture:fixture)
     init(fixture:Bool,qaPath:String?){self.fixture=fixture;self.qaPath=qaPath;super.init()}
@@ -29,6 +42,11 @@ private final class WorkspacePanel:NSPanel {
             NSApp.setActivationPolicy(.regular)
             guard let qaPath else{NSApp.terminate(nil);return}
             model.navigate={[weak self] page in self?.show(page)}
+#if ATLAS_SWITCH_QA
+            if ProcessInfo.processInfo.environment["ATLAS_SWITCH_QA"]=="1" {
+                renderSwitchFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true));return
+            }
+#endif
 #if ATLAS_GLASS_QA
             if ProcessInfo.processInfo.environment["ATLAS_GLASS_QA"]=="1" {
                 renderGlassFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true))
@@ -124,7 +142,16 @@ private final class WorkspacePanel:NSPanel {
         model.shortcutConflicts=h.start(alternative:model.alternateKeys,launcherF4:model.launcherF4);keys=h
     }
     private func handle(_ command:Command){
-        guard model.keysEnabled,!fixture else{return}
+        guard model.keysEnabled else{return}
+#if ATLAS_SWITCH_QA
+        guard !fixture || interactiveFixture else{return}
+        if interactiveFixture {
+            guard command == .windows || command == .windowsBack else{return}
+            switchPresses+=1
+        }
+#else
+        guard !fixture else{return}
+#endif
         switch command{
         case .windows,.windowsBack:
             let reverse=command == .windowsBack
@@ -203,7 +230,11 @@ private final class WorkspacePanel:NSPanel {
         if page == .launcher {model.loadWallpaper(url:display.flatMap{NSWorkspace.shared.desktopImageURL(for:$0)})}
         resizePanel()
         NSApp.activate(ignoringOtherApps:true);panel.makeKeyAndOrderFront(nil)
+#if ATLAS_SWITCH_QA
+        if !fixture || interactiveFixture{installPanelMonitors()}
+#else
         if !fixture{installPanelMonitors()}
+#endif
     }
     private func installPanelMonitors(){
         removeMonitors()
@@ -228,7 +259,12 @@ private final class WorkspacePanel:NSPanel {
                 case kVK_RightArrow:
                     if self.model.page == .windows && self.model.query.isEmpty{self.model.cycle(1);return nil}
                 case kVK_Tab:
-                    if self.model.page == .windows && event.modifierFlags.contains(.option){self.model.cycle(event.modifierFlags.contains(.shift) ? -1:1);return nil}
+                    if self.model.page == .windows && event.modifierFlags.contains(.option){
+#if ATLAS_SWITCH_QA
+                        if self.interactiveFixture {self.switchLocalTabs+=1}
+#endif
+                        self.model.cycle(event.modifierFlags.contains(.shift) ? -1:1);return nil
+                    }
                 default:break
                 }
                 return event
@@ -241,6 +277,9 @@ private final class WorkspacePanel:NSPanel {
     }
     private func commitOnRelease(){
         guard heldSwitch,isShowing,model.page == .windows else{return}
+#if ATLAS_SWITCH_QA
+        if interactiveFixture {switchReleases+=1}
+#endif
         commitSwitcherSelection()
     }
     private func commitSwitcherSelection(){
@@ -297,6 +336,142 @@ private final class WorkspacePanel:NSPanel {
         render(0)
     }
 }
+
+#if ATLAS_SWITCH_QA
+// Only compiled and run by the disposable hosted diagnostic. No system
+// permissions are requested, no owner's apps or windows enumerated.
+@MainActor private extension AtlasController {
+    func switchFixtureFront(_ target:Process)->Bool {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier==target.processIdentifier
+    }
+    func switchFixtureOwnFront()->Bool {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier
+    }
+    func postSwitchKey(_ code:Int,down:Bool,flags:CGEventFlags,modifier:Bool=false)->Bool {
+        // Fail closed if the front app is not one of our two disposable processes.
+        guard let target=switchTarget,switchFixtureFront(target) || switchFixtureOwnFront(),
+              let event=CGEvent(keyboardEventSource:nil,virtualKey:CGKeyCode(code),keyDown:down) else{return false}
+        event.flags=flags
+        if modifier {event.type = .flagsChanged}
+        event.post(tap:.cghidEventTap)
+        return true
+    }
+    func switchWait(_ seconds:Double,condition:@escaping()->Bool,completion:@escaping(Bool)->Void){
+        let deadline=ProcessInfo.processInfo.systemUptime+seconds
+        func step(){
+            if switchFinished{return}
+            if condition(){completion(true)}
+            else if ProcessInfo.processInfo.systemUptime>=deadline{completion(false)}
+            else{DispatchQueue.main.asyncAfter(deadline:.now()+0.05,execute:step)}
+        }
+        step()
+    }
+    func finishSwitchFixture(_ outcome:String,to folder:URL){
+        guard !switchFinished else{return}
+        switchFinished=true
+        // Release only a key this fixture actually posted, while its own app
+        // is still foreground. Do not inject input into any unrelated app.
+        if switchOptionDown{_ = postSwitchKey(kVK_Option,down:false,flags:[],modifier:true);switchOptionDown=false}
+        keys?.stop();removeMonitors()
+        if let target=switchTarget,target.isRunning{target.terminate()}
+        switchReport["outcome"]=outcome
+        switchReport["carbonPresses"]=switchPresses
+        switchReport["localTabEvents"]=switchLocalTabs
+        switchReport["releaseCommits"]=switchReleases
+        do{
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+            let data=try JSONSerialization.data(withJSONObject:switchReport,options:[.prettyPrinted,.sortedKeys])
+            try data.write(to:folder.appendingPathComponent("report.json"),options:.atomic)
+            print(String(decoding:data,as:UTF8.self))
+        }catch{exit(3)}
+        exit(0)
+    }
+    func renderSwitchFixture(to folder:URL){
+        switchReport=["schema":1,"scope":"global_carbon_open_visible_panel_option_release_exact_owned_target","axTrusted":WindowEngine.trusted,
+                      "canPost":CGPreflightPostEventAccess()]
+        guard WindowEngine.trusted,CGPreflightPostEventAccess(),!NSEvent.modifierFlags.contains(.option),
+              let path=ProcessInfo.processInfo.environment["ATLAS_SWITCH_TARGET"] else{
+            finishSwitchFixture("inconclusive_permission_or_modifier_preflight",to:folder);return
+        }
+        let executable=URL(fileURLWithPath:path).standardizedFileURL
+        let bundle=executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        guard bundle.lastPathComponent=="AtlasPaneFocusTarget.app",Bundle(url:bundle)?.bundleIdentifier=="com.zel0th.AtlasPane.QAFocusTarget",
+              executable.lastPathComponent=="AtlasPane" else{finishSwitchFixture("inconclusive_fixture_identity",to:folder);return}
+        interactiveFixture=true
+        model.holdToSwitch=true;model.switcherStyle = .titles
+        model.thumbnails.removeAll()
+        let proc=Process();proc.executableURL=executable;proc.arguments=["--qa-focus-target"]
+        proc.environment=["ATLAS_FOCUS_QA":"1","PATH":"/usr/bin:/bin","HOME":NSHomeDirectory(),"TMPDIR":NSTemporaryDirectory()]
+        do{try proc.run()}catch{finishSwitchFixture("inconclusive_fixture_launch",to:folder);return}
+        switchTarget=proc
+        let ax=AXUIElementCreateApplication(proc.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax,0.12)
+        var a:AXUIElement?,b:AXUIElement?,targetApp:NSRunningApplication?
+        func discover()->Bool{
+            guard proc.isRunning,let app=NSRunningApplication(processIdentifier:proc.processIdentifier),
+                  app.bundleIdentifier=="com.zel0th.AtlasPane.QAFocusTarget",self.switchFixtureFront(proc),
+                  let rows=AX.get(ax,kAXWindowsAttribute) as? [AXUIElement] else{return false}
+            let own=rows.prefix(8).filter{w in var pid:pid_t=0;return AXUIElementGetPid(w,&pid) == .success && pid==proc.processIdentifier && AX.string(w,kAXRoleAttribute)==kAXWindowRole}
+            let aa=own.filter{AX.string($0,kAXTitleAttribute)=="AtlasPane QA Window A"}
+            let bb=own.filter{AX.string($0,kAXTitleAttribute)=="AtlasPane QA Window B"}
+            guard aa.count==1,bb.count==1,!CFEqual(aa[0],bb[0]),
+                  let focused=AX.element(ax,kAXFocusedWindowAttribute),CFEqual(focused,aa[0]) else{return false}
+            a=aa[0];b=bb[0];targetApp=app;return true
+        }
+        switchWait(5,condition:discover){[weak self] ready in
+            guard let self else{return}
+            guard ready,let a,let b,let targetApp else{self.finishSwitchFixture("inconclusive_owned_window_preflight",to:folder);return}
+            self.switchReport["distinctAAndBAndAInitiallyFront"]=true
+            let ea=WindowEntry(app:targetApp,element:a,appName:"QA target",bundleID:targetApp.bundleIdentifier ?? "",title:"AtlasPane QA Window A",frame:AX.frame(a))
+            let eb=WindowEntry(app:targetApp,element:b,appName:"QA target",bundleID:targetApp.bundleIdentifier ?? "",title:"AtlasPane QA Window B",frame:AX.frame(b))
+            self.model.windows=[ea,eb];self.model.selected=ea.id
+            self.model.qaFocus={[weak self] w in
+                guard let self else{return}
+                guard !self.switchFinished else{return}
+                self.switchReport["committedB"]=w.id==eb.id
+                guard w.id==eb.id,let element=w.element,CFEqual(element,b),w.app?.processIdentifier==proc.processIdentifier else{
+                    self.finishSwitchFixture("fail_unexpected_selected_identity",to:folder);return
+                }
+                // Real activation of the independently identified owned target.
+                self.switchReport["activateReturn"]=self.model.engine.activate(w)
+                self.hide(restorePrevious:false)
+                self.switchWait(3,condition:{
+                    guard let focused=AX.element(ax,kAXFocusedWindowAttribute) else{return false}
+                    return self.switchFixtureFront(proc) && CFEqual(focused,b)
+                }){exact in
+                    self.switchReport["exactBFrontAfterRelease"]=exact
+                    self.finishSwitchFixture(exact && self.switchReleases==1 && (self.switchReport["panelKeyAndBSelectedBeforeRelease"] as? Bool == true) ? "pass_global_open_panel_release_exact_B":"inconclusive_or_failed_exact_focus",to:folder)
+                }
+            }
+            let hot=HotKeys{[weak self] command in Task{@MainActor [weak self] in self?.handle(command)}}
+            let conflicts=hot.start(alternative:false,switcherOnly:true);self.keys=hot
+            self.switchReport["shortcutConflicts"]=conflicts
+            guard conflicts==0,self.switchFixtureFront(proc) else{self.finishSwitchFixture("inconclusive_shortcut_registration",to:folder);return}
+            guard self.postSwitchKey(kVK_Option,down:true,flags:.maskAlternate,modifier:true) else{self.finishSwitchFixture("inconclusive_post",to:folder);return}
+            self.switchOptionDown=true
+            self.switchWait(1,condition:{NSEvent.modifierFlags.contains(.option)}){held in
+                self.switchReport["optionHeldPositiveControl"]=held
+                guard held,self.switchFixtureFront(proc) else{self.finishSwitchFixture("inconclusive_modifier_not_delivered",to:folder);return}
+                guard self.postSwitchKey(kVK_Tab,down:true,flags:.maskAlternate),self.postSwitchKey(kVK_Tab,down:false,flags:.maskAlternate) else{
+                    self.finishSwitchFixture("inconclusive_post_tab",to:folder);return
+                }
+                self.switchWait(3,condition:{self.switchPresses==1 && self.isShowing && self.panel?.isKeyWindow==true && self.switchFixtureOwnFront() && self.model.selected==eb.id}){opened in
+                    self.switchReport["panelKeyAndBSelectedBeforeRelease"]=opened
+                    guard opened,self.switchFixtureOwnFront(),NSEvent.modifierFlags.contains(.option) else {
+                        self.finishSwitchFixture(self.switchPresses>0 ? "fail_global_open_or_selection":"inconclusive_hotkey_not_delivered",to:folder);return
+                    }
+                    guard self.postSwitchKey(kVK_Option,down:false,flags:[],modifier:true) else{self.finishSwitchFixture("inconclusive_post_release",to:folder);return}
+                    self.switchOptionDown=false
+                    self.switchWait(3,condition:{self.switchReleases>0}){released in
+                        if !released{self.finishSwitchFixture(NSEvent.modifierFlags.contains(.option) ? "inconclusive_release_not_delivered":"fail_release_not_committed",to:folder)}
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+25){[weak self] in self?.finishSwitchFixture("inconclusive_watchdog",to:folder)}
+    }
+}
+#endif
 
 #if ATLAS_GLASS_QA
 // A compositor capture only of a controlled synthetic swatch; never a desktop

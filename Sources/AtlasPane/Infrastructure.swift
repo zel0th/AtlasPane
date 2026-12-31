@@ -22,7 +22,7 @@ final class HotKeys {
     private let onPress:(Command)->Void
     init(onPress:@escaping(Command)->Void){self.onPress=onPress}
     deinit{stop()}
-    @discardableResult func start(alternative:Bool,launcherF4:Bool=false)->Int {
+    @discardableResult func start(alternative:Bool,launcherF4:Bool=false,switcherOnly:Bool=false)->Int {
         stop()
         var spec=EventTypeSpec(eventClass:OSType(kEventClassKeyboard),eventKind:UInt32(kEventHotKeyPressed))
         let code=InstallEventHandler(GetApplicationEventTarget(),{ _,event,userData in
@@ -51,6 +51,7 @@ final class HotKeys {
             .init(command:.nextDisplay,key:UInt32(kVK_RightArrow),modifiers:ctrl|opt|cmd),
             .init(command:.previousDisplay,key:UInt32(kVK_LeftArrow),modifiers:ctrl|opt|cmd)]
         if launcherF4 {shortcutList.append(.init(command:.launcherF4,key:UInt32(kVK_F4),modifiers:0))}
+        if switcherOnly {shortcutList=shortcutList.filter{$0.command == .windows || $0.command == .windowsBack}}
         for s in shortcutList {
             var ref:EventHotKeyRef?
             let id=EventHotKeyID(signature:0x4154504E,id:s.command.rawValue)

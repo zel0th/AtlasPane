@@ -11,3 +11,20 @@ Even a pass here does not verify the actual switcher UI, keyboard release or per
 ## Regression recorded on macOS 27 arm64
 
 The exact 8fb23cd7 hosted run 52797518177 confirmed the distinct live window B was focused, then closed B while A remained live. The second activation returned true and focused A instead (`reproduced_stale_window_false_success`). The candidate now verifies that the exact AX window is still present in the current process's live window list before any foreground action, rechecks after unminimizing or unhiding, and requires a window-specific operation as well as application activation. Repeat the same disposable fixture after rebuilding; only `pass_target_focus_and_stale_refusal` validates this specific regression. Other real UI paths, hidden/minimized applications, and screen compositing still require independent coverage.
+
+## Global switcher diagnostic
+
+The optional hosted-only switch probe compiles the production controller with
+a fixture-only entry point. It uses two real AX-identified disposable target
+windows, registers only the two switcher Carbon shortcuts, confirms A is
+foreground, checks the posted modifier positive control, opens the actual
+switcher panel with global Option-Tab, verifies the panel is key and B is
+selected before releasing Option, then checks the actual focused AX identity
+is B. Its model does not enumerate other windows or capture the desktop; the
+fixture supplies the two entries explicitly. No permission request or system
+settings modification. A missing input preflight/registration/positive
+control is inconclusive, never proof. A pass only verifies one forward switch
+with the two-entry synthetic catalog; it does not establish arbitrary
+multirow navigation or async enumeration in the live panel. The separate
+engine and buffered-step tests cover those components, not their end-to-end
+combination.
