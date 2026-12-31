@@ -174,73 +174,107 @@ struct AppLaunchSurface:View {
         let items=model.launchItems
         let cols=min(10,max(4,model.columns)),rows=min(8,max(3,model.launcherRows))
         let pages=LauncherItem.pageCount(total:items.count,columns:cols,rows:rows)
+        let folder=model.query.isEmpty ? model.selectedFolder:nil
+        let inFolder=folder != nil
         GeometryReader { geo in
-            let cellHeight=max(64,(geo.size.height-104)/CGFloat(rows))
             let gridWidth=geo.size.width*0.84*CGFloat(model.launcherGridWidth/100)
+            let folderHeightBudget=max(100,geo.size.height-154)
+            let cellHeight=inFolder ? max(58,min(124,folderHeightBudget/CGFloat(rows))) :
+                max(64,(geo.size.height-104)/CGFloat(rows))
             let iconSize=max(28,min(115,min(cellHeight-(model.launcherHideNames ? 12:32),gridWidth/CGFloat(cols)-14)))
+            let position=min(model.launcherPage,pages-1)
+            let first=position*cols*rows
+            let displayed=model.launcherPaged ? Array(items.dropFirst(first).prefix(cols*rows)):items
+            let usedRows=max(1,min(rows,(displayed.count+cols-1)/cols))
+            let folderGridHeight=min(folderHeightBudget,cellHeight*CGFloat(usedRows))
             ZStack{
                 Group{
                     if model.launcherBackdrop == .wallpaper,let wallpaper=model.wallpaper{
                         Image(nsImage:wallpaper).resizable().scaledToFill().frame(width:geo.size.width,height:geo.size.height)
                             .blur(radius:model.launcherBlur).clipped().overlay(.black.opacity(0.12))
                     }else{Rectangle().fill(.ultraThinMaterial)}
-                }.contentShape(Rectangle()).onTapGesture{if model.launcherDismissBlank{model.dismiss?()}}
-                VStack(spacing:14){
-                    HStack(spacing:9){
-                        if model.selectedFolder != nil && model.query.isEmpty{
-                            Button{model.selectedFolder=nil;model.resetLauncherPosition()}label:{Image(systemName:"chevron.left").font(.headline)}.buttonStyle(.plain)
-                                .accessibilityLabel(L("Back to applications","К списку приложений")).accessibilityIdentifier("launcher.back")
-                        }
-                        Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                        TextField(L("Search apps","Поиск приложений"),text:$model.query).textFieldStyle(.plain).focused($searchFocused)
-                        if !model.query.isEmpty{Button{model.query=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.plain)}
-                        Menu{
-                            Button(L("Settings…","Настройки…")){model.navigate?(.settings)}
-                            Button(L("Refresh apps","Обновить список")){model.loadApps(force:true)}
-                            Toggle(L("Show hidden","Показать скрытые"),isOn:$model.showHidden)
-                        }label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton).fixedSize()
-                    }.padding(10).background(.regularMaterial,in:Capsule()).frame(maxWidth:380).padding(.top,16)
-                    if let folder=model.selectedFolder,model.query.isEmpty{Text(folder).font(.title2.weight(.semibold)).foregroundStyle(model.wallpaper != nil ? Color.white:Color.primary).shadow(color:model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)}
-                    if model.loadingApps && items.isEmpty{
-                        ProgressView().frame(maxWidth:.infinity,maxHeight:.infinity)
-                    }else if items.isEmpty{
-                        Text(L("No matching apps","Нет подходящих приложений")).foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
+                }.contentShape(Rectangle()).onTapGesture{
+                    if inFolder{leaveFolder()}
+                    else if model.launcherDismissBlank{model.dismiss?()}
+                }
+                VStack(spacing:inFolder ? 18:14){
+                    if let folder{
+                        HStack(spacing:10){
+                            Button{leaveFolder()}label:{
+                                Image(systemName:"chevron.left").font(.headline).frame(width:30,height:30)
+                            }.buttonStyle(.plain).accessibilityLabel(L("Back to applications","К списку приложений"))
+                                .accessibilityIdentifier("launcher.back")
+                            Text(folder).font(.system(size:24,weight:.medium))
+                                .lineLimit(1)
+                        }.foregroundStyle(model.wallpaper != nil ? Color.white:Color.primary)
+                            .shadow(color:model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)
                     }else{
-                        let position=min(model.launcherPage,pages-1)
-                        let first=position*cols*rows
-                        let displayed=model.launcherPaged ? Array(items.dropFirst(first).prefix(cols*rows)):items
-                        ScrollView{
-                            LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:8),count:cols),spacing:0){
-                                ForEach(displayed){item in
-                                    Group{
-                                        if let app=item.app{appTile(app,size:iconSize,height:cellHeight)}
-                                        else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight)}
-                                    }.id(item.id)
-                                }
-                            }.scrollTargetLayout().frame(maxWidth:gridWidth).frame(maxWidth:.infinity)
-                            .background(Color.clear.contentShape(Rectangle()).onTapGesture{if model.launcherDismissBlank{model.dismiss?()}})
-                        }.accessibilityIdentifier("launcher.scroll").launcherFixtureRect("launcher.scroll",model:model).scrollPosition(id:Binding<String?>(
-                            get:{model.launcherPaged ? nil:model.launcherAnchor},
-                            set:{model.recordLauncherAnchor($0)}
-                        ),anchor:.top)
-                        .scrollDisabled(model.launcherPaged && cellHeight*CGFloat(rows) <= geo.size.height-100)
+                        HStack(spacing:9){
+                            Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                            TextField(L("Search apps","Поиск приложений"),text:$model.query).textFieldStyle(.plain).focused($searchFocused)
+                            if !model.query.isEmpty{Button{model.query=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.plain)}
+                            Menu{
+                                Button(L("Settings…","Настройки…")){model.navigate?(.settings)}
+                                Button(L("Refresh apps","Обновить список")){model.loadApps(force:true)}
+                                Toggle(L("Show hidden","Показать скрытые"),isOn:$model.showHidden)
+                            }label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton).fixedSize()
+                        }.padding(10).background(.regularMaterial,in:Capsule()).frame(maxWidth:380).padding(.top,16)
                     }
-                    if model.launcherPaged && pages>1{
-                        HStack(spacing:14){
-                            Button{model.launcherPage=max(0,model.launcherPage-1)}label:{Image(systemName:"chevron.left")}.accessibilityLabel(L("Previous page","Предыдущая страница")).accessibilityIdentifier("launcher.previous").launcherFixtureRect("launcher.previous",model:model).disabled(model.launcherPage==0)
-                            Text("\(min(model.launcherPage+1,pages)) / \(pages)").font(.caption.monospacedDigit())
-                            Button{model.launcherPage=min(pages-1,model.launcherPage+1)}label:{Image(systemName:"chevron.right")}.accessibilityLabel(L("Next page","Следующая страница")).accessibilityIdentifier("launcher.next").launcherFixtureRect("launcher.next",model:model).disabled(model.launcherPage>=pages-1)
-                        }.buttonStyle(.borderless)
+                    VStack(spacing:12){
+                        if model.loadingApps && items.isEmpty{
+                            ProgressView().frame(maxWidth:.infinity,maxHeight:.infinity).frame(height:inFolder ? folderGridHeight:nil)
+                        }else if items.isEmpty{
+                            Text(L("No matching apps","Нет подходящих приложений")).foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity).frame(height:inFolder ? folderGridHeight:nil)
+                        }else{
+                            ScrollView{
+                                LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:8),count:cols),spacing:0){
+                                    ForEach(displayed){item in
+                                        Group{
+                                            if let app=item.app{appTile(app,size:iconSize,height:cellHeight)}
+                                            else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight)}
+                                        }.id(item.id)
+                                    }
+                                }.scrollTargetLayout().frame(maxWidth:gridWidth).frame(maxWidth:.infinity)
+                                .background(Color.clear.contentShape(Rectangle()).onTapGesture{
+                                    if !inFolder && model.launcherDismissBlank{model.dismiss?()}
+                                })
+                            }.accessibilityIdentifier("launcher.scroll").launcherFixtureRect("launcher.scroll",model:model).scrollPosition(id:Binding<String?>(
+                                get:{model.launcherPaged ? nil:model.launcherAnchor},
+                                set:{model.recordLauncherAnchor($0)}
+                            ),anchor:.top)
+                            .scrollDisabled(model.launcherPaged && (inFolder ? cellHeight*CGFloat(usedRows)<=folderGridHeight : cellHeight*CGFloat(rows)<=geo.size.height-100))
+                            .frame(height:inFolder ? folderGridHeight:nil)
+                        }
+                        if model.launcherPaged && pages>1{
+                            HStack(spacing:14){
+                                Button{model.launcherPage=max(0,model.launcherPage-1)}label:{Image(systemName:"chevron.left")}.accessibilityLabel(L("Previous page","Предыдущая страница")).accessibilityIdentifier("launcher.previous").launcherFixtureRect("launcher.previous",model:model).disabled(model.launcherPage==0)
+                                Text("\(min(model.launcherPage+1,pages)) / \(pages)").font(.caption.monospacedDigit())
+                                Button{model.launcherPage=min(pages-1,model.launcherPage+1)}label:{Image(systemName:"chevron.right")}.accessibilityLabel(L("Next page","Следующая страница")).accessibilityIdentifier("launcher.next").launcherFixtureRect("launcher.next",model:model).disabled(model.launcherPage>=pages-1)
+                            }.buttonStyle(.borderless)
+                        }
+                        if !model.message.isEmpty{Text(model.message).font(.caption)}
                     }
-                    if !model.message.isEmpty{Text(model.message).font(.caption)}
-                }.padding(.bottom,16)
+                    .padding(inFolder ? 18:0)
+                    .frame(maxWidth:inFolder ? max(1,min(geo.size.width-24,gridWidth+36)):.infinity)
+                    .background{
+                        if inFolder{
+                            RoundedRectangle(cornerRadius:30,style:.continuous)
+                                .fill(.ultraThinMaterial)
+                                .overlay{RoundedRectangle(cornerRadius:30,style:.continuous)
+                                    .strokeBorder(.white.opacity(0.16),lineWidth:1)}
+                                .shadow(color:.black.opacity(0.14),radius:18,y:8)
+                        }
+                    }
+                }
+                .padding(.bottom,inFolder ? 0:16)
+                .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:inFolder ? .center:.top)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius:model.launcherFullscreen ? 0:24))
         .launcherFixtureRect("launcher.root",model:model).launcherFixtureSurface(model)
-        .onAppear{searchFocused=true}
+        .onAppear{searchFocused=model.selectedFolder==nil}
         .onChange(of:model.query){_,_ in model.resetLauncherPosition()}
-        .onChange(of:model.selectedFolder){_,_ in model.resetLauncherPosition()}
+        .onChange(of:model.selectedFolder){_,folder in model.resetLauncherPosition();searchFocused=folder==nil}
         .onChange(of:model.launcherPaged){_,_ in model.resetLauncherPosition()}
         .onChange(of:pages){_,new in
             if !model.loadingApps{model.launcherPage=min(model.launcherPage,max(0,new-1))}
@@ -256,6 +290,9 @@ struct AppLaunchSurface:View {
                     Button(L("Save","Сохранить")){if editFolder{model.assign(app,folder:editText)}else{model.alias(app,name:editText)};editApp=nil}.keyboardShortcut(.defaultAction)}
             }.padding(24).frame(width:370)
         }
+    }
+    private func leaveFolder(){
+        model.selectedFolder=nil;model.resetLauncherPosition()
     }
     private func icon(_ app:AppEntry,size:CGFloat)->some View{
         let path=model.fixture ? model.icons.fixturePath(bundleID:app.bundleID):app.path

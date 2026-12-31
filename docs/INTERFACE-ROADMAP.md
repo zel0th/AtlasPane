@@ -88,3 +88,17 @@ is inconclusive. No predetermined click coordinates, TCC changes, global pointer
 posting, application launch, owner's data, or production geometry tracking.
 The original AX traversal remains available as a separate limited diagnostic;
 this pointer probe does not claim that screen-reader traversal is verified.
+
+### Folder presentation and bounded local UI gate
+Folders now use a centered rounded native material card sized for visible rows,
+with the folder name and back action above, retaining the configured columns,
+page/scroll behavior, wallpaper, and icon sizing. Blank space outside closes
+the folder rather than the whole launcher; Escape does the same. Root search
+and settings remain unchanged. Both languages have a new actual native fixture
+render of a 10-item folder. The previous targeted CG pointer probe stopped
+before input because the WindowServer frontmost-point guard failed. Rather
+than relaxing that system guard, the next diagnostic dispatches mouse events
+only inside its own actual key panel via AppKit, derived from real measured
+visible view geometry. It requires local-monitor delivery and state changes;
+this does not establish global WindowServer pointer behavior. A scroll event
+without the correct local window association is reported inconclusive.

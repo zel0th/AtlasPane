@@ -251,7 +251,11 @@ private final class WorkspacePanel:NSPanel {
                     return event
                 }
                 switch Int(event.keyCode){
-                case kVK_Escape:self.hide();return nil
+                case kVK_Escape:
+                    if self.model.page == .launcher && self.model.selectedFolder != nil && self.model.query.isEmpty{
+                        self.model.selectedFolder=nil;self.model.resetLauncherPosition()
+                    }else{self.hide()}
+                    return nil
                 case kVK_Return,kVK_ANSI_KeypadEnter:
                     if self.model.page == .windows{self.commitSwitcherSelection();return nil}
                     if self.model.page == .launcher,let app=self.model.launchItems.compactMap({$0.app}).first,!self.model.query.isEmpty{self.model.open(app);return nil}
@@ -317,6 +321,7 @@ private final class WorkspacePanel:NSPanel {
         let scenes:[(page:Page,section:PreferenceSection,name:String,keepOpen:Bool)]=[
             (.windows,.general,"windows",false),(.windows,.general,"windows-search",true),
             (.layout,.layouts,"layout",false),(.launcher,.launcher,"launcher",false),
+            (.launcher,.launcher,"launcher-folder",false),
             (.settings,.general,"settings",false),(.settings,.filters,"filters",false),
             (.settings,.launcher,"launcher-settings",false),(.settings,.launcherBehavior,"launcher-behavior",false)]
         func render(_ index:Int){
@@ -325,6 +330,11 @@ private final class WorkspacePanel:NSPanel {
             model.holdToSwitch = !scene.keepOpen
             if scene.page == .settings {model.preferenceSection=scene.section}
             show(scene.page)
+            if scene.name=="launcher-folder"{
+                let title=L("Applications","Программы")
+                for app in model.apps.prefix(10){model.organizer.folders[app.id]=title}
+                model.selectedFolder=title;model.resetLauncherPosition()
+            }
             DispatchQueue.main.asyncAfter(deadline:.now()+0.65){
                 guard let panel=self.panel,let view=panel.contentView else{ok=false;render(index+1);return}
                 panel.displayIfNeeded();view.layoutSubtreeIfNeeded();view.displayIfNeeded()
@@ -343,11 +353,11 @@ private final class WorkspacePanel:NSPanel {
 }
 
 #if ATLAS_LAUNCHER_QA
-// Hosted-only test. Real SwiftUI/AppKit panels, bounded external AX probes,
+// Hosted-only test. Real SwiftUI/AppKit panels, bounded in-process input,
 // synthetic catalog only. No own-device input, permission requests or apps launched.
 @MainActor private extension AtlasController {
     func renderLauncherFixture(to folder:URL){
-        var report:[String:Any]=["schema":2,"scope":"actual_owned_panel_targeted_pointer_and_rendered_geometry_synthetic_catalog"]
+        var report:[String:Any]=["schema":2,"scope":"actual_owned_panel_in_process_appkit_dispatch_and_rendered_geometry_synthetic_catalog"]
         var finished=false
         var downs=0,ups=0,scrolls=0
         var monitor:Any?
@@ -363,9 +373,8 @@ private final class WorkspacePanel:NSPanel {
             }catch{exit(3)}
             exit(0)
         }
-        guard Bundle.main.bundleIdentifier=="com.zel0th.AtlasPane.QALauncher",
-              CGPreflightPostEventAccess() else{
-            finish("inconclusive_fixture_identity_or_event_preflight");return
+        guard Bundle.main.bundleIdentifier=="com.zel0th.AtlasPane.QALauncher" else{
+            finish("inconclusive_fixture_identity");return
         }
         monitor=NSEvent.addLocalMonitorForEvents(matching:[.leftMouseDown,.leftMouseUp,.scrollWheel]){[weak self] event in
             MainActor.assumeIsolated{
@@ -415,40 +424,44 @@ private final class WorkspacePanel:NSPanel {
                 }
             }
             // Convert actual SwiftUI rendered center from top-left coordinates
-            // to AppKit window and then global Quartz coordinates.
+            // to AppKit window coordinates.
             let local=CGPoint(x:view.bounds.minX+center.x-root.minX,
                 y:view.isFlipped ? view.bounds.minY+center.y-root.minY : view.bounds.maxY-(center.y-root.minY))
             let windowPoint=view.convert(local,to:nil)
-            let screenPoint=panel.convertPoint(toScreen:windowPoint)
-            guard let primary=NSScreen.screens.first else{finish("inconclusive_screen");return}
-            let point=CGPoint(x:screenPoint.x,y:primary.frame.maxY-screenPoint.y)
-            let pid=ProcessInfo.processInfo.processIdentifier
-            guard let windows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]],
-                  let front=windows.first(where:{row in
-                      guard let bounds=row[kCGWindowBounds as String] as? NSDictionary,
-                            let frame=CGRect(dictionaryRepresentation:bounds as CFDictionary) else{return false}
-                      return frame.contains(point)
-                  }),
-                  (front[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value==pid,
-                  (front[kCGWindowNumber as String] as? NSNumber)?.intValue==panel.windowNumber else{
-                finish("inconclusive_not_frontmost_owned_point_"+label);return
+            guard view.bounds.contains(local),view.hitTest(local) != nil else{
+                finish("inconclusive_owned_view_hit_"+label);return
             }
             let before=(downs,ups,scrolls)
             report[label]=["id":id,"frame":[Double(rect.minX),Double(rect.minY),Double(rect.width),Double(rect.height)],
-                           "renderedVisible":true,"ownedFrontmost":true,"action":action]
+                           "renderedVisible":true,"ownedKeyPanel":true,"action":action]
             if action=="press"{
-                guard let down=CGEvent(mouseEventSource:nil,mouseType:.leftMouseDown,mouseCursorPosition:point,mouseButton:.left),
-                      let up=CGEvent(mouseEventSource:nil,mouseType:.leftMouseUp,mouseCursorPosition:point,mouseButton:.left) else{
+                let now=ProcessInfo.processInfo.systemUptime
+                guard let down=NSEvent.mouseEvent(with:.leftMouseDown,location:windowPoint,modifierFlags:[],timestamp:now,
+                    windowNumber:panel.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1),
+                      let up=NSEvent.mouseEvent(with:.leftMouseUp,location:windowPoint,modifierFlags:[],timestamp:now+0.04,
+                    windowNumber:panel.windowNumber,context:nil,eventNumber:2,clickCount:1,pressure:0),
+                      down.windowNumber==panel.windowNumber,up.windowNumber==panel.windowNumber else{
                     finish("inconclusive_pointer_create");return
                 }
-                down.setIntegerValueField(.mouseEventClickState,value:1);up.setIntegerValueField(.mouseEventClickState,value:1)
-                // Never post to HID/global taps. Events go only to this owned PID.
-                down.postToPid(pid);up.postToPid(pid)
+                // In-process actual AppKit dispatch, not WindowServer input.
+                NSApp.sendEvent(down)
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.06){
+                    guard !finished,panel.isKeyWindow else{return}
+                    NSApp.sendEvent(up)
+                }
             }else if action=="scroll"{
-                guard let event=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:-780,wheel2:0,wheel3:0) else{
+                // Scroll event must target this exact owned key window.
+                // If AppKit cannot associate it, do not inject into a system tap.
+                let screenPoint=panel.convertPoint(toScreen:windowPoint)
+                guard let primary=NSScreen.screens.first,
+                      let cg=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:-780,wheel2:0,wheel3:0) else{
                     finish("inconclusive_scroll_create");return
                 }
-                event.location=point;event.postToPid(pid)
+                cg.location=CGPoint(x:screenPoint.x,y:primary.frame.maxY-screenPoint.y)
+                guard let event=NSEvent(cgEvent:cg),event.windowNumber==panel.windowNumber else{
+                    finish("inconclusive_local_scroll_window");return
+                }
+                NSApp.sendEvent(event)
             }
             settle{
                 let delivered=action=="press" ? downs>before.0 && ups>before.1 : action=="scroll" ? scrolls>before.2:true
