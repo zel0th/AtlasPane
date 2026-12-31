@@ -154,6 +154,7 @@ struct AppLaunchSurface:View {
                     HStack(spacing:9){
                         if model.selectedFolder != nil && model.query.isEmpty{
                             Button{model.selectedFolder=nil;model.resetLauncherPosition()}label:{Image(systemName:"chevron.left").font(.headline)}.buttonStyle(.plain)
+                                .accessibilityLabel(L("Back to applications","К списку приложений")).accessibilityIdentifier("launcher.back")
                         }
                         Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
                         TextField(L("Search apps","Поиск приложений"),text:$model.query).textFieldStyle(.plain).focused($searchFocused)
@@ -183,7 +184,7 @@ struct AppLaunchSurface:View {
                                 }
                             }.scrollTargetLayout().frame(maxWidth:gridWidth).frame(maxWidth:.infinity)
                             .background(Color.clear.contentShape(Rectangle()).onTapGesture{if model.launcherDismissBlank{model.dismiss?()}})
-                        }.scrollPosition(id:Binding<String?>(
+                        }.accessibilityIdentifier("launcher.scroll").scrollPosition(id:Binding<String?>(
                             get:{model.launcherPaged ? nil:model.launcherAnchor},
                             set:{model.recordLauncherAnchor($0)}
                         ),anchor:.top)
@@ -191,9 +192,9 @@ struct AppLaunchSurface:View {
                     }
                     if model.launcherPaged && pages>1{
                         HStack(spacing:14){
-                            Button{model.launcherPage=max(0,model.launcherPage-1)}label:{Image(systemName:"chevron.left")}.disabled(model.launcherPage==0)
+                            Button{model.launcherPage=max(0,model.launcherPage-1)}label:{Image(systemName:"chevron.left")}.accessibilityLabel(L("Previous page","Предыдущая страница")).accessibilityIdentifier("launcher.previous").disabled(model.launcherPage==0)
                             Text("\(min(model.launcherPage+1,pages)) / \(pages)").font(.caption.monospacedDigit())
-                            Button{model.launcherPage=min(pages-1,model.launcherPage+1)}label:{Image(systemName:"chevron.right")}.disabled(model.launcherPage>=pages-1)
+                            Button{model.launcherPage=min(pages-1,model.launcherPage+1)}label:{Image(systemName:"chevron.right")}.accessibilityLabel(L("Next page","Следующая страница")).accessibilityIdentifier("launcher.next").disabled(model.launcherPage>=pages-1)
                         }.buttonStyle(.borderless)
                     }
                     if !model.message.isEmpty{Text(model.message).font(.caption)}
@@ -235,7 +236,7 @@ struct AppLaunchSurface:View {
                 icon(app,size:size)
                 if !model.launcherHideNames{name(model.organizer.name(app))}
             }.frame(maxWidth:.infinity,minHeight:height).opacity(model.organizer.hidden.contains(app.id) ? 0.53:1)
-        }.buttonStyle(.plain).accessibilityLabel(model.organizer.name(app))
+        }.buttonStyle(.plain).accessibilityLabel(model.organizer.name(app)).accessibilityIdentifier("launcher.item.app:"+app.id)
         .contextMenu{
             Button(L("Open","Открыть")){model.open(app)}
             Button(model.organizer.favorites.contains(app.id) ? L("Remove favorite","Убрать из избранного"):L("Favorite","В избранное")){model.favorite(app)}
@@ -261,7 +262,7 @@ struct AppLaunchSurface:View {
                     .frame(width:size,height:size).background(.regularMaterial,in:RoundedRectangle(cornerRadius:size*0.23))
                 if !model.launcherHideNames{name(folder)}
             }.frame(maxWidth:.infinity,minHeight:height)
-        }.buttonStyle(.plain).accessibilityLabel(folder)
+        }.buttonStyle(.plain).accessibilityLabel(folder).accessibilityIdentifier("launcher.item.folder:"+folder)
         .onDrop(of:[UTType.text],isTargeted:nil){providers in
             guard let provider=providers.first else{return false}
             _=provider.loadObject(ofClass:NSString.self){value,_ in

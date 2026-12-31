@@ -85,3 +85,14 @@ jobs:
           name: atlaspane-idle-profile
           path: dist/idle-profile
           if-no-files-found: warn
+      - name: Actual launcher folder, page and scroll restoration
+        continue-on-error: true
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/launcher-qa.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: atlaspane-disposable-launcher-report
+          path: dist/launcher-report
+          if-no-files-found: warn

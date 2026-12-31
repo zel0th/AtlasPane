@@ -1,4 +1,5 @@
 import XCTest
+import Foundation
 import CoreGraphics
 @testable import AtlasPaneCore
 
@@ -74,6 +75,19 @@ final class PresentationTests:XCTestCase {
         XCTAssertEqual(SwitcherSelection.index(start:Int.min,steps:-1,count:4),3)
         XCTAssertEqual(SwitcherSelection.accumulate(Int.max,delta:1),Int.max)
         XCTAssertEqual(SwitcherSelection.accumulate(Int.min,delta:-1),Int.min)
+    }
+    func testLauncherResumePolicyPreferencesRoundTrip() throws {
+        let suite="AtlasPane.QA."+UUID().uuidString
+        let store=try XCTUnwrap(UserDefaults(suiteName:suite))
+        defer{store.removePersistentDomain(forName:suite)}
+        XCTAssertEqual(LauncherResumePolicy.load(from:store),.afterFiveMinutes)
+        for policy in LauncherResumePolicy.allCases {
+            policy.save(to:store)
+            let reopened=try XCTUnwrap(UserDefaults(suiteName:suite))
+            XCTAssertEqual(LauncherResumePolicy.load(from:reopened),policy)
+        }
+        store.set("invalid",forKey:"launcherResumePolicy")
+        XCTAssertEqual(LauncherResumePolicy.load(from:store),.afterFiveMinutes)
     }
     func testLauncherResumePolicyWithoutPolling(){
         let now=Date(timeIntervalSince1970:600)

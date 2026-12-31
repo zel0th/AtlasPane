@@ -106,6 +106,13 @@ public enum SwitcherSelection {
 // background work. The timestamp belongs to the current app session.
 public enum LauncherResumePolicy:String,CaseIterable,Codable,Hashable {
     case alwaysFirst, afterFiveMinutes, remember
+    private static let preferenceKey="launcherResumePolicy"
+    public static func load(from store:UserDefaults)->Self {
+        Self(rawValue:store.string(forKey:preferenceKey) ?? "") ?? .afterFiveMinutes
+    }
+    public func save(to store:UserDefaults){
+        store.set(rawValue,forKey:Self.preferenceKey)
+    }
     public func resets(lastClosed:Date?,now:Date)->Bool {
         guard let lastClosed else{return true}
         let elapsed=now.timeIntervalSince(lastClosed)

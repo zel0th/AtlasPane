@@ -163,7 +163,7 @@ extension Placement {
         switcherStyle=SwitcherStyle(rawValue:store.string(forKey:"switcherStyle") ?? "") ?? .thumbnails
         launcherFullscreen=store.object(forKey:"launcherFullscreen") as? Bool ?? true
         launcherPaged=store.bool(forKey:"launcherPaged")
-        launcherResumePolicy=LauncherResumePolicy(rawValue:store.string(forKey:"launcherResumePolicy") ?? "") ?? .afterFiveMinutes
+        launcherResumePolicy=LauncherResumePolicy.load(from:store)
         launcherRows=min(max(store.object(forKey:"launcherRows") as? Int ?? 5,3),8)
         launcherHideNames=store.bool(forKey:"launcherHideNames")
         launcherSearchHidden=store.object(forKey:"launcherSearchHidden") as? Bool ?? true
@@ -196,6 +196,7 @@ extension Placement {
         store.set(holdToSwitch,forKey:"holdToSwitch");store.set(gap,forKey:"gap");store.set(columns,forKey:"columns")
         store.set(switcherStyle.rawValue,forKey:"switcherStyle")
         store.set(launcherFullscreen,forKey:"launcherFullscreen");store.set(launcherPaged,forKey:"launcherPaged")
+        launcherResumePolicy.save(to:store)
         store.set(launcherRows,forKey:"launcherRows");store.set(launcherHideNames,forKey:"launcherHideNames")
         store.set(launcherBackdrop.rawValue,forKey:"launcherBackdrop");store.set(launcherBlur,forKey:"launcherBlur")
         store.set(launcherGridWidth,forKey:"launcherGridWidth");store.set(launcherOnCursorScreen,forKey:"launcherOnCursorScreen");store.set(launcherF4,forKey:"launcherF4")

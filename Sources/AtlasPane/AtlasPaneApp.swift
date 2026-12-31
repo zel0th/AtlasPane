@@ -47,6 +47,11 @@ private final class WorkspacePanel:NSPanel {
                 renderSwitchFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true));return
             }
 #endif
+#if ATLAS_LAUNCHER_QA
+            if ProcessInfo.processInfo.environment["ATLAS_LAUNCHER_QA"]=="1" {
+                renderLauncherFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true));return
+            }
+#endif
 #if ATLAS_GLASS_QA
             if ProcessInfo.processInfo.environment["ATLAS_GLASS_QA"]=="1" {
                 renderGlassFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true))
@@ -336,6 +341,140 @@ private final class WorkspacePanel:NSPanel {
         render(0)
     }
 }
+
+#if ATLAS_LAUNCHER_QA
+// Hosted-only test. Real SwiftUI/AppKit panels, bounded external AX probes,
+// synthetic catalog only. No own-device input, permission requests or apps launched.
+@MainActor private extension AtlasController {
+    func renderLauncherFixture(to folder:URL){
+        var report:[String:Any]=["schema":1,"scope":"real_launcher_panel_paged_folder_and_scroll_position_synthetic_catalog"]
+        var finished=false
+        func finish(_ outcome:String){
+            guard !finished else{return};finished=true;report["outcome"]=outcome
+            hide(restorePrevious:false)
+            do{
+                try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+                let data=try JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys])
+                try data.write(to:folder.appendingPathComponent("report.json"),options:.atomic)
+                print(String(decoding:data,as:UTF8.self))
+            }catch{exit(3)}
+            exit(0)
+        }
+        guard let helper=ProcessInfo.processInfo.environment["ATLAS_LAUNCHER_HELPER"],
+              URL(fileURLWithPath:helper).lastPathComponent=="atlas-launcher-ax",
+              Bundle.main.bundleIdentifier=="com.zel0th.AtlasPane.QALauncher" else{
+            finish("inconclusive_helper_identity");return
+        }
+        let folderName="QA Folder"
+        let entries=(0..<220).map{i in
+            AppEntry(path:String(format:"fixture:%03d",i),name:String(format:"QA %03d",i),bundleID:"demo.atlas")
+        }
+        model.apps=entries
+        var organizer=Organizer()
+        organizer.folders=Dictionary(uniqueKeysWithValues:entries.prefix(80).map{($0.id,folderName)})
+        model.organizer=organizer
+        model.launcherFullscreen=true;model.launcherOnCursorScreen=false
+        model.launcherPaged=true;model.columns=7;model.launcherRows=5
+        model.launcherResumePolicy = .remember
+        model.launcherBackdrop = .wallpaper
+        model.dismiss={[weak self] in self?.hide()}
+        let folderID="launcher.item.folder:"+folderName
+        func tileID(_ i:Int)->String{"launcher.item.app:"+entries[i].id}
+        func settle(_ step:@escaping()->Void){
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.8){if !finished{step()}}
+        }
+        func probe(_ action:String,_ id:String,_ label:String,_ completion:@escaping()->Void){
+            guard !finished,isShowing,model.page == .launcher,let panel,panel.isVisible,panel.isKeyWindow,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier else{
+                finish("inconclusive_panel_not_front_\(label)");return
+            }
+            let proc=Process(),pipe=Pipe()
+            proc.executableURL=URL(fileURLWithPath:helper)
+            proc.arguments=[String(ProcessInfo.processInfo.processIdentifier),action,id]
+            proc.standardOutput=pipe;proc.standardError=pipe
+            do{try proc.run()}catch{finish("inconclusive_helper_launch");return}
+            let deadline=ProcessInfo.processInfo.systemUptime+4
+            func poll(){
+                guard !finished else{return}
+                if proc.isRunning{
+                    if ProcessInfo.processInfo.systemUptime>=deadline{proc.terminate();finish("inconclusive_probe_timeout_\(label)")}
+                    else{DispatchQueue.main.asyncAfter(deadline:.now()+0.06){poll()}}
+                    return
+                }
+                let detail=String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
+                report[label]=["exit":Int(proc.terminationStatus),"detail":String(detail.prefix(320))]
+                guard proc.terminationStatus==0 else{finish("inconclusive_ax_\(label)");return}
+                settle(completion)
+            }
+            poll()
+        }
+        func recreateLauncher(){
+            hide(restorePrevious:false)
+            show(.settings)
+            // Recreate the actual hosting view, not just order the same panel in.
+            show(.launcher)
+        }
+        func scrollGate(){
+            hide(restorePrevious:false);show(.settings)
+            model.launcherPaged=false;model.launcherResumePolicy = .remember
+            show(.launcher)
+            settle{
+                let initial=self.model.launcherAnchor
+                probe("scroll","launcher.scroll","actualScroll"){
+                    let anchor=self.model.launcherAnchor
+                    if let anchor{report["scrollAnchorAfterGesture"]=anchor}
+                    if let initial{report["scrollInitialAnchor"]=initial}
+                    guard let anchor,anchor != initial,
+                          let index=self.model.launchItems.firstIndex(where:{$0.id==anchor}),index>=7 else{
+                        finish("inconclusive_scroll_anchor_not_advanced");return
+                    }
+                    probe("visible","launcher.item."+anchor,"scrolledTileVisible"){
+                        recreateLauncher()
+                        settle{
+                            guard self.model.launcherAnchor==anchor else{finish("fail_scroll_anchor_restoration");return}
+                            probe("visible","launcher.item."+anchor,"restoredScrollTileVisible"){
+                                finish("pass_paged_folder_and_scroll_resume")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        func resetGate(){
+            model.launcherResumePolicy = .alwaysFirst
+            recreateLauncher()
+            settle{
+                guard self.model.selectedFolder==nil,self.model.launcherPage==0 else{finish("fail_always_first");return}
+                probe("visible",folderID,"alwaysFirstRestoredRoot"){
+                    report["pagedFolderOutcome"]="pass_folder_page_and_reset"
+                    scrollGate()
+                }
+            }
+        }
+        show(.launcher)
+        settle{
+            probe("press",folderID,"actualFolderOpen"){
+                guard self.model.selectedFolder==folderName,self.model.launcherPage==0 else{finish("fail_folder_open");return}
+                probe("visible",tileID(0),"firstFolderPageVisible"){
+                    probe("press","launcher.next","actualNextPage"){
+                        guard self.model.launcherPage==1 else{finish("fail_next_page");return}
+                        probe("visible",tileID(35),"secondFolderPageVisible"){
+                            recreateLauncher()
+                            settle{
+                                guard self.model.selectedFolder==folderName,self.model.launcherPage==1 else{finish("fail_folder_page_restore");return}
+                                probe("visible",tileID(35),"restoredSecondFolderPageVisible"){
+                                    resetGate()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+40){finish("inconclusive_overall_watchdog")}
+    }
+}
+#endif
 
 #if ATLAS_SWITCH_QA
 // Only compiled and run by the disposable hosted diagnostic. No system

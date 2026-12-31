@@ -60,3 +60,18 @@ and separately reports CPU time (fraction of one core), physical footprint
 and RSS, and the wakeup counters. Sampled memory peak is not a kernel
 high-water mark. This is only an idle observation on a hosted runner, not
 an active launcher/switcher performance test or the owner's Mac.
+
+### Launcher native regression gate and settings round trip
+The return policy is written to and read from the same isolated defaults key;
+a new deterministic round-trip test covers each value and invalid data fallback.
+Production adds accessible identifiers/labels to navigation and item controls.
+The hosted-only launcher probe uses 220 synthetic apps, 80 in one folder. It
+opens an actual folder, goes to the second page via the real AX button, recreates
+the hosting surface via settings, verifies visible second-page tile, and checks
+always-first reset. It then scrolls via an exact owned AX scroll area, confirms
+a changed anchor below the first row and real visible tile, recreates the
+surface and checks the anchor and visible tile again. No user apps launched, no
+global event posting, no permission requests or user data. The helper is an
+external process with exact bundle identity, foreground and AX preflight. AX
+failure is inconclusive; an accepted interaction with wrong state is a failure.
+Only the explicit report outcome proves the interactive checks, not job exit.
