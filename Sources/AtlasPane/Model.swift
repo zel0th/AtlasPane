@@ -234,9 +234,14 @@ extension Placement {
         generation+=1
         page=p;query="";message="";refreshPermissions()
         if fixture{return}
+        desiredStartOffset=0;pendingSteps=0
         switch p{
-        case .windows: desiredStartOffset=hotkey ? (reverse ? -1:1):0;pendingSteps=0;loadWindows()
-        case .layout: desiredStartOffset=0;loadWindows()
+        case .windows:
+            // A settings/layout catalog can be stale relative to this invocation.
+            // Do not show or activate it while the new generation is enumerated.
+            windows.removeAll();selected=nil
+            desiredStartOffset=hotkey ? (reverse ? -1:1):0;loadWindows()
+        case .layout: loadWindows()
         case .launcher: loadApps()
         case .settings: break
         }
@@ -267,7 +272,7 @@ extension Placement {
             guard self.visible,self.generation==token else{if self.visible && (self.page == .windows || self.page == .layout || (self.page == .settings && self.preferenceSection == .layouts)){self.loadWindows()};return}
             self.windows=rows
             let a=self.filtered
-            if !a.isEmpty{self.selected=a[((self.desiredStartOffset+self.pendingSteps)%a.count+a.count)%a.count].id}
+            if let index=SwitcherSelection.index(start:self.desiredStartOffset,steps:self.pendingSteps,count:a.count){self.selected=a[index].id}
             else{self.selected=nil}
             self.pendingSteps=0;self.desiredStartOffset=0
             self.syncCapture();self.windowReady?()
@@ -377,14 +382,21 @@ extension Placement {
         }
     }
     func cycle(_ delta:Int){
+        // Buffer the step before computing/filtering/sorting any old catalog.
+        // The current generation's completed query applies each step exactly once.
+        if loadingWindows {pendingSteps=SwitcherSelection.accumulate(pendingSteps,delta:delta);return}
         let a=filtered
-        if a.isEmpty{if loadingWindows{pendingSteps+=delta};return}
         let current=a.firstIndex(where:{$0.id==selected}) ?? 0
-        selected=a[(current+delta%a.count+a.count)%a.count].id
+        if let index=SwitcherSelection.index(start:current,steps:delta,count:a.count){selected=a[index].id}
     }
-    func focusSelection(){if let w=filtered.first(where:{$0.id==selected}) ?? filtered.first{focus(w)}}
+    func focusSelection(){
+        guard !loadingWindows else{return}
+        let a=filtered
+        if let w=a.first(where:{$0.id==selected}) ?? a.first{focus(w)}
+    }
     func focus(_ w:WindowEntry){
         if fixture{return}
+        guard page != .windows || (!loadingWindows && windows.contains(where:{$0.id==w.id})) else{return}
         if engine.activate(w){dismissAfterActivation?()}else{message=L("Couldn't focus this window. Refresh or verify Accessibility.","Не удалось активировать окно. Обновите список или проверьте доступ.")}
     }
     func target()->WindowEntry? { windows.first(where:{$0.id==selected}) ?? engine.focused() }

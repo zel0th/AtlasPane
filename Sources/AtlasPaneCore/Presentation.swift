@@ -80,3 +80,23 @@ public extension Organizer {
             && Set(order).count==order.count
     }
 }
+
+
+// Shared cyclic selection arithmetic for live selection and steps buffered
+// while a fresh window catalog is in flight. No allocation or polling.
+public enum SwitcherSelection {
+    public static func index(start:Int,steps:Int,count:Int)->Int? {
+        guard count>0 else{return nil}
+        func normalized(_ x:Int)->Int {
+            let r=x % count
+            return r<0 ? r+count:r
+        }
+        let a=normalized(start),b=normalized(steps)
+        // Reduce before addition, also safe for adversarial Int.max inputs.
+        return a>=count-b ? a-(count-b):a+b
+    }
+    public static func accumulate(_ pending:Int,delta:Int)->Int {
+        let (value,overflow)=pending.addingReportingOverflow(delta)
+        return overflow ? (delta>0 ? Int.max:Int.min):value
+    }
+}

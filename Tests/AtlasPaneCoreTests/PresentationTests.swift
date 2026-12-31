@@ -59,4 +59,20 @@ final class PresentationTests:XCTestCase {
         o.order=["app-a"];o.aliases["app-a"]=String(repeating:"x",count:81)
         XCTAssertFalse(o.validForImport)
     }
+    func testBufferedWindowSelectionAppliesEveryStepOnce(){
+        XCTAssertNil(SwitcherSelection.index(start:1,steps:0,count:0))
+        let commands=[1,1,-1,1,-1]
+        let pending=commands.reduce(0){SwitcherSelection.accumulate($0,delta:$1)}
+        XCTAssertEqual(SwitcherSelection.index(start:1,steps:pending,count:4),2)
+        XCTAssertEqual(SwitcherSelection.index(start:-1,steps:-1,count:4),2)
+        XCTAssertEqual(SwitcherSelection.index(start:1,steps:6,count:4),3)
+        XCTAssertEqual(SwitcherSelection.index(start:0,steps:-9,count:4),3)
+        XCTAssertEqual(SwitcherSelection.index(start:1,steps:99,count:1),0)
+    }
+    func testSwitcherSelectionDoesNotOverflow(){
+        XCTAssertEqual(SwitcherSelection.index(start:Int.max,steps:Int.max,count:Int.max),0)
+        XCTAssertEqual(SwitcherSelection.index(start:Int.min,steps:-1,count:4),3)
+        XCTAssertEqual(SwitcherSelection.accumulate(Int.max,delta:1),Int.max)
+        XCTAssertEqual(SwitcherSelection.accumulate(Int.min,delta:-1),Int.min)
+    }
 }

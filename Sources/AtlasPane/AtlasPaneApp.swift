@@ -53,7 +53,7 @@ private final class WorkspacePanel:NSPanel {
         model.windowReady={[weak self] in
             guard let self else{return}
             if self.isShowing && self.model.page == .windows {self.resizePanel()}
-            if self.commitPending {self.commitPending=false;self.model.focusSelection()}
+            if self.commitPending && self.isShowing && self.model.page == .windows {self.commitPending=false;self.model.focusSelection()}
         }
         registerKeys()
         // Keep launch quiet. One explicit first-run panel; no automatic permission prompt.
@@ -217,7 +217,7 @@ private final class WorkspacePanel:NSPanel {
                 switch Int(event.keyCode){
                 case kVK_Escape:self.hide();return nil
                 case kVK_Return,kVK_ANSI_KeypadEnter:
-                    if self.model.page == .windows{self.model.focusSelection();return nil}
+                    if self.model.page == .windows{self.commitSwitcherSelection();return nil}
                     if self.model.page == .launcher,let app=self.model.launchItems.compactMap({$0.app}).first,!self.model.query.isEmpty{self.model.open(app);return nil}
                 case kVK_UpArrow:
                     if self.model.page == .windows{self.model.cycle(-1);return nil}
@@ -241,8 +241,13 @@ private final class WorkspacePanel:NSPanel {
     }
     private func commitOnRelease(){
         guard heldSwitch,isShowing,model.page == .windows else{return}
+        commitSwitcherSelection()
+    }
+    private func commitSwitcherSelection(){
+        guard isShowing,model.page == .windows else{return}
         heldSwitch=false
-        if model.loadingWindows{commitPending=true}else{model.focusSelection()}
+        if model.loadingWindows{commitPending=true}
+        else{commitPending=false;model.focusSelection()}
     }
     private func removeMonitors(){
         if let local{NSEvent.removeMonitor(local);self.local=nil}

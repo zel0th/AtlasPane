@@ -25,3 +25,14 @@ The app remains one native Swift/AppKit/SwiftUI executable. The design has three
 - Exact prior QA build 591165eac94f012e88b898062099e9fc0f457c90 passed 18 deterministic tests and all eight synthetic native PNG renders on macOS 27 arm64. That is not live Accessibility/keyboard/focus validation.
 - Keep-open switcher now offers a search field and bounded extra header space; independent minimized/hidden/full-screen filters and recent/application ordering. Add login-item control using the public ServiceManagement API, only on explicit user toggle, with actual status and approval guidance. Improve wallpaper label contrast, use genuine system app icons for the known Apple-only synthetic sample where available. Two pure regression tests added; new source not yet compiled.
 - Preserve the native status menu as only all 18 direct placements, save-layout, settings and quit; precise generated window fraction glyphs. The synthetic harness verifies its actual native NSMenu item set and icon presence without registering global shortcuts or changing desktop settings, and renders additional search/filter/launcher-settings screens in both languages.
+
+
+## Buffered selection during asynchronous window enumeration
+
+Do not present an old window catalog retained from settings as the current
+switcher catalog. Buffer forward/reverse steps while the fresh query is in
+flight, before filtering or sorting, then apply them once to the new list.
+Return and Option release during enumeration both defer the same single
+selection commit. Stale clicks cannot activate an old generation. Two
+deterministic tests cover accumulated steps, wraparound and integer bounds;
+native global event and compositor verification still remain separate gates.
