@@ -75,21 +75,33 @@ enum AX {
     init(observeWorkspace:Bool=true) {
         guard observeWorkspace else{return}
         let ws=NSWorkspace.shared
-        lastFront=ws.frontmostApplication
+        rememberFrontmost()
         observer=ws.notificationCenter.addObserver(forName:NSWorkspace.didActivateApplicationNotification,object:nil,queue:.main) { [weak self] n in
-            guard let app=n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.lastFront=app; self.recentApps.removeAll{$0==app.processIdentifier}
-                self.recentApps.insert(app.processIdentifier,at:0)
-                self.recentApps=Array(self.recentApps.prefix(80))
-            }
+            guard let app=n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else{return}
+            MainActor.assumeIsolated{self?.remember(app)}
         }
     }
     deinit { if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) } }
     static var trusted: Bool { AXIsProcessTrusted() }
-    static func requestAccessibility() { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
+    static func requestAccessibility() {
+        let prompt=kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        _ = AXIsProcessTrustedWithOptions([prompt:true] as CFDictionary)
+    }
+    private func eligibleFront(_ app:NSRunningApplication?)->NSRunningApplication? {
+        guard let app,app.activationPolicy == .regular,!app.isTerminated,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else{return nil}
+        return app
+    }
+    private func remember(_ app:NSRunningApplication?){
+        guard let app=eligibleFront(app) else{return}
+        lastFront=app
+        if recentApps.first != app.processIdentifier {
+            recentApps.removeAll{$0==app.processIdentifier}
+            recentApps.insert(app.processIdentifier,at:0)
+            if recentApps.count>80{recentApps.removeLast(recentApps.count-80)}
+        }
+    }
+    func rememberFrontmost(){remember(NSWorkspace.shared.frontmostApplication)}
 
     static func quartz(_ rect:CGRect)->CGRect {
         // NSScreen.first is the screen with the menu bar (Quartz global origin), not
@@ -190,12 +202,15 @@ enum AX {
     }
     func focused()->WindowEntry? {
         guard Self.trusted else {return nil}
-        let front=NSWorkspace.shared.frontmostApplication
-        let app=(front?.processIdentifier == ProcessInfo.processInfo.processIdentifier) ? lastFront : front
-        guard let app,!app.isTerminated, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+        // The menu bar or our accessory panel can be frontmost. Retain the
+        // previous regular application, but do not fall back from an actual
+        // regular app with no focused window to an unrelated application.
+        let front=eligibleFront(NSWorkspace.shared.frontmostApplication)
+        guard let app=front ?? eligibleFront(lastFront) else{return nil}
         let ax=AXUIElementCreateApplication(app.processIdentifier); AXUIElementSetMessagingTimeout(ax,0.15)
         guard let window=AX.element(ax,kAXFocusedWindowAttribute) else { return nil }
         AXUIElementSetMessagingTimeout(window,0.12)
+        guard AX.string(window,kAXRoleAttribute)==kAXWindowRole else{return nil}
         return Self.info(app,window,[])
     }
     func activate(_ entry:WindowEntry)->Bool {

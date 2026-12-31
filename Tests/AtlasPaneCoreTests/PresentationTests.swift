@@ -4,6 +4,24 @@ import CoreGraphics
 @testable import AtlasPaneCore
 
 final class PresentationTests:XCTestCase {
+    func testSwitcherShortcutMigrationAndExactModifiers(){
+        XCTAssertEqual(SwitcherShortcut.load(raw:nil,legacyAlternative:false),.option)
+        XCTAssertEqual(SwitcherShortcut.load(raw:nil,legacyAlternative:true),.controlOption)
+        XCTAssertEqual(SwitcherShortcut.load(raw:"command",legacyAlternative:true),.command)
+        XCTAssertEqual(SwitcherShortcut.load(raw:"unknown",legacyAlternative:true),.controlOption)
+        for command in [false,true] {for option in [false,true] {for control in [false,true] {
+            let matching=SwitcherShortcut.allCases.filter{$0.matches(command:command,option:option,control:control)}
+            XCTAssertLessThanOrEqual(matching.count,1)
+            if let mode=matching.first {
+                XCTAssertTrue(mode.held(command:command,option:option,control:control))
+            }
+        }}}
+        XCTAssertTrue(SwitcherShortcut.command.matches(command:true,option:false,control:false))
+        XCTAssertFalse(SwitcherShortcut.command.matches(command:true,option:true,control:false))
+        XCTAssertFalse(SwitcherShortcut.command.matches(command:true,option:false,control:true))
+        XCTAssertFalse(SwitcherShortcut.command.held(command:false,option:true,control:false))
+        XCTAssertFalse(SwitcherShortcut.controlOption.held(command:false,option:true,control:false))
+    }
     func testWindowSwitcherIsBoundedByUsableDisplay(){
         for n in [0,1,3,5,50,1000] {
             for style in SwitcherStyle.allCases {

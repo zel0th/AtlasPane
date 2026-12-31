@@ -16,8 +16,12 @@ for name in SwitchDriver FocusTarget; do
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.zel0th.AtlasPane.QA$name" "$app/Contents/Info.plist"
   /usr/bin/codesign --force --sign - --timestamp=none "$app"
 done
-mkdir -p dist/switch-report
+mkdir -p dist/switch-report/command
 ATLAS_QA_FIXTURE=1 ATLAS_SWITCH_QA=1 ATLAS_SWITCH_TARGET="$scratch/AtlasPaneFocusTarget.app/Contents/MacOS/AtlasPane" \
   "$scratch/AtlasPaneSwitchDriver.app/Contents/MacOS/AtlasPane" --qa-dir "$PWD/dist/switch-report"
 test -s dist/switch-report/report.json
 cat dist/switch-report/report.json
+ATLAS_QA_FIXTURE=1 ATLAS_SWITCH_QA=1 ATLAS_SWITCH_COMMAND=1 ATLAS_SWITCH_TARGET="$scratch/AtlasPaneFocusTarget.app/Contents/MacOS/AtlasPane" \
+  "$scratch/AtlasPaneSwitchDriver.app/Contents/MacOS/AtlasPane" --qa-dir "$PWD/dist/switch-report/command"
+test -s dist/switch-report/command/report.json
+cat dist/switch-report/command/report.json

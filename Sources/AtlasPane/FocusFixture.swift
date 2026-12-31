@@ -1,6 +1,7 @@
 #if ATLAS_FOCUS_QA
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Darwin
 import AtlasPaneCore
 
@@ -94,6 +95,7 @@ import AtlasPaneCore
         guard aa.count==1,bb.count==1,!CFEqual(aa[0],bb[0]),let ax=targetAX,
               let focused=AX.element(ax,kAXFocusedWindowAttribute),CFEqual(focused,aa[0]),
               NSWorkspace.shared.frontmostApplication?.processIdentifier==proc.processIdentifier else{return false}
+        engine.rememberFrontmost()
         a=aa[0];b=bb[0];targetApp=app
         entryB=WindowEntry(app:app,element:bb[0],appName:"AtlasPane QA Target",bundleID:app.bundleIdentifier ?? "",title:FocusFixture.titleB,frame:AX.frame(bb[0]))
         report["twoDistinctAXWindows"]=true;report["initialTargetAFront"]=true
@@ -119,6 +121,11 @@ import AtlasPaneCore
             guard let self else{return}
             guard ok,self.focusIs(self.a),let entry=self.entryB else{self.finish("inconclusive_driver_not_front_or_initial_focus");return}
             self.report["driverFrontBeforeSelection"]=true
+            let remembered=self.engine.focused()
+            let exactRemembrance=remembered?.app?.processIdentifier==self.target?.processIdentifier &&
+                remembered?.element.map{element in self.a.map{CFEqual(element,$0)} ?? false} == true
+            self.report["focusedBehindOwnPanelExactA"]=exactRemembrance
+            guard exactRemembrance else{self.finish("fail_focused_target_behind_own_panel");return}
             self.report["selectedBConfirmedDifferentFromA"]=true
             let result=self.engine.activate(entry)
             self.report["activateBReturn"]=result
@@ -142,6 +149,7 @@ import AtlasPaneCore
     // FractionFrame, which would hide a shared geometry error.
     private func checkPlacement(_ entry:WindowEntry){
         report["layoutOutcome"]="inconclusive_layout_preflight"
+        report["screenRecordingPreflight"]=CGPreflightScreenCaptureAccess()
         guard let a,let b,let target,let app=entry.app,target.isRunning,
               app.processIdentifier==target.processIdentifier,!CFEqual(a,b),
               focusIs(b),targetIsFront(),let original=AX.frame(b),let control=AX.frame(a),
@@ -171,6 +179,13 @@ import AtlasPaneCore
             report[label]=evidence
             return accepted && actualOK && controlOK && ownedStillLive()
         }
+        // The quick placement path must resolve the actual front focused B,
+        // not an arbitrary catalogue row or a stale A.
+        let focused=engine.focused()
+        let exactFocused=focused?.app?.processIdentifier==target.processIdentifier &&
+            focused?.element.map{CFEqual($0,b)} == true
+        report["quickPlacementFocusedExactB"]=exactFocused
+        guard exactFocused,let focused else{report["layoutOutcome"]="fail_quick_focused_identity";return}
         let left=CGRect(x:area.minX,y:area.minY,width:area.width/2,height:area.height)
         let right=CGRect(x:area.midX,y:area.minY,width:area.width/2,height:area.height)
         guard !near(original,left),!near(original,right),ownedStillLive() else{return}
@@ -180,7 +195,7 @@ import AtlasPaneCore
             report["layoutOutcome"]="failed_save_identity";return
         }
         report["layoutSaveIdentity"]=true
-        guard observe("layoutLeft",engine.place(entry,.left,gap:0),left) else{
+        guard observe("layoutLeft",engine.place(focused,.left,gap:0),left) else{
             report["layoutOutcome"]="failed_left_placement";return
         }
         guard observe("layoutRight",engine.place(entry,.right,gap:0),right) else{

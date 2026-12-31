@@ -49,8 +49,8 @@ struct WindowSwitchSurface:View {
                 if !model.trusted{
                     VStack(spacing:10){
                         Label(L("Allow window management","Разрешите управление окнами"),systemImage:"lock.shield").font(.headline)
-                        Button(L("Request access","Запросить доступ")){model.requestAX()}
-                        Button(L("Check access","Проверить доступ")){model.refreshPermissions();model.loadWindows()}
+                        Button(L("Open Accessibility settings","Открыть универсальный доступ")){model.requestAX()}
+                        Button(L("Check access","Проверить доступ")){model.checkPermissions()}
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 }else if rows.isEmpty{
                     VStack(spacing:8){
@@ -258,7 +258,7 @@ struct AppLaunchSurface:View {
                                 set:{model.recordLauncherAnchor($0)}
                             ),anchor:.top)
                             .scrollDisabled(inFolder ? folderContentFits : model.launcherPaged && cellHeight*CGFloat(rows)<=geo.size.height-100)
-                            .scrollIndicators(inFolder && folderContentFits ? .hidden : .automatic)
+                            .scrollIndicators(.hidden)
                             .frame(height:inFolder ? folderGridHeight:nil)
                         }
                         if model.launcherPaged && pages>1{

@@ -1,8 +1,20 @@
 import AppKit
 import CoreGraphics
+import ApplicationServices
 import Carbon
 import AtlasPaneCore
 
+extension SwitcherShortcut {
+    var label:String {
+        switch self{case .option:return "⌥Tab";case .controlOption:return "⌃⌥Tab";case .command:return "⌘Tab"}
+    }
+    func matches(_ flags:NSEvent.ModifierFlags)->Bool {
+        matches(command:flags.contains(.command),option:flags.contains(.option),control:flags.contains(.control))
+    }
+    func held(_ flags:NSEvent.ModifierFlags)->Bool {
+        held(command:flags.contains(.command),option:flags.contains(.option),control:flags.contains(.control))
+    }
+}
 enum Command: UInt32,CaseIterable {
     case windows=1, launcher, layout, left, right, top, bottom, maximize, restore, nextDisplay, previousDisplay, windowsBack, launcherF4
     var placement:Placement? {
@@ -22,7 +34,7 @@ final class HotKeys {
     private let onPress:(Command)->Void
     init(onPress:@escaping(Command)->Void){self.onPress=onPress}
     deinit{stop()}
-    @discardableResult func start(alternative:Bool,launcherF4:Bool=false,switcherOnly:Bool=false)->Int {
+    @discardableResult func start(shortcut:SwitcherShortcut,launcherF4:Bool=false,switcherOnly:Bool=false)->Int {
         stop()
         var spec=EventTypeSpec(eventClass:OSType(kEventClassKeyboard),eventKind:UInt32(kEventHotKeyPressed))
         let code=InstallEventHandler(GetApplicationEventTarget(),{ _,event,userData in
@@ -37,9 +49,10 @@ final class HotKeys {
         },1,&spec,Unmanaged.passUnretained(self).toOpaque(),&handler)
         guard code==noErr else{return Command.allCases.count}
         let opt=UInt32(optionKey), ctrl=UInt32(controlKey), cmd=UInt32(cmdKey), shift=UInt32(shiftKey)
+        let switcherModifiers=shortcut == .controlOption ? ctrl|opt : opt
         var shortcutList:[Shortcut]=[
-            .init(command:.windows,key:UInt32(kVK_Tab),modifiers:alternative ? ctrl|opt : opt),
-            .init(command:.windowsBack,key:UInt32(kVK_Tab),modifiers:(alternative ? ctrl|opt : opt)|shift),
+            .init(command:.windows,key:UInt32(kVK_Tab),modifiers:switcherModifiers),
+            .init(command:.windowsBack,key:UInt32(kVK_Tab),modifiers:switcherModifiers|shift),
             .init(command:.launcher,key:UInt32(kVK_Space),modifiers:ctrl|opt),
             .init(command:.layout,key:UInt32(kVK_ANSI_L),modifiers:ctrl|opt),
             .init(command:.left,key:UInt32(kVK_LeftArrow),modifiers:ctrl|opt),
@@ -52,6 +65,9 @@ final class HotKeys {
             .init(command:.previousDisplay,key:UInt32(kVK_LeftArrow),modifiers:ctrl|opt|cmd)]
         if launcherF4 {shortcutList.append(.init(command:.launcherF4,key:UInt32(kVK_F4),modifiers:0))}
         if switcherOnly {shortcutList=shortcutList.filter{$0.command == .windows || $0.command == .windowsBack}}
+        // Command-Tab is owned by macOS, not a Carbon registration. Only
+        // the explicit Command mode installs the isolated event tap below.
+        if shortcut == .command {shortcutList.removeAll{$0.command == .windows || $0.command == .windowsBack}}
         for s in shortcutList {
             var ref:EventHotKeyRef?
             let id=EventHotKeyID(signature:0x4154504E,id:s.command.rawValue)
@@ -67,6 +83,56 @@ final class HotKeys {
     }
 }
 
+// User-selected Command-Tab replacement only. Other key events pass straight
+// through; no text decoding, logging or storage. The tap runs on the main run
+// loop, dispatches just the matched command and is removed when disabled.
+final class CommandTabMonitor {
+    private var port:CFMachPort?
+    private var source:CFRunLoopSource?
+    private let onPress:(Command)->Void
+    private let onUnavailable:()->Void
+    init(onPress:@escaping(Command)->Void,onUnavailable:@escaping()->Void){
+        self.onPress=onPress;self.onUnavailable=onUnavailable
+    }
+    deinit{stop()}
+    func start()->Bool {
+        stop()
+        // Do not attempt a potentially prompting tap unless the explicit
+        // access preflights are already positive.
+        guard AXIsProcessTrusted(),CGPreflightListenEventAccess() else{return false}
+        let mask=CGEventMask(1)<<CGEventType.keyDown.rawValue
+        guard let tap=CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,options:.defaultTap,
+            eventsOfInterest:mask,callback:{_,type,event,context in
+                guard let context else{return Unmanaged.passUnretained(event)}
+                let owner=Unmanaged<CommandTabMonitor>.fromOpaque(context).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    // Do not automatically override an OS/user disabled tap.
+                    DispatchQueue.main.async{[weak owner] in owner?.onUnavailable()}
+                    return Unmanaged.passUnretained(event)
+                }
+                guard type == .keyDown,event.getIntegerValueField(.keyboardEventKeycode)==Int64(kVK_Tab) else{
+                    return Unmanaged.passUnretained(event)
+                }
+                let flags=event.flags
+                guard SwitcherShortcut.command.matches(command:flags.contains(.maskCommand),option:flags.contains(.maskAlternate),control:flags.contains(.maskControl)),
+                      AXIsProcessTrusted() else{return Unmanaged.passUnretained(event)}
+                let command:Command=flags.contains(.maskShift) ? .windowsBack:.windows
+                DispatchQueue.main.async{[weak owner] in owner?.onPress(command)}
+                return nil
+            },userInfo:Unmanaged.passUnretained(self).toOpaque()) else{return false}
+        guard let runSource=CFMachPortCreateRunLoopSource(kCFAllocatorDefault,tap,0) else{CFMachPortInvalidate(tap);return false}
+        port=tap;source=runSource
+        CFRunLoopAddSource(CFRunLoopGetMain(),runSource,.commonModes)
+        CGEvent.tapEnable(tap:tap,enable:true)
+        if !CGEvent.tapIsEnabled(tap:tap){stop();return false}
+        return true
+    }
+    func stop(){
+        if let source{CFRunLoopRemoveSource(CFRunLoopGetMain(),source,.commonModes)}
+        if let port{CGEvent.tapEnable(tap:port,enable:false);CFMachPortInvalidate(port)}
+        source=nil;port=nil
+    }
+}
 @MainActor final class DragSnap {
     private var monitor:Any?
     private var down:CGPoint?

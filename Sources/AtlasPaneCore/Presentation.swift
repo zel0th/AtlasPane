@@ -1,6 +1,29 @@
 import Foundation
 import CoreGraphics
 
+// Persist the explicit shortcut without losing the previous Ctrl-Option preference.
+public enum SwitcherShortcut:String,CaseIterable,Codable,Hashable {
+    case option, controlOption, command
+    public static func load(raw:String?,legacyAlternative:Bool)->Self {
+        raw.flatMap(Self.init(rawValue:)) ?? (legacyAlternative ? .controlOption:.option)
+    }
+    // Shift only determines direction. Ignore Caps Lock, but never claim a
+    // different Control/Option/Command shortcut.
+    public func matches(command:Bool,option:Bool,control:Bool)->Bool {
+        switch self {
+        case .option:return option && !command && !control
+        case .controlOption:return control && option && !command
+        case .command:return command && !option && !control
+        }
+    }
+    public func held(command:Bool,option:Bool,control:Bool)->Bool {
+        switch self {
+        case .option:return option
+        case .controlOption:return option && control
+        case .command:return command
+        }
+    }
+}
 public enum SwitcherOrder:String,CaseIterable,Codable,Hashable {
     case recent, application
 }

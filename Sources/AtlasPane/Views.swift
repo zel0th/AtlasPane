@@ -321,14 +321,14 @@ struct Dashboard:View {
                         HStack{Label(L("Accessibility — window control","Универсальный доступ — управление окнами"),systemImage:model.trusted ? "checkmark.seal.fill":"lock.shield");Spacer();Button(L("Request","Запросить")){model.requestAX()}}
                         Toggle(L("Capture window thumbnails only while panel is visible","Миниатюры только при открытой панели"),isOn:$model.captureEnabled)
                         HStack{Label(L("Screen Recording — optional","Запись экрана — необязательно"),systemImage:model.screenGranted ? "checkmark.seal.fill":"lock.shield");Spacer();Button(L("Request","Запросить")){model.requestScreen()}}
-                        Button(L("Refresh permissions","Проверить разрешения")){model.refreshPermissions();model.drag.configure(enabled:model.dragEnabled)}
+                        Button(L("Refresh permissions","Проверить разрешения")){model.checkPermissions()}
                     }.padding(6)
                 }
                 GroupBox(L("Keyboard and snapping","Клавиатура и привязка")){
                     VStack(alignment:.leading,spacing:8){
                         Toggle(L("Enable global shortcuts","Включить глобальные сочетания"),isOn:$model.keysEnabled)
-                        Toggle(L("Use Ctrl–Option–Tab instead of Option–Tab","Ctrl–Option–Tab вместо Option–Tab"),isOn:$model.alternateKeys)
-                        Toggle(L("Switch on Option release","Переключать при отпускании Option"),isOn:$model.holdToSwitch)
+                        Picker(L("Switcher shortcut","Сочетание переключателя"),selection:$model.switcherShortcut){ForEach(SwitcherShortcut.allCases,id:\.self){mode in Text(mode.label).tag(mode)}}
+                        Toggle(L("Switch on modifier release","Переключать при отпускании клавиши"),isOn:$model.holdToSwitch)
                         Toggle(L("Drag titlebar near display edges to snap (experimental)","Привязка за заголовок у края экрана (экспериментально)"),isOn:$model.dragEnabled)
                         if model.shortcutConflicts>0{Text(L("Unavailable shortcut registrations: ","Недоступных сочетаний: ")+"\(model.shortcutConflicts)").foregroundStyle(.orange).font(.caption)}
                         Text("⌃⌥Space — "+L("Apps","Приложения")+"   ⌃⌥L — "+L("Arrange","Раскладка")+"\n⌃⌥← → ↑ ↓ — "+L("Halves","Половины")+"   ⌃⌥Return — "+L("Maximize","Развернуть")+"\n⌃⌥Delete — "+L("Restore","Восстановить")+"   ⌘⌃⌥← → — "+L("Displays","Экраны")).font(.caption.monospaced()).foregroundStyle(.secondary)

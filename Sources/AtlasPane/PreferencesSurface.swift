@@ -75,7 +75,7 @@ struct PreferencesSurface:View {
             }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
         }.frame(minWidth:660,minHeight:450).background(.regularMaterial)
         .onAppear{loadSection()}
-        .onChange(of:model.preferenceSection){_,_ in loadSection()}
+        .onChange(of:model.preferenceSection){_,_ in model.message="";loadSection()}
     }
     private func heading(_ title:String)->some View {
         Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.leading,10).padding(.top,7)
@@ -90,16 +90,19 @@ struct PreferencesSurface:View {
         }.buttonStyle(.plain)
     }
     private func loadSection(){
-        model.message=""
-        if model.preferenceSection == .general{model.refreshLoginItem()}
+        if model.preferenceSection == .general{model.refreshLoginItem();model.refreshPermissions()}
         if model.preferenceSection == .layouts{model.loadWindows()}
         if model.preferenceSection == .apps{model.loadApps()}
     }
     @ViewBuilder private var generalSection:some View{
         Section(L("Permissions","Разрешения")){
-            HStack{Label(L("Accessibility","Универсальный доступ"),systemImage:model.trusted ? "checkmark.seal.fill":"lock.shield");Spacer();Button(L("Request","Запросить")){model.requestAX()}}
-            HStack{Label(L("Screen recording (optional)","Запись экрана (необязательно)"),systemImage:model.screenGranted ? "checkmark.seal.fill":"lock.shield");Spacer();Button(L("Request","Запросить")){model.requestScreen()}}
-            Button(L("Refresh permissions","Проверить разрешения")){model.refreshPermissions();model.drag.configure(enabled:model.dragEnabled)}
+            permissionRow(L("Accessibility","Универсальный доступ"),detail:L("Required to list and focus windows.","Для списка окон и переключения."),granted:model.trusted,request:model.requestAX)
+            permissionRow(L("Window management","Управление окнами"),detail:L("Uses Accessibility; individual apps may deny access.","Использует универсальный доступ; отдельные приложения могут ограничить управление."),granted:model.trusted,request:model.requestAX)
+            permissionRow(L("Screen recording (optional)","Запись экрана (необязательно)"),detail:L("Only for window previews.","Только для миниатюр окон."),granted:model.screenGranted,request:model.requestScreen)
+            if model.switcherShortcut == .command {
+                permissionRow(L("Input Monitoring (optional)","Мониторинг ввода (необязательно)"),detail:L("Only for optional Command-Tab.","Только для необязательного ⌘Tab."),granted:model.inputGranted,request:model.requestInput)
+            }
+            Button(L("Refresh permissions","Проверить разрешения")){model.checkPermissions()}
         }
         Section(L("Launch","Запуск")){
             Toggle(L("Launch at login","Запускать при входе в систему"),isOn:Binding(get:{model.loginEnabled},set:{model.setLoginItem($0)}))
@@ -117,6 +120,22 @@ struct PreferencesSurface:View {
                 .foregroundStyle(.secondary)
         }
     }
+    private func permissionRow(_ title:String,detail:String,granted:Bool,request:@escaping()->Void)->some View {
+        HStack(spacing:10){
+            Image(systemName:granted ? "checkmark.circle.fill":"lock.shield")
+                .foregroundStyle(granted ? Color.green:Color.secondary)
+                .frame(width:18).accessibilityHidden(true)
+            VStack(alignment:.leading,spacing:3){
+                Text(title)
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength:6)
+            Text(granted ? L("Granted","Разрешено"):L("Not granted","Нет доступа"))
+                .font(.caption).foregroundStyle(granted ? Color.green:Color.secondary)
+            Button(granted ? L("Settings","Настройки"):L("Request","Запросить"),action:request)
+                .accessibilityLabel((granted ? L("Open settings: ","Открыть настройки: "):L("Request: ","Запросить: "))+title)
+        }
+    }
     @ViewBuilder private var switcherSection:some View{
         Section(L("Appearance","Оформление")){
             Picker(L("Style","Стиль"),selection:$model.switcherStyle){
@@ -126,9 +145,18 @@ struct PreferencesSurface:View {
             Text(L("Thumbnails require optional screen recording permission.","Для миниатюр требуется отдельное разрешение записи экрана.")).font(.caption).foregroundStyle(.secondary)
         }
         Section(L("Controls","Управление")){
-            Toggle(L("Use Ctrl–Option–Tab rather than Option–Tab","Ctrl–Option–Tab вместо Option–Tab"),isOn:$model.alternateKeys)
-            Toggle(L("Focus when Option is released","Переключать при отпускании Option"),isOn:$model.holdToSwitch)
-            Text(L("Turn off focus on release to keep the switcher open and search windows by name.","Отключи переключение при отпускании Option, чтобы оставить панель открытой и искать окна по названию.")).foregroundStyle(.secondary)
+            Picker(L("Switcher shortcut","Сочетание переключателя"),selection:$model.switcherShortcut){
+                ForEach(SwitcherShortcut.allCases,id:\.self){mode in Text(mode.label).tag(mode)}
+            }
+            if model.switcherShortcut == .command {
+                Text(L("Command-Tab replaces the macOS switcher only while AtlasPane is running and authorized. Protected input or system restrictions may keep the macOS switcher active.","⌘Tab заменяет переключатель macOS только при запущенном AtlasPane с разрешениями. При защищённом вводе или ограничениях системы может работать системный переключатель.")).font(.caption).foregroundStyle(.secondary)
+                if !model.commandTabReady {
+                    Label(L("Command-Tab unavailable. Check permissions or choose another shortcut.","⌘Tab недоступен. Проверь разрешения или выбери другое сочетание."),systemImage:"exclamationmark.triangle").foregroundStyle(.orange).font(.caption)
+                    Button(L("Open permissions","Открыть разрешения")){model.preferenceSection = .general}
+                }
+            }
+            Toggle(L("Focus when modifier is released","Переключать при отпускании клавиши"),isOn:$model.holdToSwitch)
+            Text(L("Turn off focus on release to keep the switcher open and search windows by name.","Отключи переключение при отпускании клавиши, чтобы оставить панель открытой и искать окна по названию.")).foregroundStyle(.secondary)
             Text(L("Arrow keys select windows; Return activates; Escape closes.","Стрелки выбирают окно, Return активирует, Escape закрывает.")).foregroundStyle(.secondary)
         }
     }
@@ -165,7 +193,7 @@ struct PreferencesSurface:View {
                     }.buttonStyle(.plain).disabled(!model.trusted)
                 }
             }
-            HStack{ForEach([Placement.previousDisplay,.nextDisplay,.restore]){p in Button(p.text){model.move(p)}}}
+            HStack{ForEach([Placement.previousDisplay,.nextDisplay,.restore]){p in Button(p.text){model.move(p)}.disabled(!model.trusted)}}
         }
         Section(L("Custom size & position","Свой размер и позиция")){
             HStack{

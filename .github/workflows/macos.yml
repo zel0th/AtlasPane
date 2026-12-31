@@ -31,9 +31,9 @@ jobs:
         run: bash scripts/qa.sh
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: atlaspane-preview-0.1.0
+          name: atlaspane-preview-0.1.1
           path: |
-            dist/AtlasPane-0.1.0-macOS-arm64.zip
+            dist/AtlasPane-0.1.1-macOS-arm64.zip
             dist/SHA256SUMS
           if-no-files-found: error
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
@@ -63,7 +63,7 @@ jobs:
           name: atlaspane-disposable-glass-report
           path: dist/glass-report
           if-no-files-found: warn
-      - name: Actual global Option-Tab and release on disposable windows
+      - name: Actual global Option-Tab and Command-Tab release on disposable windows
         continue-on-error: true
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}

@@ -1,4 +1,4 @@
-# AtlasPane • 0.1.0 candidate
+# AtlasPane • 0.1.1 candidate
 
 **Нативный менеджер рабочего пространства macOS для Apple Silicon:** переключатель окон, размещение окон и запуск приложений в единой панели / A native macOS workspace utility combining a window switcher, window placement and app launcher.
 
@@ -8,16 +8,16 @@ Independent implementation (Swift, SwiftUI, AppKit, public system frameworks). N
 
 ## Основные функции / Main features
 
-- **Окна / Windows:** Option–Tab toggles the window panel and cycles when pressed again; Shift reverses direction. By default, releasing Option activates the selection, or turn off hold-to-switch to search at leisure. Search window/app title, compact list or thumbnails, scrollable cards, minimized/hidden badges when exposed by Accessibility, app filters. Context menu for focus, minimize, full screen, hide and confirmed close.
+- **Окна / Windows:** Option–Tab toggles the window panel and cycles when pressed again; Shift reverses direction. By default, releasing the selected modifier (Option or Command) activates the selection, or turn off hold-to-switch to search at leisure. Search window/app title, compact list or thumbnails, scrollable cards, minimized/hidden badges when exposed by Accessibility, app filters. Context menu for focus, minimize, full screen, hide and confirmed close.
 - **Раскладка / Arrange:** halves, quarters, thirds, two-thirds, center, maximize, custom normalized coordinates, gaps, move to another monitor, restore initial size/position. Named workspace snapshots match **unique existing** windows by app bundle identifier/title and actual display ID; ambiguous or absent windows skipped. Optional experimental titlebar drag snapping at screen edges, off by default.
 - **Лаунчер / Apps:** on-demand scan of standard Applications directories, search, grid column control, favorites, groups via folder chips (assign via context menu or drop on an existing chip), local nicknames and hide/show, drag-to-reorder within known catalogue entries, open and reveal in Finder. Nothing uninstalled or deleted.
-- **Разрешения / Permissions:** launching/searching apps without Accessibility; window manipulation requires user-approved Accessibility; thumbnail capture is opt-in and uses ScreenCaptureKit after user enables Screen Recording. No private APIs, helper, sudo, disabled SIP or bypasses. Basic launcher remains usable when access is denied. No network or analytics.
-- **Производительность / Performance:** no polling timer, no continuous screen capture, no window screenshots persisted. AX query on demand on a serial worker, bounded catalogue and per-message timeout plus elapsed cutoff. At most 16 small one-shot thumbnails, sequential, cleared on dismiss. Application catalogue on demand with invalidation on launch, 96-entry icon cache cleared on dismiss; lazy grids. Mouse event monitor only if experimental snapping is explicitly enabled; flag/key event monitor only while panel visible. Carbon global registered shortcuts, no global keyboard logging. Measure actual CPU/PM footprint before release; no invented performance number.
+- **Разрешения / Permissions:** launching/searching apps without Accessibility; window manipulation requires user-approved Accessibility; thumbnail capture is opt-in and uses ScreenCaptureKit after user enables Screen Recording. One Settings permission section links to macOS Accessibility and Screen Recording, includes window-management capability as an Accessibility-dependent status, and exposes Input Monitoring only for opt-in Cmd–Tab. Settings recheck on return; grant only AtlasPane access for the apps you want to control. On macOS 27.3, the system may offer per-app choices in the privacy panel ([Apple guide](https://support.apple.com/en-us/149699)); choose only the apps you want to manage. No private APIs, helper, sudo, disabled SIP, broad System & App Protection override or bypasses. Basic launcher remains usable when access is denied. No network or analytics.
+- **Производительность / Performance:** no polling timer, no continuous screen capture, no window screenshots persisted. AX query on demand on a serial worker, bounded catalogue and per-message timeout plus elapsed cutoff. At most 16 small one-shot thumbnails, sequential, cleared on dismiss. Application catalogue on demand with invalidation on launch, 96-entry icon cache cleared on dismiss; lazy grids. Mouse event monitor only if experimental snapping is explicitly enabled; flag/key event monitor only while panel visible. Carbon global registered shortcuts; only explicit Cmd–Tab mode uses a public keyboard event tap that passes other keys through without decoding, storing or logging them. Measure actual CPU/PM footprint before release; no invented performance number.
 - Russian and English available by preferred system language. Menu bar accessory app, UI panel supports light/dark.
 
 | Action | Shortcut |
 |---|---|
-| Window switcher | Option–Tab (or Ctrl–Option–Tab), Shift for reverse cycle |
+| Window switcher | Option–Tab (default), Ctrl–Option–Tab, or opt-in Cmd–Tab; Shift for reverse cycle |
 | Launcher | Ctrl–Option–Space |
 | Placement panel | Ctrl–Option–L |
 | Left/right/top/bottom half | Ctrl–Option–arrows |
@@ -26,7 +26,7 @@ Independent implementation (Swift, SwiftUI, AppKit, public system frameworks). N
 | Previous/next display | Cmd–Ctrl–Option–left/right |
 | Within switcher | arrows, Enter, Esc |
 
-Global shortcuts may conflict with existing utilities; registration failures are shown in Settings. No promise of overriding reserved macOS shortcuts. Use menu-bar actions without registering shortcuts.
+Global shortcuts may conflict with existing utilities; registration failures are shown in Settings. Optional Cmd–Tab uses a session event tap only while opted in and authorized. Protected input or macOS restrictions may still deliver the native switcher; if registration fails, the app reports it and permits choosing another shortcut. Use menu-bar actions without registering shortcuts.
 
 ## Honest coverage vs reference products
 

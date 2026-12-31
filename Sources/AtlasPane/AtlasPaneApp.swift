@@ -11,12 +11,14 @@ private final class WorkspacePanel:NSPanel {
     override var canBecomeKey:Bool{true}
     override var canBecomeMain:Bool{true}
 }
-@MainActor final class AtlasController:NSObject,NSApplicationDelegate,NSWindowDelegate{
+@MainActor final class AtlasController:NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate{
     private var status:NSStatusItem?
     private var panel:WorkspacePanel?
     private var surface:Page?
     private var display:NSScreen?
     private var keys:HotKeys?
+    private var commandTab:CommandTabMonitor?
+    private var heldMode:SwitcherShortcut = .option
     private var local:Any?
     private var globalFlags:Any?
     private var heldSwitch=false
@@ -27,7 +29,10 @@ private final class WorkspacePanel:NSPanel {
     private var interactiveFixture=false
     private var switchReport:[String:Any]=[:]
     private var switchTarget:Process?
-    private var switchOptionDown=false
+    private var switchModifierDown=false
+    private var switchMode:SwitcherShortcut = .option
+    private var switchModifierKey:Int{switchMode == .command ? kVK_Command:kVK_Option}
+    private var switchModifierFlags:CGEventFlags{switchMode == .command ? .maskCommand:.maskAlternate}
     private var switchFinished=false
     private var switchPresses=0
     private var switchLocalTabs=0
@@ -85,7 +90,7 @@ private final class WorkspacePanel:NSPanel {
         }
     }
     private func makeStatusMenu()->NSMenu{
-        let menu=NSMenu()
+        let menu=NSMenu();menu.delegate=self
         let groups:[[Placement]]=[
             [.left,.right,.top,.bottom],
             [.upperLeft,.upperRight,.lowerLeft,.lowerRight],
@@ -139,12 +144,50 @@ private final class WorkspacePanel:NSPanel {
         let item=NSMenuItem(title:title,action:selector,keyEquivalent:"");item.target=self;menu.addItem(item)
     }
     private func registerKeys(){
-        keys?.stop();keys=nil;model.shortcutConflicts=0
+        keys?.stop();keys=nil;commandTab?.stop();commandTab=nil
+        model.shortcutConflicts=0;model.commandTabReady=false
         guard model.keysEnabled,!fixture else{return}
         let h=HotKeys{[weak self] command in
             Task{@MainActor [weak self] in self?.handle(command)}
         }
-        model.shortcutConflicts=h.start(alternative:model.alternateKeys,launcherF4:model.launcherF4);keys=h
+        model.shortcutConflicts=h.start(shortcut:model.switcherShortcut,launcherF4:model.launcherF4);keys=h
+        if model.switcherShortcut == .command{
+            let tap=makeCommandTabMonitor()
+            if tap.start(){commandTab=tap;model.commandTabReady=true}
+            else{model.shortcutConflicts+=1}
+        }
+    }
+    private func makeCommandTabMonitor()->CommandTabMonitor {
+        CommandTabMonitor(onPress:{[weak self] command in
+            // A queued press must not fire after the mode changed or stopped.
+            MainActor.assumeIsolated {
+                guard let self,self.model.switcherShortcut == .command,self.model.commandTabReady else{return}
+                self.handle(command)
+            }
+        },onUnavailable:{[weak self] in
+            MainActor.assumeIsolated {
+                guard let self,self.model.commandTabReady else{return}
+                self.model.commandTabReady=false;self.model.shortcutConflicts+=1
+                self.commandTab?.stop();self.commandTab=nil
+            }
+        })
+    }
+    func menuWillOpen(_ menu:NSMenu){
+        if !fixture{model.engine.rememberFrontmost();model.refreshPermissions()}
+    }
+    private func performQuickPlacement(_ placement:Placement){
+        guard !model.move(placement,fromHotkey:true) else{return}
+        let explanation=model.message
+        let section:PreferenceSection=model.trusted ? .layouts:.general
+        model.preferenceSection=section;show(.settings)
+        // The panel is deliberately visible on rejection; never leave the
+        // only error in a model rendered by a closed settings window.
+        model.message=explanation
+        DispatchQueue.main.async{[weak self] in
+            guard let self,self.isShowing,self.model.page == .settings,
+                  self.model.preferenceSection==section else{return}
+            self.model.message=explanation
+        }
     }
     private func handle(_ command:Command){
         guard model.keysEnabled else{return}
@@ -161,16 +204,16 @@ private final class WorkspacePanel:NSPanel {
         case .windows,.windowsBack:
             let reverse=command == .windowsBack
             if isShowing && model.page == .windows{model.cycle(reverse ? -1:1)}
-            else{heldSwitch=model.holdToSwitch;show(.windows,hotkey:true,reverse:reverse);if heldSwitch && !NSEvent.modifierFlags.contains(.option){commitOnRelease()}}
+            else{heldSwitch=model.holdToSwitch;heldMode=model.switcherShortcut;show(.windows,hotkey:true,reverse:reverse);if heldSwitch && !heldMode.held(NSEvent.modifierFlags){commitOnRelease()}}
         case .launcher,.launcherF4:if isShowing && model.page == .launcher{hide()}else{show(.launcher)}
         case .layout:if isShowing && model.page == .settings && model.preferenceSection == .layouts{hide()}else{show(.layout)}
         default:
-            if let p=command.placement{model.move(p,fromHotkey:true)}
+            if let p=command.placement{performQuickPlacement(p)}
         }
     }
     @objc private func placeFromMenu(_ sender:NSMenuItem){
         guard let raw=sender.representedObject as? String,let placement=Placement(rawValue:raw) else{return}
-        model.move(placement,fromHotkey:true)
+        performQuickPlacement(placement)
     }
     @objc private func windows(){show(.windows)}
     @objc private func layout(){show(.layout)}
@@ -222,6 +265,7 @@ private final class WorkspacePanel:NSPanel {
             model.preferenceSection = .layouts
             show(.settings,hotkey:hotkey,reverse:reverse);return
         }
+        if !fixture{model.engine.rememberFrontmost()}
         if !hotkey{heldSwitch=false;commitPending=false}
         if surface != page || panel==nil {
             panel?.orderOut(nil);panel?.delegate=nil
@@ -247,7 +291,7 @@ private final class WorkspacePanel:NSPanel {
             MainActor.assumeIsolated {
                 guard let self,self.isShowing else{return event}
                 if event.type == .flagsChanged {
-                    if self.heldSwitch && !event.modifierFlags.contains(.option){self.commitOnRelease()}
+                    if self.heldSwitch && !self.heldMode.held(event.modifierFlags){self.commitOnRelease()}
                     return event
                 }
                 switch Int(event.keyCode){
@@ -268,7 +312,7 @@ private final class WorkspacePanel:NSPanel {
                 case kVK_RightArrow:
                     if self.model.page == .windows && self.model.query.isEmpty{self.model.cycle(1);return nil}
                 case kVK_Tab:
-                    if self.model.page == .windows && event.modifierFlags.contains(.option){
+                    if self.model.page == .windows && self.model.switcherShortcut != .command && self.model.switcherShortcut.matches(event.modifierFlags){
 #if ATLAS_SWITCH_QA
                         if self.interactiveFixture {self.switchLocalTabs+=1}
 #endif
@@ -281,7 +325,7 @@ private final class WorkspacePanel:NSPanel {
         }
         // Only while the switcher is visible; no always-on keyboard listener.
         globalFlags=NSEvent.addGlobalMonitorForEvents(matching:.flagsChanged){[weak self] event in
-            MainActor.assumeIsolated {if let self,self.heldSwitch && !event.modifierFlags.contains(.option){self.commitOnRelease()}}
+            MainActor.assumeIsolated {if let self,self.heldSwitch && !self.heldMode.held(event.modifierFlags){self.commitOnRelease()}}
         }
     }
     private func commitOnRelease(){
@@ -311,26 +355,39 @@ private final class WorkspacePanel:NSPanel {
     }
     func windowWillClose(_ notification:Notification){hide()}
     func applicationDidBecomeActive(_ notification:Notification){
-        if !fixture,isShowing,model.page == .settings,model.preferenceSection == .general{model.refreshLoginItem()}
+        guard !fixture else{return}
+        let hadAccess=model.trusted;model.refreshPermissions()
+        if isShowing,model.page == .settings,model.preferenceSection == .general{model.refreshLoginItem()}
+        if isShowing,!hadAccess,model.trusted,
+           model.page == .windows || (model.page == .settings && model.preferenceSection == .layouts){model.loadWindows()}
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool)->Bool{show(.launcher);return true}
-    func applicationWillTerminate(_ notification:Notification){keys?.stop();removeMonitors();model.capture.stop();model.drag.stop()}
+    func applicationWillTerminate(_ notification:Notification){keys?.stop();commandTab?.stop();removeMonitors();model.capture.stop();model.drag.stop()}
     private func renderFixture(to folder:URL){
         do{try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)}catch{exit(2)}
         var ok=true
+        let baseApps=model.apps
         let scenes:[(page:Page,section:PreferenceSection,name:String,keepOpen:Bool)]=[
             (.windows,.general,"windows",false),(.windows,.general,"windows-search",true),
             (.layout,.layouts,"layout",false),(.launcher,.launcher,"launcher",false),
-            (.launcher,.launcher,"launcher-free-grid",false),(.launcher,.launcher,"launcher-folder",false),
-            (.settings,.general,"settings",false),(.settings,.filters,"filters",false),
+            (.launcher,.launcher,"launcher-scroll",false),(.launcher,.launcher,"launcher-free-grid",false),(.launcher,.launcher,"launcher-folder",false),
+            (.settings,.general,"settings",false),(.settings,.general,"settings-denied",false),
+            (.settings,.general,"settings-dark",false),(.settings,.general,"settings-denied-dark",false),
+            (.settings,.switcher,"switcher-shortcuts",false),(.settings,.filters,"filters",false),
             (.settings,.launcher,"launcher-settings",false),(.settings,.launcherBehavior,"launcher-behavior",false)]
         func render(_ index:Int){
             if index==scenes.count{print(ok ? "Synthetic surface renders: PASS":"Synthetic surface renders: FAIL");exit(ok ? 0:3)}
             let scene=scenes[index]
+            model.apps=scene.name=="launcher-scroll" ? baseApps+(0..<90).map{AppEntry(path:"fixture:overflow-"+String($0),name:"QA "+String($0),bundleID:"demo.atlas")} : baseApps
             model.holdToSwitch = !scene.keepOpen
             if scene.page == .settings {model.preferenceSection=scene.section}
+            model.trusted = !scene.name.contains("denied");model.screenGranted = model.trusted
+            model.switcherShortcut=scene.name=="switcher-shortcuts" ? .command:.option
+            model.commandTabReady=false
             model.launcherFreePlacement=scene.name=="launcher-free-grid"
             show(scene.page)
+            panel?.appearance=scene.name.contains("dark") ? NSAppearance(named:.darkAqua) :
+                (scene.section == .general && scene.page == .settings ? NSAppearance(named:.aqua):nil)
             if scene.name=="launcher-free-grid"{
                 if let id=model.launchItems.first?.id,let vacancy=model.freeGridCells.first(where:{$0.item==nil})?.index{
                     model.moveFreeItem(id,to:vacancy)
@@ -583,11 +640,12 @@ private final class WorkspacePanel:NSPanel {
         switchFinished=true
         // Release only a key this fixture actually posted, while its own app
         // is still foreground. Do not inject input into any unrelated app.
-        if switchOptionDown{_ = postSwitchKey(kVK_Option,down:false,flags:[],modifier:true);switchOptionDown=false}
-        keys?.stop();removeMonitors()
+        if switchModifierDown{_ = postSwitchKey(switchModifierKey,down:false,flags:[],modifier:true);switchModifierDown=false}
+        keys?.stop();commandTab?.stop();removeMonitors()
         if let target=switchTarget,target.isRunning{target.terminate()}
         switchReport["outcome"]=outcome
-        switchReport["carbonPresses"]=switchPresses
+        switchReport["globalShortcutPresses"]=switchPresses
+        if switchMode == .option{switchReport["carbonPresses"]=switchPresses}
         switchReport["localTabEvents"]=switchLocalTabs
         switchReport["releaseCommits"]=switchReleases
         do{
@@ -599,9 +657,10 @@ private final class WorkspacePanel:NSPanel {
         exit(0)
     }
     func renderSwitchFixture(to folder:URL){
-        switchReport=["schema":1,"scope":"global_carbon_open_visible_panel_option_release_exact_owned_target","axTrusted":WindowEngine.trusted,
-                      "canPost":CGPreflightPostEventAccess()]
-        guard WindowEngine.trusted,CGPreflightPostEventAccess(),!NSEvent.modifierFlags.contains(.option),
+        switchMode=ProcessInfo.processInfo.environment["ATLAS_SWITCH_COMMAND"]=="1" ? .command:.option
+        switchReport=["schema":2,"scope":"global_shortcut_open_visible_panel_modifier_release_exact_owned_target","axTrusted":WindowEngine.trusted,
+                      "mode":switchMode.rawValue,"canPost":CGPreflightPostEventAccess()]
+        guard WindowEngine.trusted,CGPreflightPostEventAccess(),!switchMode.held(NSEvent.modifierFlags),
               let path=ProcessInfo.processInfo.environment["ATLAS_SWITCH_TARGET"] else{
             finishSwitchFixture("inconclusive_permission_or_modifier_preflight",to:folder);return
         }
@@ -610,7 +669,7 @@ private final class WorkspacePanel:NSPanel {
         guard bundle.lastPathComponent=="AtlasPaneFocusTarget.app",Bundle(url:bundle)?.bundleIdentifier=="com.zel0th.AtlasPane.QAFocusTarget",
               executable.lastPathComponent=="AtlasPane" else{finishSwitchFixture("inconclusive_fixture_identity",to:folder);return}
         interactiveFixture=true
-        model.holdToSwitch=true;model.switcherStyle = .titles
+        model.holdToSwitch=true;model.switcherShortcut=switchMode;model.switcherStyle = .titles
         model.thumbnails.removeAll()
         let proc=Process();proc.executableURL=executable;proc.arguments=["--qa-focus-target"]
         proc.environment=["ATLAS_FOCUS_QA":"1","PATH":"/usr/bin:/bin","HOME":NSHomeDirectory(),"TMPDIR":NSTemporaryDirectory()]
@@ -655,16 +714,25 @@ private final class WorkspacePanel:NSPanel {
                     self.finishSwitchFixture(exact && self.switchReleases==1 && (self.switchReport["panelKeyAndBSelectedBeforeRelease"] as? Bool == true) ? "pass_global_open_panel_release_exact_B":"inconclusive_or_failed_exact_focus",to:folder)
                 }
             }
-            let hot=HotKeys{[weak self] command in Task{@MainActor [weak self] in self?.handle(command)}}
-            let conflicts=hot.start(alternative:false,switcherOnly:true);self.keys=hot
+            var conflicts=0
+            if self.switchMode == .command{
+                let tap=self.makeCommandTabMonitor()
+                if tap.start(){self.commandTab=tap;self.model.commandTabReady=true}
+                else{conflicts=1}
+                self.switchReport["commandTapReady"]=self.model.commandTabReady
+                self.switchReport["inputPreflight"]=CGPreflightListenEventAccess()
+            }else{
+                let hot=HotKeys{[weak self] command in Task{@MainActor [weak self] in self?.handle(command)}}
+                conflicts=hot.start(shortcut:self.switchMode,switcherOnly:true);self.keys=hot
+            }
             self.switchReport["shortcutConflicts"]=conflicts
             guard conflicts==0,self.switchFixtureFront(proc) else{self.finishSwitchFixture("inconclusive_shortcut_registration",to:folder);return}
-            guard self.postSwitchKey(kVK_Option,down:true,flags:.maskAlternate,modifier:true) else{self.finishSwitchFixture("inconclusive_post",to:folder);return}
-            self.switchOptionDown=true
-            self.switchWait(1,condition:{NSEvent.modifierFlags.contains(.option)}){held in
-                self.switchReport["optionHeldPositiveControl"]=held
+            guard self.postSwitchKey(self.switchModifierKey,down:true,flags:self.switchModifierFlags,modifier:true) else{self.finishSwitchFixture("inconclusive_post",to:folder);return}
+            self.switchModifierDown=true
+            self.switchWait(1,condition:{self.switchMode.held(NSEvent.modifierFlags)}){held in
+                self.switchReport["modifierHeldPositiveControl"]=held
                 guard held,self.switchFixtureFront(proc) else{self.finishSwitchFixture("inconclusive_modifier_not_delivered",to:folder);return}
-                guard self.postSwitchKey(kVK_Tab,down:true,flags:.maskAlternate),self.postSwitchKey(kVK_Tab,down:false,flags:.maskAlternate) else{
+                guard self.postSwitchKey(kVK_Tab,down:true,flags:self.switchModifierFlags),self.postSwitchKey(kVK_Tab,down:false,flags:self.switchModifierFlags) else{
                     self.finishSwitchFixture("inconclusive_post_tab",to:folder);return
                 }
                 self.switchWait(3,condition:{self.switchPresses==1 && self.isShowing && self.panel?.isKeyWindow==true && self.switchFixtureOwnFront() && self.model.selected==eb.id}){opened in
@@ -674,14 +742,14 @@ private final class WorkspacePanel:NSPanel {
                     self.switchReport["panelKey"]=self.panel?.isKeyWindow == true
                     self.switchReport["ownFront"]=self.switchFixtureOwnFront()
                     self.switchReport["selectedB"]=self.model.selected==eb.id
-                    self.switchReport["optionStillHeld"]=NSEvent.modifierFlags.contains(.option)
-                    guard opened,self.switchFixtureOwnFront(),NSEvent.modifierFlags.contains(.option) else {
+                    self.switchReport["modifierStillHeld"]=self.switchMode.held(NSEvent.modifierFlags)
+                    guard opened,self.switchFixtureOwnFront(),self.switchMode.held(NSEvent.modifierFlags) else {
                         self.finishSwitchFixture(self.switchPresses>0 ? "fail_global_open_or_selection":"inconclusive_hotkey_not_delivered",to:folder);return
                     }
-                    guard self.postSwitchKey(kVK_Option,down:false,flags:[],modifier:true) else{self.finishSwitchFixture("inconclusive_post_release",to:folder);return}
-                    self.switchOptionDown=false
+                    guard self.postSwitchKey(self.switchModifierKey,down:false,flags:[],modifier:true) else{self.finishSwitchFixture("inconclusive_post_release",to:folder);return}
+                    self.switchModifierDown=false
                     self.switchWait(3,condition:{self.switchReleases>0}){released in
-                        if !released{self.finishSwitchFixture(NSEvent.modifierFlags.contains(.option) ? "inconclusive_release_not_delivered":"fail_release_not_committed",to:folder)}
+                        if !released{self.finishSwitchFixture(self.switchMode.held(NSEvent.modifierFlags) ? "inconclusive_release_not_delivered":"fail_release_not_committed",to:folder)}
                     }
                 }
             }

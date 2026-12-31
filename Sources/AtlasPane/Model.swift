@@ -57,6 +57,8 @@ extension Placement {
     @Published var showHidden=false
     @Published var trusted=false
     @Published var screenGranted=false
+    @Published var inputGranted=false
+    @Published var commandTabReady=false
     @Published var loadingWindows=false
     @Published var loadingApps=false
     @Published var message=""
@@ -71,7 +73,7 @@ extension Placement {
     @Published var captureEnabled=false{didSet{saveSettings();syncCapture()}}
     @Published var dragEnabled=false{didSet{saveSettings();if !fixture{drag.configure(enabled:dragEnabled)}}}
     @Published var keysEnabled=true{didSet{saveSettings();settingsChanged?()}}
-    @Published var alternateKeys=false{didSet{saveSettings();settingsChanged?()}}
+    @Published var switcherShortcut:SwitcherShortcut = .option{didSet{saveSettings();settingsChanged?()}}
     @Published var holdToSwitch=true{didSet{saveSettings()}}
     @Published var gap:Double=8{didSet{saveSettings();drag.gap=gap}}
     @Published var switcherStyle:SwitcherStyle = .thumbnails{didSet{saveSettings()}}
@@ -131,6 +133,7 @@ extension Placement {
     private var catalogRevision=0
     private var wallpaperRevision=0
     private var observer:NSObjectProtocol?
+    private var axPrompted=false,screenPrompted=false,inputPrompted=false
     init(fixture:Bool=false){
         self.fixture=fixture
         self.engine=WindowEngine(observeWorkspace:!fixture)
@@ -165,7 +168,7 @@ extension Placement {
         captureEnabled=store.bool(forKey:"capture")
         dragEnabled=store.bool(forKey:"drag")
         keysEnabled=store.object(forKey:"keys") as? Bool ?? true
-        alternateKeys=store.bool(forKey:"alternateKeys")
+        switcherShortcut=SwitcherShortcut.load(raw:store.string(forKey:"switcherShortcut"),legacyAlternative:store.bool(forKey:"alternateKeys"))
         holdToSwitch=store.object(forKey:"holdToSwitch") as? Bool ?? true
         gap=min(max(store.object(forKey:"gap") as? Double ?? 8,0),40)
         columns=min(max(store.object(forKey:"columns") as? Int ?? 7,4),10)
@@ -205,7 +208,7 @@ extension Placement {
     func saveSettings(){
         guard !fixture else{return}
         store.set(captureEnabled,forKey:"capture");store.set(dragEnabled,forKey:"drag")
-        store.set(keysEnabled,forKey:"keys");store.set(alternateKeys,forKey:"alternateKeys")
+        store.set(keysEnabled,forKey:"keys");store.set(switcherShortcut.rawValue,forKey:"switcherShortcut")
         store.set(holdToSwitch,forKey:"holdToSwitch");store.set(gap,forKey:"gap");store.set(columns,forKey:"columns")
         store.set(switcherStyle.rawValue,forKey:"switcherStyle")
         store.set(launcherFullscreen,forKey:"launcherFullscreen");store.set(launcherPaged,forKey:"launcherPaged")
@@ -219,9 +222,66 @@ extension Placement {
         store.set(excluded,forKey:"excluded");store.set(compact,forKey:"compact");store.set(showMinimized,forKey:"showMinimized")
         store.set(showHiddenWindows,forKey:"showHiddenWindows");store.set(showFullscreenWindows,forKey:"showFullscreenWindows");store.set(switcherOrder.rawValue,forKey:"switcherOrder")
     }
-    func refreshPermissions(){if !fixture {trusted=WindowEngine.trusted;screenGranted=CGPreflightScreenCaptureAccess()}}
-    func requestAX(){guard !fixture else{return};WindowEngine.requestAccessibility()}
-    func requestScreen(){guard !fixture else{return};_ = CGRequestScreenCaptureAccess();refreshPermissions()}
+    // Pure preflight, event-driven. Do not constantly publish identical
+    // state, poll TCC, prompt on activation, or recreate idle monitors.
+    @discardableResult func refreshPermissions()->Bool {
+        guard !fixture else{return false}
+        let ax=WindowEngine.trusted, screen=CGPreflightScreenCaptureAccess()
+        let input=switcherShortcut == .command ? CGPreflightListenEventAccess():false
+        let changed=ax != trusted || input != inputGranted
+        if ax != trusted {trusted=ax;drag.configure(enabled:dragEnabled)}
+        if screen != screenGranted {
+            screenGranted=screen
+            if !screen{capture.stop();thumbnails.removeAll()}
+            else if visible,page == .windows {syncCapture()}
+        }
+        if input != inputGranted{inputGranted=input}
+        if changed{settingsChanged?()}
+        return changed
+    }
+    func checkPermissions(){
+        let changed=refreshPermissions()
+        if !changed,switcherShortcut == .command,!commandTabReady {settingsChanged?()}
+        if trusted,visible,(page == .windows || (page == .settings && preferenceSection == .layouts)){loadWindows()}
+        if !fixture {message=trusted ? L("Accessibility verified. Individual apps may still deny access.","Универсальный доступ подтверждён. Отдельные приложения могут запрещать управление.") : missingWindowAccessMessage}
+    }
+    private func openPrivacy(_ anchor:String,_ pane:String){
+        guard !fixture else{return}
+        let route=URL(string:"x-apple.systempreferences:com.apple.preference.security?"+anchor)
+        let workspace=NSWorkspace.shared
+        if let route,workspace.open(route) { return }
+        if let settings=workspace.urlForApplication(withBundleIdentifier:"com.apple.systempreferences"){
+            _=workspace.open(settings)
+        }
+        message=L("Open System Settings → Privacy & Security → "+pane+".","Откройте Системные настройки → Конфиденциальность и безопасность → "+pane+".")
+    }
+    var missingWindowAccessMessage:String {
+        L("Window control needs Accessibility. Open settings, add AtlasPane if missing, and allow only the apps you want to control.","Для управления окнами нужен Универсальный доступ. Откройте системные настройки, добавьте AtlasPane при необходимости и разрешите управление только нужными приложениями.")
+    }
+    func requestAX(){
+        guard !fixture else{return}
+        refreshPermissions()
+        if !trusted,!axPrompted {axPrompted=true;WindowEngine.requestAccessibility()}
+        refreshPermissions()
+        message=trusted ? L("Accessibility verified. Individual apps may still deny access.","Универсальный доступ подтверждён. Отдельные приложения могут запрещать управление.") : missingWindowAccessMessage
+        openPrivacy("Privacy_Accessibility",L("Accessibility","Универсальный доступ"))
+    }
+    func requestScreen(){
+        guard !fixture else{return}
+        refreshPermissions()
+        if !screenGranted,!screenPrompted {screenPrompted=true;_ = CGRequestScreenCaptureAccess()}
+        refreshPermissions()
+        message=L("Enable AtlasPane for thumbnails only; macOS may ask you to reopen it.","Разрешите AtlasPane запись экрана только для миниатюр; macOS может попросить перезапустить приложение.")
+        openPrivacy("Privacy_ScreenCapture",L("Screen & System Audio Recording","Запись экрана и системного звука"))
+    }
+    func requestInput(){
+        guard !fixture,switcherShortcut == .command else{return}
+        refreshPermissions()
+        if !inputGranted,!inputPrompted {inputPrompted=true;_ = CGRequestListenEventAccess()}
+        refreshPermissions()
+        message=L("Input Monitoring may be needed for optional Command-Tab.","Для необязательного ⌘Tab может понадобиться Мониторинг ввода.")
+        openPrivacy("Privacy_ListenEvent",L("Input Monitoring","Мониторинг ввода"))
+    }
     func refreshLoginItem(){
         guard !fixture else{return}
         let status=SMAppService.mainApp.status
@@ -326,7 +386,7 @@ extension Placement {
     }
     func loadWindows(){
         guard !fixture,visible else{return}
-        refreshPermissions();guard trusted else{windows=[];return}
+        refreshPermissions();guard trusted else{windows=[];selected=nil;capture.stop();thumbnails.removeAll();return}
         if windowQueryInFlight{return}
         windowQueryInFlight=true;loadingWindows=true
         let token=generation
@@ -336,7 +396,8 @@ extension Placement {
             guard self.visible,self.generation==token else{if self.visible && (self.page == .windows || self.page == .layout || (self.page == .settings && self.preferenceSection == .layouts)){self.loadWindows()};return}
             self.windows=rows
             let a=self.filtered
-            if let index=SwitcherSelection.index(start:self.desiredStartOffset,steps:self.pendingSteps,count:a.count){self.selected=a[index].id}
+            if self.page == .settings && self.preferenceSection == .layouts {self.selected=nil}
+            else if let index=SwitcherSelection.index(start:self.desiredStartOffset,steps:self.pendingSteps,count:a.count){self.selected=a[index].id}
             else{self.selected=nil}
             self.pendingSteps=0;self.desiredStartOffset=0
             self.syncCapture();self.windowReady?()
@@ -468,17 +529,32 @@ extension Placement {
         guard page != .windows || (!loadingWindows && windows.contains(where:{$0.id==w.id})) else{return}
         if engine.activate(w){dismissAfterActivation?()}else{message=L("Couldn't focus this window. Refresh or verify Accessibility.","Не удалось активировать окно. Обновите список или проверьте доступ.")}
     }
-    func target()->WindowEntry? { windows.first(where:{$0.id==selected}) ?? engine.focused() }
-    func move(_ placement:Placement,fromHotkey:Bool=false){
-        guard !fixture else{return}
-        guard let w=(fromHotkey ? engine.focused():target()) else{message=L("No accessible target window.","Нет доступного окна.");return}
-        report(engine.place(w,placement,gap:gap))
+    func target()->WindowEntry? {
+        // An explicitly selected window which disappeared must not fall back
+        // to an unrelated focused window.
+        if let selected{return windows.first(where:{$0.id==selected})}
+        return engine.focused()
+    }
+    @discardableResult func move(_ placement:Placement,fromHotkey:Bool=false)->Bool{
+        guard !fixture else{return false}
+        refreshPermissions()
+        guard trusted else{message=missingWindowAccessMessage;return false}
+        guard let w=(fromHotkey ? engine.focused():target()) else{
+            message=L("No accessible target window. Focus an allowed app's window and try again.","Нет доступного окна. Активируйте окно разрешённого приложения и повторите.");return false
+        }
+        return report(engine.place(w,placement,gap:gap))
     }
     func moveCustom(){
-        guard !fixture,let w=target() else{return}
+        guard !fixture else{return}
+        refreshPermissions()
+        guard trusted else{message=missingWindowAccessMessage;return}
+        guard let w=target() else{message=L("No accessible target window.","Нет доступного окна.");return}
         report(engine.custom(w,.init(x:customX,y:customY,width:customW,height:customH),gap:gap))
     }
-    func report(_ ok:Bool){message=ok ? L("Window updated.","Окно изменено.") : L("Window could not reach this position. Check access or app size constraints.","Не удалось разместить окно. Проверьте доступ и ограничения размеров приложения.")}
+    @discardableResult func report(_ ok:Bool)->Bool{
+        message=ok ? L("Window updated.","Окно изменено.") : L("Window could not reach this position. Check app-specific access, full screen or size constraints.","Не удалось разместить окно. Проверьте доступ к этому приложению, полноэкранный режим и ограничения размеров.")
+        return ok
+    }
     func saveLayout(_ name:String){
         guard !fixture,layouts.count<40,!name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else{return}
         let layout=engine.saveLayout(name:name,windows:windows)
@@ -487,6 +563,7 @@ extension Placement {
     }
     func apply(_ layout:SavedLayout) {
         guard !fixture else{return}
+        refreshPermissions();guard trusted else{message=missingWindowAccessMessage;return}
         let (moved,skipped)=engine.applyLayout(layout,entries:windows)
         message=L("Moved: \(moved). Skipped: \(skipped).","Размещено: \(moved). Пропущено: \(skipped).")
     }
