@@ -63,8 +63,7 @@ jobs:
           name: atlaspane-disposable-glass-report
           path: dist/glass-report
           if-no-files-found: warn
-      - name: Actual global Option-Tab and Command-Tab release on disposable windows
-        continue-on-error: true
+      - name: Actual global Option-Tab, Command-Tab and exact thumbnail acceptance
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash scripts/switch-qa.sh

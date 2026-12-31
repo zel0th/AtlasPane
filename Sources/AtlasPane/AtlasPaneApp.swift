@@ -24,6 +24,7 @@ private final class WorkspacePanel:NSPanel {
     private var heldSwitch=false
     private var commitPending=false
     private var isShowing=false
+    private var launcherCoverActive=false
     private let fixture:Bool
 #if ATLAS_SWITCH_QA
     private var interactiveFixture=false
@@ -230,7 +231,10 @@ private final class WorkspacePanel:NSPanel {
                              styleMask:transient ? [.borderless]:[.titled,.closable,.resizable,.fullSizeContentView],
                              backing:.buffered,defer:false)
         p.title="AtlasPane";p.titleVisibility = .hidden;p.titlebarAppearsTransparent=true
-        p.isReleasedWhenClosed=false;p.hidesOnDeactivate=false;p.isFloatingPanel=true
+        p.isReleasedWhenClosed=false;p.hidesOnDeactivate=false
+        // A full-screen launcher is not a floating tool palette; AppKit
+        // may restore a palette's standard level during activation.
+        p.isFloatingPanel = !(page == .launcher && model.launcherFullscreen)
         p.level = .floating
         p.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary]
         p.isOpaque = !transient;p.backgroundColor=transient ? .clear:.windowBackgroundColor
@@ -252,14 +256,26 @@ private final class WorkspacePanel:NSPanel {
     private var launcherCoverLevel:NSWindow.Level {
         NSWindow.Level(rawValue:max(NSWindow.Level.mainMenu.rawValue,NSWindow.Level.statusBar.rawValue)+1)
     }
+    private func applyLauncherCoverIfActive(){
+        // Never order a raised panel over another active application.
+        guard isShowing,model.page == .launcher,model.launcherFullscreen,
+              let panel,panel.isVisible,panel.isKeyWindow,NSApp.isActive else{return}
+        panel.isFloatingPanel=false
+        if panel.level != launcherCoverLevel{panel.level=launcherCoverLevel}
+        launcherCoverActive=true
+    }
+    private func resetLauncherCover(_ panel:WorkspacePanel?){
+        launcherCoverActive=false
+        panel?.isFloatingPanel=true;panel?.level = .floating
+    }
     private func resizePanel(){
         guard let panel,let display else{return}
         let visible=display.visibleFrame
         if model.page == .launcher && model.launcherFullscreen{
-            panel.level=launcherCoverLevel
+            panel.isFloatingPanel=false
             panel.setFrame(model.launcherDisplayArea.frame(display:display.frame,visible:visible,coverMenuBar:true),display:true);return
         }
-        panel.level = .floating
+        resetLauncherCover(panel)
         let size:NSSize
         if model.page == .windows {
             size=SwitcherGrid.panelSize(count:model.filtered.count,available:visible.size,style:model.switcherStyle,searchable:!model.holdToSwitch)
@@ -278,7 +294,7 @@ private final class WorkspacePanel:NSPanel {
         if !fixture{model.engine.rememberFrontmost()}
         if !hotkey{heldSwitch=false;commitPending=false}
         if surface != page || panel==nil {
-            panel?.orderOut(nil);panel?.level = .floating;panel?.delegate=nil
+            panel?.orderOut(nil);resetLauncherCover(panel);panel?.delegate=nil
             panel=makePanel(page);surface=page
         }
         guard let panel else{return}
@@ -290,6 +306,7 @@ private final class WorkspacePanel:NSPanel {
         resizePanel()
         if page == .launcher {model.loadWallpaper(url:display.flatMap{NSWorkspace.shared.desktopImageURL(for:$0)},targetSize:panel.contentView?.bounds.size ?? panel.frame.size)}
         NSApp.activate(ignoringOtherApps:true);panel.makeKeyAndOrderFront(nil)
+        applyLauncherCoverIfActive()
 #if ATLAS_SWITCH_QA
         if !fixture || interactiveFixture{installPanelMonitors()}
 #else
@@ -362,25 +379,27 @@ private final class WorkspacePanel:NSPanel {
     private func hide(restorePrevious:Bool=true){
         guard isShowing else{return}
         isShowing=false;heldSwitch=false;commitPending=false;removeMonitors();model.closePanel()
-        panel?.orderOut(nil);panel?.level = .floating
+        panel?.orderOut(nil);resetLauncherCover(panel)
         // If no focus request preceded dismissal, don't leave an accessory app
         // holding activation. Previous front app is not raised by the normal close.
         if restorePrevious,let previous=model.engine.lastFront,NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier,!previous.isTerminated{previous.activate(options:[])}
     }
     func windowWillClose(_ notification:Notification){hide()}
     func windowDidBecomeKey(_ notification:Notification){
-        guard !fixture,isShowing,let window=notification.object as? NSWindow,window===panel else{return}
-        model.refreshPermissions()
+        guard isShowing,let window=notification.object as? NSWindow,window===panel else{return}
+        applyLauncherCoverIfActive()
+        if !fixture{model.refreshPermissions()}
     }
     func applicationDidResignActive(_ notification:Notification){
         // A high-level launcher must never remain over another active app.
-        if isShowing,model.page == .launcher,model.launcherFullscreen{hide(restorePrevious:false)}
+        if isShowing,model.page == .launcher,model.launcherFullscreen,launcherCoverActive{hide(restorePrevious:false)}
     }
     func applicationDidChangeScreenParameters(_ notification:Notification){
         // Avoid keeping a raised frame over a different screen after unplug.
         if isShowing,model.page == .launcher,model.launcherFullscreen{hide(restorePrevious:false)}
     }
     func applicationDidBecomeActive(_ notification:Notification){
+        applyLauncherCoverIfActive()
         guard !fixture else{return}
         let hadAccess=model.trusted;model.refreshPermissions()
         if isShowing,model.page == .settings,model.preferenceSection == .general{model.refreshLoginItem()}
@@ -642,7 +661,12 @@ private final class WorkspacePanel:NSPanel {
             let expected=self.model.launcherDisplayArea.frame(display:display.frame,visible:work,coverMenuBar:true)
             report["menuBarFrameCoversTop"]=abs(frame.maxY-display.frame.maxY)<1
             report["menuBarFrameExpected"]=abs(frame.minX-expected.minX)<1 && abs(frame.minY-expected.minY)<1 && abs(frame.width-expected.width)<1 && abs(frame.height-expected.height)<1
-            report["menuBarScopedAboveMenuLevel"]=launcher.level==self.launcherCoverLevel
+            report["menuBarScopedAboveMenuLevel"]=launcher.level==self.launcherCoverLevel && self.launcherCoverActive
+            report["menuBarExpectedLevel"]=self.launcherCoverLevel.rawValue
+            report["menuBarObservedLevel"]=launcher.level.rawValue
+            report["menuBarPanelVisible"]=launcher.isVisible
+            report["menuBarPanelKey"]=launcher.isKeyWindow
+            report["menuBarAppActive"]=NSApp.isActive
             report["presentationOptionsUnchanged"]=NSApp.presentationOptions==originalPresentation
             report["launcherFrame"]=[frame.minX,frame.minY,frame.width,frame.height]
             report["visibleFrame"]=[work.minX,work.minY,work.width,work.height]
@@ -662,10 +686,12 @@ private final class WorkspacePanel:NSPanel {
                     return rect.height>1 && rect.height<80 && rect.intersection(strip).width>100
                 }.map(\.offset)
                 report["menuBarStackingOutcome"]=candidates.isEmpty ? "inconclusive_no_visible_menu_layers" :
-                    (candidates.allSatisfy{$0>index} ? "native_launcher_above_detected_menu_layers_not_compositor":"inconclusive_menu_layer_order")
-            }
+                    (candidates.allSatisfy{$0>index} ? "native_launcher_above_detected_menu_layers_not_compositor":"fail_menu_layer_order")
+            }else{report["menuBarStackingOutcome"]="inconclusive_owned_panel_missing"}
             guard (report["menuBarFrameCoversTop"] as? Bool == true),(report["menuBarFrameExpected"] as? Bool == true),
-                  (report["menuBarScopedAboveMenuLevel"] as? Bool == true),NSApp.presentationOptions==originalPresentation,frameSafe else{finish("fail_menu_bar_scope");return}
+                  (report["menuBarScopedAboveMenuLevel"] as? Bool == true),launcher.isVisible,launcher.isKeyWindow,NSApp.isActive,
+                  (report["menuBarStackingOutcome"] as? String) != "fail_menu_layer_order",
+                  NSApp.presentationOptions==originalPresentation,frameSafe else{finish("fail_menu_bar_scope");return}
             self.show(.settings)
             report["menuBarRestoredOnSettings"]=(!launcher.isVisible && launcher.level == .floating && NSApp.presentationOptions==originalPresentation)
             self.show(.launcher)
@@ -866,7 +892,7 @@ private final class WorkspacePanel:NSPanel {
                     guard opened,self.switchFixtureOwnFront(),self.switchMode.held(NSEvent.modifierFlags) else {
                         self.finishSwitchFixture(self.switchPresses>0 ? "fail_global_open_or_selection":"inconclusive_hotkey_not_delivered",to:folder);return
                     }
-                    func release(){
+                    @MainActor func release(){
                         guard self.switchFixtureOwnFront(),self.switchMode.held(NSEvent.modifierFlags),
                               self.postSwitchKey(self.switchModifierKey,down:false,flags:[],modifier:true) else {
                             self.finishSwitchFixture("inconclusive_post_release",to:folder);return

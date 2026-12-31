@@ -25,3 +25,24 @@ ATLAS_QA_FIXTURE=1 ATLAS_SWITCH_QA=1 ATLAS_SWITCH_COMMAND=1 ATLAS_SWITCH_TARGET=
   "$scratch/AtlasPaneSwitchDriver.app/Contents/MacOS/AtlasPane" --qa-dir "$PWD/dist/switch-report/command"
 test -s dist/switch-report/command/report.json
 cat dist/switch-report/command/report.json
+
+# Acceptance: a failed/missing report must fail CI. A genuinely denied
+# Screen Recording preflight is separate from failure with granted access.
+python3 - <<'PY'
+import json,pathlib
+root=pathlib.Path("dist/switch-report")
+option=json.loads((root/"report.json").read_text())
+command=json.loads((root/"command/report.json").read_text())
+for mode,report in (("option",option),("command",command)):
+    assert report.get("mode")==mode, report
+    assert report.get("outcome")=="pass_global_open_panel_release_exact_B", report
+    assert report.get("exactBFrontAfterRelease") is True and report.get("releaseCommits")==1, report
+if option.get("thumbnailScreenPreflight") is False:
+    assert option.get("thumbnailOutcome")=="inconclusive_permission_not_granted", option
+    print("SCK acceptance inconclusive: Screen Recording not authorized")
+else:
+    assert option.get("thumbnailScreenPreflight") is True, option
+    assert option.get("thumbnailExactCaptureIDs") is True, option
+    assert option.get("thumbnailOutcome")=="pass_exact_owned_B_blue_content", option
+    print("SCK acceptance passed: exact B blue-window thumbnail")
+PY

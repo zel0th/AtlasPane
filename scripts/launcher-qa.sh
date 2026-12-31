@@ -24,3 +24,21 @@ mkdir -p dist/launcher-report/perf
 ATLAS_QA_FIXTURE=1 ATLAS_LAUNCHER_PERF_QA=1 "$app/Contents/MacOS/AtlasPane" --qa-dir "$PWD/dist/launcher-report/perf"
 test -s dist/launcher-report/perf/report.json
 cat dist/launcher-report/perf/report.json
+
+# Acceptance: geometry and lifecycle are mandatory; physical scroll-wheel
+# delivery and compositor detection are separately reported limitations.
+python3 - <<'PY'
+import json,pathlib
+root=pathlib.Path("dist/launcher-report")
+launcher=json.loads((root/"report.json").read_text())
+perf=json.loads((root/"perf/report.json").read_text())
+assert launcher.get("menuBarLifecycleOutcome")=="pass_owned_panel_geometry_and_dismissal_paths", launcher
+assert launcher.get("menuBarScopedAboveMenuLevel") is True and launcher.get("presentationOptionsUnchanged") is True, launcher
+assert launcher.get("menuBarStackingOutcome")!="fail_menu_layer_order", launcher
+assert launcher.get("pagedFolderOutcome")=="pass_folder_page_and_reset", launcher
+assert not launcher.get("outcome","fail_missing").startswith("fail_"), launcher
+assert perf.get("deterministicOutcome")=="pass_anchor_and_preblur", perf
+assert perf.get("iconCachePointerReused") is True and perf.get("iconConcrete256Pixels") is True, perf
+assert perf.get("programmaticScrollOutcome")=="native_clip_moved_not_wheel", perf
+print("Launcher scoped presentation, lifecycle, folder/page, anchor, preblur, icon and native clip acceptance passed")
+PY
