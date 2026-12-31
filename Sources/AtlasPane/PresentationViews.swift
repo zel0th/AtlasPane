@@ -258,7 +258,10 @@ struct AppLaunchSurface:View {
                                 set:{model.recordLauncherAnchor($0)}
                             ),anchor:.top)
                             .scrollDisabled(inFolder ? folderContentFits : model.launcherPaged && cellHeight*CGFloat(rows)<=geo.size.height-100)
-                            .scrollIndicators(.hidden)
+                            // .hidden is only a preference on macOS and still
+                            // displays a legacy white track with a mouse.
+                            // .never affects this grid alone, not scrolling or AX.
+                            .scrollIndicators(.never,axes:.vertical)
                             .frame(height:inFolder ? folderGridHeight:nil)
                         }
                         if model.launcherPaged && pages>1{

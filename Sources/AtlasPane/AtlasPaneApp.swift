@@ -404,6 +404,29 @@ private final class WorkspacePanel:NSPanel {
                 let bounds=view.bounds
                 if let rep=view.bitmapImageRepForCachingDisplay(in:bounds){
                     view.cacheDisplay(in:bounds,to:rep)
+                    if scene.name=="launcher-scroll"{
+                        // This overflow fixture has a saturated desktop image.
+                        // A legacy opaque white track covers most of the right
+                        // edge. Sample centrally along that edge (away from
+                        // the search field/corners), independent of scale.
+                        let w=rep.pixelsWide,h=rep.pixelsHigh
+                        var sampled=0,neutralBright=0
+                        if w>16,h>32 {
+                            for x in (w-8)..<(w-2){
+                                for y in stride(from:h*15/100,to:h*85/100,by:4){
+                                    if let c=rep.colorAt(x:x,y:y)?.usingColorSpace(.deviceRGB){
+                                        let lo=min(c.redComponent,min(c.greenComponent,c.blueComponent))
+                                        let hi=max(c.redComponent,max(c.greenComponent,c.blueComponent))
+                                        sampled+=1
+                                        if lo>0.86,hi-lo<0.08 {neutralBright+=1}
+                                    }
+                                }
+                            }
+                        }
+                        let noOpaqueTrack=sampled>100 && Double(neutralBright)/Double(sampled)<0.20
+                        print("Launcher overflow right-edge opaque white track: \(noOpaqueTrack ? "PASS":"FAIL") (\(neutralBright)/\(sampled) bright neutral pixels)")
+                        if !noOpaqueTrack{ok=false}
+                    }
                     if let data=rep.representation(using:.png,properties:[:]),data.count>4096{
                         do{try data.write(to:folder.appendingPathComponent(scene.name+".png"),options:.atomic)}catch{ok=false}
                     }else{ok=false}
@@ -513,18 +536,18 @@ private final class WorkspacePanel:NSPanel {
                     NSApp.sendEvent(up)
                 }
             }else if action=="scroll"{
-                // Scroll event must target this exact owned key window.
-                // If AppKit cannot associate it, do not inject into a system tap.
+                // An in-process NSEvent constructed from CGEvent has no
+                // WindowServer window number on this runner. Route the
+                // actual scroll to this disposable fixture's own PID, then
+                // require the local monitor to confirm the owned key panel.
                 let screenPoint=panel.convertPoint(toScreen:windowPoint)
-                guard let primary=NSScreen.screens.first,
+                guard CGPreflightPostEventAccess(),let primary=NSScreen.screens.first,
                       let cg=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:-780,wheel2:0,wheel3:0) else{
-                    finish("inconclusive_scroll_create");return
+                    finish("inconclusive_scroll_preflight_or_create");return
                 }
                 cg.location=CGPoint(x:screenPoint.x,y:primary.frame.maxY-screenPoint.y)
-                guard let event=NSEvent(cgEvent:cg),event.windowNumber==panel.windowNumber else{
-                    finish("inconclusive_local_scroll_window");return
-                }
-                NSApp.sendEvent(event)
+                report["scrollDispatch"]="targeted_coregraphics_owned_process"
+                cg.postToPid(ProcessInfo.processInfo.processIdentifier)
             }
             settle{
                 let delivered=action=="press" ? downs>before.0 && ups>before.1 : action=="scroll" ? scrolls>before.2:true
