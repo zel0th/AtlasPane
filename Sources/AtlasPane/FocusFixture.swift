@@ -2,6 +2,7 @@
 import AppKit
 import ApplicationServices
 import Darwin
+import AtlasPaneCore
 
 // Only compiled in the disposable hosted QA build. Never register shortcuts,
 // request AX permission, enumerate other applications, or operate owner windows.
@@ -131,10 +132,82 @@ import Darwin
                     return
                 }
                 guard result else{self.finish("reproduced_false_failure");return}
+                self.checkPlacement(entry)
                 self.closeBForStaleTest(entry)
             }
         }
     }
+    // Independent readback from real AX windows. Only move fixture B; A must
+    // remain unchanged. Never calculate the expected half via production
+    // FractionFrame, which would hide a shared geometry error.
+    private func checkPlacement(_ entry:WindowEntry){
+        report["layoutOutcome"]="inconclusive_layout_preflight"
+        guard let a,let b,let target,let app=entry.app,target.isRunning,
+              app.processIdentifier==target.processIdentifier,!CFEqual(a,b),
+              focusIs(b),targetIsFront(),let original=AX.frame(b),let control=AX.frame(a),
+              let area=WindowEngine.workAreas.first(where:{$0.contains(original) && $0.contains(control)}),
+              area.width>=640,area.height>=480,
+              AX.settable(b,kAXPositionAttribute),AX.settable(b,kAXSizeAttribute) else{return}
+        func near(_ actual:CGRect?,_ expected:CGRect)->Bool {
+            guard let actual else{return false}
+            return abs(actual.minX-expected.minX)<=2 && abs(actual.minY-expected.minY)<=2 &&
+                   abs(actual.width-expected.width)<=2 && abs(actual.height-expected.height)<=2
+        }
+        func ownedStillLive()->Bool {
+            guard target.isRunning,targetApp?.processIdentifier==target.processIdentifier else{return false}
+            let rows=fixtureWindows()
+            return rows.contains{CFEqual($0,a)} && rows.contains{CFEqual($0,b)}
+        }
+        func observe(_ label:String,_ accepted:Bool,_ expected:CGRect)->Bool {
+            let bFrame=AX.frame(b),aFrame=AX.frame(a)
+            let actualOK=near(bFrame,expected),controlOK=near(aFrame,control)
+            func rect(_ frame:CGRect)->[Double] {
+                [Double(frame.minX),Double(frame.minY),Double(frame.width),Double(frame.height)]
+            }
+            var evidence:[String:Any]=["accepted":accepted,"frameMatches":actualOK,"otherWindowUnchanged":controlOK,
+                                       "expected":rect(expected)]
+            if let bFrame{evidence["actual"]=rect(bFrame)}
+            if let aFrame{evidence["control"]=rect(aFrame)}
+            report[label]=evidence
+            return accepted && actualOK && controlOK && ownedStillLive()
+        }
+        let left=CGRect(x:area.minX,y:area.minY,width:area.width/2,height:area.height)
+        let right=CGRect(x:area.midX,y:area.minY,width:area.width/2,height:area.height)
+        guard !near(original,left),!near(original,right),ownedStillLive() else{return}
+        let saved=engine.saveLayout(name:"QA exact B",windows:[entry])
+        guard saved.slots.count==1,saved.slots[0].displayID != nil,
+              saved.slots[0].bundleID==entry.bundleID,saved.slots[0].title==entry.title else{
+            report["layoutOutcome"]="failed_save_identity";return
+        }
+        report["layoutSaveIdentity"]=true
+        guard observe("layoutLeft",engine.place(entry,.left,gap:0),left) else{
+            report["layoutOutcome"]="failed_left_placement";return
+        }
+        guard observe("layoutRight",engine.place(entry,.right,gap:0),right) else{
+            report["layoutOutcome"]="failed_right_placement";return
+        }
+        guard observe("layoutRestore",engine.place(entry,.restore,gap:0),original) else{
+            report["layoutOutcome"]="failed_restore_original";return
+        }
+        let consumed = !engine.place(entry,.restore,gap:0) && near(AX.frame(b),original)
+        report["layoutUndoConsumed"]=consumed
+        guard consumed,ownedStillLive() else{report["layoutOutcome"]="failed_restore_consumption";return}
+        guard observe("layoutMoveBeforeApply",engine.place(entry,.left,gap:0),left) else{
+            report["layoutOutcome"]="failed_move_before_apply";return
+        }
+        // Repeated identity is ambiguous, so skip instead of choosing B.
+        let refused=engine.applyLayout(saved,entries:[entry,entry])
+        let safelyRefused=refused.moved==0 && refused.skipped==1 && near(AX.frame(b),left) && near(AX.frame(a),control)
+        report["layoutDuplicateRefused"]=safelyRefused
+        guard safelyRefused,ownedStillLive() else{report["layoutOutcome"]="failed_duplicate_refusal";return}
+        let applied=engine.applyLayout(saved,entries:[entry])
+        guard observe("layoutApply",applied.moved==1 && applied.skipped==0,original) else{
+            report["layoutOutcome"]="failed_saved_layout_readback";return
+        }
+        report["layoutOutcome"]="pass_left_right_restore_save_apply_exact_B"
+        report["layoutScope"]="direct_engine_single_display_fixture_B_other_window_unchanged"
+    }
+
     private func closeBForStaleTest(_ entry:WindowEntry){
         // Only fixture B, already confirmed separate from A. No other windows.
         guard let b,let a,let app=targetApp,app.processIdentifier==target?.processIdentifier,

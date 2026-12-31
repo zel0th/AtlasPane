@@ -28,3 +28,20 @@ with the two-entry synthetic catalog; it does not establish arbitrary
 multirow navigation or async enumeration in the live panel. The separate
 engine and buffered-step tests cover those components, not their end-to-end
 combination.
+
+## Direct native placement and saved-layout gate
+
+After successful exact focus of disposable B, the same fixture separately
+reports `layoutOutcome`. Preconditions require two distinct live fixture
+windows inside one work area, foreground B, settable frame and enough room.
+It validates actual AX readbacks against independently computed half-screen
+rectangles (two-point rounding tolerance), left then right, restore of the
+original frame, and consumption of the undo entry. It saves that original
+window's layout, moves B again, requires ambiguous duplicate identity to be
+skipped, then applies the saved layout and checks the original actual frame.
+Fixture A must remain unchanged after every operation. This does not exercise
+menu clicks, edge-drag gestures, multiple displays, or real user applications.
+The previously independent stale-focus gate retains its own outcome; only
+`pass_left_right_restore_save_apply_exact_B` confirms this layout probe.
+No production behavior change, actual owner data, permission changes, or
+additional periodic background work.
