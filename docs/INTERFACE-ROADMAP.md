@@ -36,3 +36,15 @@ Return and Option release during enumeration both defer the same single
 selection commit. Stale clicks cannot activate an old generation. Two
 deterministic tests cover accumulated steps, wraparound and integer bounds;
 native global event and compositor verification still remain separate gates.
+
+
+## Launcher return position
+
+The unified behavior settings now provide always return to first page,
+return after five minutes, or remember the current position for this app
+session. The setting is persisted, while page/folder/scroll position is
+kept only in-memory; no timer or background work. Search and folder changes
+reset their list position. Paged mode uses a model page index and scrolling
+mode uses a stable item anchor. Live scrolling restoration still needs
+disposable interaction validation; deterministic timeout and new settings
+render only confirm those narrower aspects.

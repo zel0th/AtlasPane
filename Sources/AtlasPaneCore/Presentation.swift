@@ -100,3 +100,20 @@ public enum SwitcherSelection {
         return overflow ? (delta>0 ? Int.max:Int.min):value
     }
 }
+
+
+// Launcher restoration is evaluated only on opening; no timer, observer or
+// background work. The timestamp belongs to the current app session.
+public enum LauncherResumePolicy:String,CaseIterable,Codable,Hashable {
+    case alwaysFirst, afterFiveMinutes, remember
+    public func resets(lastClosed:Date?,now:Date)->Bool {
+        guard let lastClosed else{return true}
+        let elapsed=now.timeIntervalSince(lastClosed)
+        guard elapsed.isFinite,elapsed>=0 else{return true}
+        switch self {
+        case .alwaysFirst:return true
+        case .afterFiveMinutes:return elapsed>=300
+        case .remember:return false
+        }
+    }
+}

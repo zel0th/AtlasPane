@@ -13,7 +13,7 @@ codesign --force --sign - --timestamp=none "$app"
 mkdir -p dist/screenshots/{en,ru}
 for lang in en ru; do
   ATLAS_QA_FIXTURE=1 "$app/Contents/MacOS/AtlasPane" --qa-dir "$PWD/dist/screenshots/$lang" -AppleLanguages "($lang)"
-  for screen in windows windows-search layout launcher settings filters launcher-settings; do
+  for screen in windows windows-search layout launcher settings filters launcher-settings launcher-behavior; do
     test -s "dist/screenshots/$lang/$screen.png"
     sips -g pixelWidth -g pixelHeight "dist/screenshots/$lang/$screen.png"
   done

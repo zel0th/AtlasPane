@@ -247,6 +247,11 @@ struct PreferencesSurface:View {
             Toggle(L("Register F4 as a launcher shortcut","Использовать F4 для запуска меню"),isOn:$model.launcherF4)
             Text(L("F4 registration may conflict with the system or other apps.","Регистрация F4 может конфликтовать с системным или другим сочетанием.")).font(.caption).foregroundStyle(.secondary)
             Toggle(L("Open on screen with cursor","Показывать на экране с курсором"),isOn:$model.launcherOnCursorScreen)
+            Picker(L("Return to first page","Вернуться на главную страницу"),selection:$model.launcherResumePolicy){
+                Text(L("Always","Всегда")).tag(LauncherResumePolicy.alwaysFirst)
+                Text(L("After 5 minutes","Через 5 минут")).tag(LauncherResumePolicy.afterFiveMinutes)
+                Text(L("Never","Никогда")).tag(LauncherResumePolicy.remember)
+            }
             Toggle(L("Close when blank area is clicked","Закрывать при нажатии на пустую область"),isOn:$model.launcherDismissBlank)
         }
         Section(L("Layout data","Данные макета")){

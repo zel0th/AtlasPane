@@ -131,7 +131,6 @@ struct WindowSwitchSurface:View {
 
 struct AppLaunchSurface:View {
     @ObservedObject var model:AtlasModel
-    @State private var page=0
     @State private var editApp:AppEntry?
     @State private var editFolder=false
     @State private var editText=""
@@ -154,7 +153,7 @@ struct AppLaunchSurface:View {
                 VStack(spacing:14){
                     HStack(spacing:9){
                         if model.selectedFolder != nil && model.query.isEmpty{
-                            Button{model.selectedFolder=nil;page=0}label:{Image(systemName:"chevron.left").font(.headline)}.buttonStyle(.plain)
+                            Button{model.selectedFolder=nil;model.resetLauncherPosition()}label:{Image(systemName:"chevron.left").font(.headline)}.buttonStyle(.plain)
                         }
                         Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
                         TextField(L("Search apps","Поиск приложений"),text:$model.query).textFieldStyle(.plain).focused($searchFocused)
@@ -171,24 +170,30 @@ struct AppLaunchSurface:View {
                     }else if items.isEmpty{
                         Text(L("No matching apps","Нет подходящих приложений")).foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
                     }else{
-                        let position=min(page,pages-1)
+                        let position=min(model.launcherPage,pages-1)
                         let first=position*cols*rows
                         let displayed=model.launcherPaged ? Array(items.dropFirst(first).prefix(cols*rows)):items
                         ScrollView{
                             LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:8),count:cols),spacing:0){
                                 ForEach(displayed){item in
-                                    if let app=item.app{appTile(app,size:iconSize,height:cellHeight)}
-                                    else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight)}
+                                    Group{
+                                        if let app=item.app{appTile(app,size:iconSize,height:cellHeight)}
+                                        else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight)}
+                                    }.id(item.id)
                                 }
-                            }.frame(maxWidth:gridWidth).frame(maxWidth:.infinity)
+                            }.scrollTargetLayout().frame(maxWidth:gridWidth).frame(maxWidth:.infinity)
                             .background(Color.clear.contentShape(Rectangle()).onTapGesture{if model.launcherDismissBlank{model.dismiss?()}})
-                        }.scrollDisabled(model.launcherPaged && cellHeight*CGFloat(rows) <= geo.size.height-100)
+                        }.scrollPosition(id:Binding<String?>(
+                            get:{model.launcherPaged ? nil:model.launcherAnchor},
+                            set:{model.recordLauncherAnchor($0)}
+                        ),anchor:.top)
+                        .scrollDisabled(model.launcherPaged && cellHeight*CGFloat(rows) <= geo.size.height-100)
                     }
                     if model.launcherPaged && pages>1{
                         HStack(spacing:14){
-                            Button{page=max(0,page-1)}label:{Image(systemName:"chevron.left")}.disabled(page==0)
-                            Text("\(min(page+1,pages)) / \(pages)").font(.caption.monospacedDigit())
-                            Button{page=min(pages-1,page+1)}label:{Image(systemName:"chevron.right")}.disabled(page>=pages-1)
+                            Button{model.launcherPage=max(0,model.launcherPage-1)}label:{Image(systemName:"chevron.left")}.disabled(model.launcherPage==0)
+                            Text("\(min(model.launcherPage+1,pages)) / \(pages)").font(.caption.monospacedDigit())
+                            Button{model.launcherPage=min(pages-1,model.launcherPage+1)}label:{Image(systemName:"chevron.right")}.disabled(model.launcherPage>=pages-1)
                         }.buttonStyle(.borderless)
                     }
                     if !model.message.isEmpty{Text(model.message).font(.caption)}
@@ -197,9 +202,15 @@ struct AppLaunchSurface:View {
         }
         .clipShape(RoundedRectangle(cornerRadius:model.launcherFullscreen ? 0:24))
         .onAppear{searchFocused=true}
-        .onChange(of:model.query){_,_ in page=0}
-        .onChange(of:model.selectedFolder){_,_ in page=0}
-        .onChange(of:pages){_,new in page=min(page,new-1)}
+        .onChange(of:model.query){_,_ in model.resetLauncherPosition()}
+        .onChange(of:model.selectedFolder){_,_ in model.resetLauncherPosition()}
+        .onChange(of:model.launcherPaged){_,_ in model.resetLauncherPosition()}
+        .onChange(of:pages){_,new in
+            if !model.loadingApps{model.launcherPage=min(model.launcherPage,max(0,new-1))}
+        }
+        .onChange(of:model.loadingApps){_,loading in
+            if !loading{model.launcherPage=min(model.launcherPage,max(0,pages-1))}
+        }
         .sheet(item:$editApp){app in
             VStack(alignment:.leading,spacing:14){
                 Text(editFolder ? L("Assign folder","Назначить папку"):L("Display name","Имя приложения")).font(.headline)
@@ -242,7 +253,7 @@ struct AppLaunchSurface:View {
         }
     }
     private func folderTile(_ folder:String,apps:[AppEntry],size:CGFloat,height:CGFloat)->some View{
-        Button{model.selectedFolder=folder;page=0}label:{
+        Button{model.selectedFolder=folder;model.resetLauncherPosition()}label:{
             VStack(spacing:6){
                 LazyVGrid(columns:Array(repeating:GridItem(.fixed(size*0.22),spacing:size*0.065),count:3),spacing:size*0.065){
                     ForEach(Array(apps.prefix(9))){app in icon(app,size:size*0.22)}

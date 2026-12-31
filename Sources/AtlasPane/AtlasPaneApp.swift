@@ -313,7 +313,7 @@ private final class WorkspacePanel:NSPanel {
             (.windows,.general,"windows",false),(.windows,.general,"windows-search",true),
             (.layout,.layouts,"layout",false),(.launcher,.launcher,"launcher",false),
             (.settings,.general,"settings",false),(.settings,.filters,"filters",false),
-            (.settings,.launcher,"launcher-settings",false)]
+            (.settings,.launcher,"launcher-settings",false),(.settings,.launcherBehavior,"launcher-behavior",false)]
         func render(_ index:Int){
             if index==scenes.count{print(ok ? "Synthetic surface renders: PASS":"Synthetic surface renders: FAIL");exit(ok ? 0:3)}
             let scene=scenes[index]

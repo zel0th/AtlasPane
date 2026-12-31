@@ -75,6 +75,17 @@ extension Placement {
     @Published var switcherStyle:SwitcherStyle = .thumbnails{didSet{saveSettings()}}
     @Published var launcherFullscreen=true{didSet{saveSettings()}}
     @Published var launcherPaged=false{didSet{saveSettings()}}
+    @Published var launcherResumePolicy:LauncherResumePolicy = .afterFiveMinutes{didSet{saveSettings()}}
+    @Published var launcherPage=0
+    @Published var launcherAnchor:String?
+    private var launcherLastClosed:Date?
+    func resetLauncherPosition(){launcherPage=0;launcherAnchor=nil}
+    func recordLauncherAnchor(_ anchor:String?){
+        // A removed/hidden scroll view can send nil during teardown; do not
+        // lose the last visible item. Explicit query/folder/reset paths clear it.
+        guard visible,page == .launcher,!launcherPaged,let anchor,launcherAnchor != anchor else{return}
+        launcherAnchor=anchor
+    }
     @Published var launcherRows=5{didSet{saveSettings()}}
     @Published var launcherHideNames=false{didSet{saveSettings()}}
     @Published var launcherSearchHidden=true{didSet{saveSettings()}}
@@ -152,6 +163,7 @@ extension Placement {
         switcherStyle=SwitcherStyle(rawValue:store.string(forKey:"switcherStyle") ?? "") ?? .thumbnails
         launcherFullscreen=store.object(forKey:"launcherFullscreen") as? Bool ?? true
         launcherPaged=store.bool(forKey:"launcherPaged")
+        launcherResumePolicy=LauncherResumePolicy(rawValue:store.string(forKey:"launcherResumePolicy") ?? "") ?? .afterFiveMinutes
         launcherRows=min(max(store.object(forKey:"launcherRows") as? Int ?? 5,3),8)
         launcherHideNames=store.bool(forKey:"launcherHideNames")
         launcherSearchHidden=store.object(forKey:"launcherSearchHidden") as? Bool ?? true
@@ -231,7 +243,14 @@ extension Placement {
     }
     var folderNames:[String]{Array(Set(organizer.folders.values)).sorted()}
     func show(_ p:Page,hotkey:Bool=false,reverse:Bool=false){
-        if p != .launcher && page == .launcher {wallpaperRevision+=1;wallpaper=nil}
+        if p != .launcher && page == .launcher {
+            if visible {launcherLastClosed=Date()}
+            wallpaperRevision+=1;wallpaper=nil
+        }
+        if p == .launcher && (!visible || page != .launcher) &&
+            launcherResumePolicy.resets(lastClosed:launcherLastClosed,now:Date()) {
+            selectedFolder=nil;resetLauncherPosition()
+        }
         if p != .windows && page == .windows {capture.stop();thumbnails.removeAll()}
         visible=true
         generation+=1
@@ -266,6 +285,7 @@ extension Placement {
         }
     }
     func closePanel(){
+        if visible && page == .launcher {launcherLastClosed=Date()}
         visible=false;generation+=1;capture.stop();wallpaperRevision+=1;wallpaper=nil
         if !fixture{thumbnails.removeAll();windows.removeAll();selected=nil;icons.clear()}
         query="";pendingSteps=0

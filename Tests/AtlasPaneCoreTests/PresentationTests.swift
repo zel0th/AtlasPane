@@ -75,4 +75,13 @@ final class PresentationTests:XCTestCase {
         XCTAssertEqual(SwitcherSelection.accumulate(Int.max,delta:1),Int.max)
         XCTAssertEqual(SwitcherSelection.accumulate(Int.min,delta:-1),Int.min)
     }
+    func testLauncherResumePolicyWithoutPolling(){
+        let now=Date(timeIntervalSince1970:600)
+        XCTAssertTrue(LauncherResumePolicy.afterFiveMinutes.resets(lastClosed:nil,now:now))
+        XCTAssertTrue(LauncherResumePolicy.alwaysFirst.resets(lastClosed:now,now:now))
+        XCTAssertFalse(LauncherResumePolicy.afterFiveMinutes.resets(lastClosed:now.addingTimeInterval(-299),now:now))
+        XCTAssertTrue(LauncherResumePolicy.afterFiveMinutes.resets(lastClosed:now.addingTimeInterval(-300),now:now))
+        XCTAssertFalse(LauncherResumePolicy.remember.resets(lastClosed:now.addingTimeInterval(-3600),now:now))
+        XCTAssertTrue(LauncherResumePolicy.remember.resets(lastClosed:now.addingTimeInterval(1),now:now))
+    }
 }
