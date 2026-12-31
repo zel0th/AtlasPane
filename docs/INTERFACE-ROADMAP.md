@@ -75,3 +75,16 @@ global event posting, no permission requests or user data. The helper is an
 external process with exact bundle identity, foreground and AX preflight. AX
 failure is inconclusive; an accepted interaction with wrong state is a failure.
 Only the explicit report outcome proves the interactive checks, not job exit.
+
+
+The first actual AX helper reached only two nodes in the borderless hosted
+panel; the folder action was inconclusive and was never attempted. The next
+fixture uses actual rendered SwiftUI geometry collected via a compile-flag-only
+nonpublishing preference, validates visible tile/scroll-area centers and exact
+frontmost WindowServer owner/window number, then sends one targeted click or
+scroll only to the fixture PID. A local monitor proves delivery to the real
+owned panel; a wrong state after delivered input is a failure, missing delivery
+is inconclusive. No predetermined click coordinates, TCC changes, global pointer
+posting, application launch, owner's data, or production geometry tracking.
+The original AX traversal remains available as a separate limited diagnostic;
+this pointer probe does not claim that screen-reader traversal is verified.

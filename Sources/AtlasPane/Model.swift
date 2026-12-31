@@ -78,6 +78,11 @@ extension Placement {
     @Published var launcherResumePolicy:LauncherResumePolicy = .afterFiveMinutes{didSet{saveSettings()}}
     @Published var launcherPage=0
     @Published var launcherAnchor:String?
+#if ATLAS_LAUNCHER_QA
+    // Actual rendered geometry, diagnostic-only; deliberately not published.
+    var qaLauncherRects:[String:CGRect]=[:]
+#endif
+
     private var launcherLastClosed:Date?
     func resetLauncherPosition(){launcherPage=0;launcherAnchor=nil}
     func recordLauncherAnchor(_ anchor:String?){

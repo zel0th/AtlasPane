@@ -347,10 +347,13 @@ private final class WorkspacePanel:NSPanel {
 // synthetic catalog only. No own-device input, permission requests or apps launched.
 @MainActor private extension AtlasController {
     func renderLauncherFixture(to folder:URL){
-        var report:[String:Any]=["schema":1,"scope":"real_launcher_panel_paged_folder_and_scroll_position_synthetic_catalog"]
+        var report:[String:Any]=["schema":2,"scope":"actual_owned_panel_targeted_pointer_and_rendered_geometry_synthetic_catalog"]
         var finished=false
+        var downs=0,ups=0,scrolls=0
+        var monitor:Any?
         func finish(_ outcome:String){
             guard !finished else{return};finished=true;report["outcome"]=outcome
+            if let monitor{NSEvent.removeMonitor(monitor)}
             hide(restorePrevious:false)
             do{
                 try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
@@ -360,11 +363,24 @@ private final class WorkspacePanel:NSPanel {
             }catch{exit(3)}
             exit(0)
         }
-        guard let helper=ProcessInfo.processInfo.environment["ATLAS_LAUNCHER_HELPER"],
-              URL(fileURLWithPath:helper).lastPathComponent=="atlas-launcher-ax",
-              Bundle.main.bundleIdentifier=="com.zel0th.AtlasPane.QALauncher" else{
-            finish("inconclusive_helper_identity");return
+        guard Bundle.main.bundleIdentifier=="com.zel0th.AtlasPane.QALauncher",
+              CGPreflightPostEventAccess() else{
+            finish("inconclusive_fixture_identity_or_event_preflight");return
         }
+        monitor=NSEvent.addLocalMonitorForEvents(matching:[.leftMouseDown,.leftMouseUp,.scrollWheel]){[weak self] event in
+            MainActor.assumeIsolated{
+                guard let self,let panel=self.panel,panel.isKeyWindow,
+                      event.windowNumber==panel.windowNumber else{return event}
+                switch event.type {
+                case .leftMouseDown:downs+=1
+                case .leftMouseUp:ups+=1
+                case .scrollWheel:scrolls+=1
+                default:break
+                }
+                return event
+            }
+        }
+        guard monitor != nil else{finish("inconclusive_event_monitor");return}
         let folderName="QA Folder"
         let entries=(0..<220).map{i in
             AppEntry(path:String(format:"fixture:%03d",i),name:String(format:"QA %03d",i),bundleID:"demo.atlas")
@@ -385,38 +401,76 @@ private final class WorkspacePanel:NSPanel {
         }
         func probe(_ action:String,_ id:String,_ label:String,_ completion:@escaping()->Void){
             guard !finished,isShowing,model.page == .launcher,let panel,panel.isVisible,panel.isKeyWindow,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier else{
-                finish("inconclusive_panel_not_front_\(label)");return
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier,
+                  let view=panel.contentView,let root=model.qaLauncherRects["launcher.root"],
+                  abs(root.width-view.bounds.width)<3,abs(root.height-view.bounds.height)<3,
+                  let rect=model.qaLauncherRects[id],rect.width>1,rect.height>1 else{
+                finish("inconclusive_rendered_control_"+label);return
             }
-            let proc=Process(),pipe=Pipe()
-            proc.executableURL=URL(fileURLWithPath:helper)
-            proc.arguments=[String(ProcessInfo.processInfo.processIdentifier),action,id]
-            proc.standardOutput=pipe;proc.standardError=pipe
-            do{try proc.run()}catch{finish("inconclusive_helper_launch");return}
-            let deadline=ProcessInfo.processInfo.systemUptime+4
-            func poll(){
-                guard !finished else{return}
-                if proc.isRunning{
-                    if ProcessInfo.processInfo.systemUptime>=deadline{proc.terminate();finish("inconclusive_probe_timeout_\(label)")}
-                    else{DispatchQueue.main.asyncAfter(deadline:.now()+0.06){poll()}}
-                    return
+            let center=CGPoint(x:rect.midX,y:rect.midY)
+            guard root.contains(center) else{finish("inconclusive_outside_root_"+label);return}
+            if id.hasPrefix("launcher.item."){
+                guard let scroll=model.qaLauncherRects["launcher.scroll"],scroll.contains(center) else{
+                    finish("inconclusive_outside_scroll_"+label);return
                 }
-                let detail=String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
-                report[label]=["exit":Int(proc.terminationStatus),"detail":String(detail.prefix(320))]
-                guard proc.terminationStatus==0 else{finish("inconclusive_ax_\(label)");return}
-                settle(completion)
             }
-            poll()
+            // Convert actual SwiftUI rendered center from top-left coordinates
+            // to AppKit window and then global Quartz coordinates.
+            let local=CGPoint(x:view.bounds.minX+center.x-root.minX,
+                y:view.isFlipped ? view.bounds.minY+center.y-root.minY : view.bounds.maxY-(center.y-root.minY))
+            let windowPoint=view.convert(local,to:nil)
+            let screenPoint=panel.convertPoint(toScreen:windowPoint)
+            guard let primary=NSScreen.screens.first else{finish("inconclusive_screen");return}
+            let point=CGPoint(x:screenPoint.x,y:primary.frame.maxY-screenPoint.y)
+            let pid=ProcessInfo.processInfo.processIdentifier
+            guard let windows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]],
+                  let front=windows.first(where:{row in
+                      guard let bounds=row[kCGWindowBounds as String] as? NSDictionary,
+                            let frame=CGRect(dictionaryRepresentation:bounds as CFDictionary) else{return false}
+                      return frame.contains(point)
+                  }),
+                  (front[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value==pid,
+                  (front[kCGWindowNumber as String] as? NSNumber)?.intValue==panel.windowNumber else{
+                finish("inconclusive_not_frontmost_owned_point_"+label);return
+            }
+            let before=(downs,ups,scrolls)
+            report[label]=["id":id,"frame":[Double(rect.minX),Double(rect.minY),Double(rect.width),Double(rect.height)],
+                           "renderedVisible":true,"ownedFrontmost":true,"action":action]
+            if action=="press"{
+                guard let down=CGEvent(mouseEventSource:nil,mouseType:.leftMouseDown,mouseCursorPosition:point,mouseButton:.left),
+                      let up=CGEvent(mouseEventSource:nil,mouseType:.leftMouseUp,mouseCursorPosition:point,mouseButton:.left) else{
+                    finish("inconclusive_pointer_create");return
+                }
+                down.setIntegerValueField(.mouseEventClickState,value:1);up.setIntegerValueField(.mouseEventClickState,value:1)
+                // Never post to HID/global taps. Events go only to this owned PID.
+                down.postToPid(pid);up.postToPid(pid)
+            }else if action=="scroll"{
+                guard let event=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:-780,wheel2:0,wheel3:0) else{
+                    finish("inconclusive_scroll_create");return
+                }
+                event.location=point;event.postToPid(pid)
+            }
+            settle{
+                let delivered=action=="press" ? downs>before.0 && ups>before.1 : action=="scroll" ? scrolls>before.2:true
+                if var evidence=report[label] as? [String:Any]{
+                    evidence["deliveredOwnedPanel"]=delivered
+                    report[label]=evidence
+                }
+                guard delivered else{finish("inconclusive_targeted_event_not_delivered_"+label);return}
+                completion()
+            }
         }
         func recreateLauncher(){
             hide(restorePrevious:false)
             show(.settings)
             // Recreate the actual hosting view, not just order the same panel in.
+            model.qaLauncherRects.removeAll()
             show(.launcher)
         }
         func scrollGate(){
             hide(restorePrevious:false);show(.settings)
             model.launcherPaged=false;model.launcherResumePolicy = .remember
+            model.qaLauncherRects.removeAll()
             show(.launcher)
             settle{
                 let initial=self.model.launcherAnchor

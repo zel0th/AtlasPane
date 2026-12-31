@@ -129,6 +129,41 @@ struct WindowSwitchSurface:View {
     }
 }
 
+#if ATLAS_LAUNCHER_QA
+private struct LauncherFixtureRectsKey:PreferenceKey {
+    static var defaultValue:[String:CGRect]{[:]}
+    static func reduce(value:inout [String:CGRect],nextValue:()->[String:CGRect]){
+        value.merge(nextValue(),uniquingKeysWith:{_,new in new})
+    }
+}
+#endif
+private extension View {
+    @ViewBuilder func launcherFixtureRect(_ id:String,model:AtlasModel)->some View {
+#if ATLAS_LAUNCHER_QA
+        if model.fixture {
+            self.background(GeometryReader { proxy in
+                Color.clear.preference(key:LauncherFixtureRectsKey.self,
+                    value:[id:proxy.frame(in:.named("atlas.fixture.launcher"))])
+            }.allowsHitTesting(false))
+        }else{self}
+#else
+        self
+#endif
+    }
+    @ViewBuilder func launcherFixtureSurface(_ model:AtlasModel)->some View {
+#if ATLAS_LAUNCHER_QA
+        if model.fixture{
+            self.coordinateSpace(name:"atlas.fixture.launcher")
+                .onPreferenceChange(LauncherFixtureRectsKey.self){values in
+                    MainActor.assumeIsolated{model.qaLauncherRects=values}
+                }
+        }else{self}
+#else
+        self
+#endif
+    }
+}
+
 struct AppLaunchSurface:View {
     @ObservedObject var model:AtlasModel
     @State private var editApp:AppEntry?
@@ -184,7 +219,7 @@ struct AppLaunchSurface:View {
                                 }
                             }.scrollTargetLayout().frame(maxWidth:gridWidth).frame(maxWidth:.infinity)
                             .background(Color.clear.contentShape(Rectangle()).onTapGesture{if model.launcherDismissBlank{model.dismiss?()}})
-                        }.accessibilityIdentifier("launcher.scroll").scrollPosition(id:Binding<String?>(
+                        }.accessibilityIdentifier("launcher.scroll").launcherFixtureRect("launcher.scroll",model:model).scrollPosition(id:Binding<String?>(
                             get:{model.launcherPaged ? nil:model.launcherAnchor},
                             set:{model.recordLauncherAnchor($0)}
                         ),anchor:.top)
@@ -192,9 +227,9 @@ struct AppLaunchSurface:View {
                     }
                     if model.launcherPaged && pages>1{
                         HStack(spacing:14){
-                            Button{model.launcherPage=max(0,model.launcherPage-1)}label:{Image(systemName:"chevron.left")}.accessibilityLabel(L("Previous page","Предыдущая страница")).accessibilityIdentifier("launcher.previous").disabled(model.launcherPage==0)
+                            Button{model.launcherPage=max(0,model.launcherPage-1)}label:{Image(systemName:"chevron.left")}.accessibilityLabel(L("Previous page","Предыдущая страница")).accessibilityIdentifier("launcher.previous").launcherFixtureRect("launcher.previous",model:model).disabled(model.launcherPage==0)
                             Text("\(min(model.launcherPage+1,pages)) / \(pages)").font(.caption.monospacedDigit())
-                            Button{model.launcherPage=min(pages-1,model.launcherPage+1)}label:{Image(systemName:"chevron.right")}.accessibilityLabel(L("Next page","Следующая страница")).accessibilityIdentifier("launcher.next").disabled(model.launcherPage>=pages-1)
+                            Button{model.launcherPage=min(pages-1,model.launcherPage+1)}label:{Image(systemName:"chevron.right")}.accessibilityLabel(L("Next page","Следующая страница")).accessibilityIdentifier("launcher.next").launcherFixtureRect("launcher.next",model:model).disabled(model.launcherPage>=pages-1)
                         }.buttonStyle(.borderless)
                     }
                     if !model.message.isEmpty{Text(model.message).font(.caption)}
@@ -202,6 +237,7 @@ struct AppLaunchSurface:View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius:model.launcherFullscreen ? 0:24))
+        .launcherFixtureRect("launcher.root",model:model).launcherFixtureSurface(model)
         .onAppear{searchFocused=true}
         .onChange(of:model.query){_,_ in model.resetLauncherPosition()}
         .onChange(of:model.selectedFolder){_,_ in model.resetLauncherPosition()}
@@ -236,7 +272,7 @@ struct AppLaunchSurface:View {
                 icon(app,size:size)
                 if !model.launcherHideNames{name(model.organizer.name(app))}
             }.frame(maxWidth:.infinity,minHeight:height).opacity(model.organizer.hidden.contains(app.id) ? 0.53:1)
-        }.buttonStyle(.plain).accessibilityLabel(model.organizer.name(app)).accessibilityIdentifier("launcher.item.app:"+app.id)
+        }.buttonStyle(.plain).accessibilityLabel(model.organizer.name(app)).accessibilityIdentifier("launcher.item.app:"+app.id).launcherFixtureRect("launcher.item.app:"+app.id,model:model)
         .contextMenu{
             Button(L("Open","Открыть")){model.open(app)}
             Button(model.organizer.favorites.contains(app.id) ? L("Remove favorite","Убрать из избранного"):L("Favorite","В избранное")){model.favorite(app)}
@@ -262,7 +298,7 @@ struct AppLaunchSurface:View {
                     .frame(width:size,height:size).background(.regularMaterial,in:RoundedRectangle(cornerRadius:size*0.23))
                 if !model.launcherHideNames{name(folder)}
             }.frame(maxWidth:.infinity,minHeight:height)
-        }.buttonStyle(.plain).accessibilityLabel(folder).accessibilityIdentifier("launcher.item.folder:"+folder)
+        }.buttonStyle(.plain).accessibilityLabel(folder).accessibilityIdentifier("launcher.item.folder:"+folder).launcherFixtureRect("launcher.item.folder:"+folder,model:model)
         .onDrop(of:[UTType.text],isTargeted:nil){providers in
             guard let provider=providers.first else{return false}
             _=provider.loadObject(ofClass:NSString.self){value,_ in
