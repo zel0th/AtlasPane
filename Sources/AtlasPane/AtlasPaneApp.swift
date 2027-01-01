@@ -50,6 +50,9 @@ private final class WorkspacePanel:NSPanel {
     private var globalFlags:Any?
     private var heldSwitch=false
     private var commitPending=false
+    // An opening-only key-window repair is scoped to the explicit show()
+    // invocation; a stale queued check cannot target a later panel.
+    private var switcherKeyGeneration:UInt64=0
     private var isShowing=false
     private var launcherCoverActive=false
     private enum LauncherPhase {case closed,opening,visible,closing}
@@ -376,6 +379,7 @@ private final class WorkspacePanel:NSPanel {
                              backing:.buffered,defer:false)
         p.title="AtlasPane";p.titleVisibility = .hidden;p.titlebarAppearsTransparent=true
         p.isReleasedWhenClosed=false;p.hidesOnDeactivate=false
+        if page == .windows{p.becomesKeyOnlyIfNeeded=false}
         // A full-screen launcher is not a floating tool palette; AppKit
         // may restore a palette's standard level during activation.
         p.isFloatingPanel = transient && !(page == .launcher && model.launcherIsFullscreen)
@@ -509,7 +513,11 @@ private final class WorkspacePanel:NSPanel {
         panel?.launcherFrameScope=nil
         if let panel{
             let transient = !panel.styleMask.contains(.titled)
-            panel.isFloatingPanel=transient;panel.level = transient ? .floating:.normal
+            let targetLevel:NSWindow.Level=transient ? .floating:.normal
+            // Avoid reapplying the same palette role/level during a
+            // screen-parameter or thumbnail-size notification.
+            if panel.isFloatingPanel != transient{panel.isFloatingPanel=transient}
+            if panel.level != targetLevel{panel.level=targetLevel}
         }
         launcherPhase = .closed
     }
@@ -556,7 +564,8 @@ private final class WorkspacePanel:NSPanel {
         } else {
             size=NSSize(width:min(980,visible.width-32),height:min(640,visible.height-32))
         }
-        panel.setFrame(NSRect(x:visible.midX-size.width/2,y:visible.midY-size.height/2,width:size.width,height:size.height),display:true)
+        let target=NSRect(x:visible.midX-size.width/2,y:visible.midY-size.height/2,width:size.width,height:size.height)
+        if panel.frame != target{panel.setFrame(target,display:true)}
     }
     // Entering hidden-only browsing from a window-sized launcher temporarily
     // uses the same scoped fullscreen panel. The saved display preference is
@@ -572,6 +581,8 @@ private final class WorkspacePanel:NSPanel {
         armLauncherOpening()
     }
     private func show(_ page:Page,hotkey:Bool=false,reverse:Bool=false){
+        switcherKeyGeneration &+= 1
+        let keyGeneration=switcherKeyGeneration
         model.launcherHiddenChanged={[weak self] in self?.resizeLauncherForHiddenMode()}
         model.switcherThumbnailSizeChanged={[weak self] in
             guard let self,self.isShowing,self.model.page == .windows else{return}
@@ -633,6 +644,69 @@ private final class WorkspacePanel:NSPanel {
 #if ATLAS_LAUNCHER_QA
         if fixture,ProcessInfo.processInfo.environment["ATLAS_LAUNCHER_QA"]=="1"{installPanelMonitors()}
 #endif
+        if page == .windows,keyGeneration==switcherKeyGeneration {
+            traceSwitcherKeyRepair("armed",panel:panel)
+            scheduleSwitcherKeyRepair(panel,generation:keyGeneration,deadline:ProcessInfo.processInfo.systemUptime+1.5,
+                                      previouslyOwnActive:switcherOwnActive,previouslyKey:false)
+        }
+    }
+    private var switcherOwnActive:Bool {
+        NSApp.isActive && !NSApp.isHidden &&
+            NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier
+    }
+    private func traceSwitcherKeyRepair(_ event:String,panel:WorkspacePanel){
+#if ATLAS_SWITCH_QA
+        guard interactiveFixture else{return}
+        var trace=switchReport["switcherKeyRepairTrace"] as? [[String:Any]] ?? []
+        guard trace.count<32 else{return}
+        trace.append(["event":event,"active":NSApp.isActive,"ownFront":switchFixtureOwnFront(),
+                      "visible":panel.isVisible,"key":panel.isKeyWindow])
+        switchReport["switcherKeyRepairTrace"]=trace
+#endif
+    }
+    // AppKit activation may settle after the initial makeKeyAndOrderFront.
+    // Retry keying only the already visible, explicitly opened switcher and
+    // only when this app is itself active and foreground. No activation,
+    // input injection, other-app focus, or recurring idle checks here.
+    private func scheduleSwitcherKeyRepair(_ expected:WorkspacePanel,generation:UInt64,deadline:TimeInterval,
+                                           previouslyOwnActive:Bool,previouslyKey:Bool){
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.06){[weak self,weak expected] in
+            guard let self,let expected,self.switcherKeyGeneration==generation,self.panel===expected,
+                  self.isShowing,self.surface == .windows,self.model.page == .windows,!self.commitPending,
+                  expected.isVisible,!NSApp.isHidden else{return}
+            guard !self.heldSwitch || self.heldMode.held(NSEvent.modifierFlags) else{return}
+            guard ProcessInfo.processInfo.systemUptime<deadline else{
+                self.traceSwitcherKeyRepair("timeout",panel:expected);return
+            }
+            guard self.switcherOwnActive else{
+                // Once we owned activation, a later loss is not permission
+                // to raise the switcher again. During the original deferred
+                // activation simply wait, without changing focus.
+                guard !previouslyOwnActive else{
+                    self.traceSwitcherKeyRepair("activation_lost",panel:expected);return
+                }
+                self.traceSwitcherKeyRepair("waiting_own_activation",panel:expected)
+                self.scheduleSwitcherKeyRepair(expected,generation:generation,deadline:deadline,
+                                                previouslyOwnActive:false,previouslyKey:false)
+                return
+            }
+            // Do not steal a Preferences window, a sheet or other own key
+            // window that may have been intentionally focused meanwhile.
+            guard NSApp.modalWindow==nil,expected.attachedSheet==nil,
+                  NSApp.keyWindow.map({$0===expected}) ?? true else{
+                self.traceSwitcherKeyRepair("other_own_key_or_modal",panel:expected);return
+            }
+            let key=expected.isKeyWindow
+            if key && previouslyKey{
+                self.traceSwitcherKeyRepair("settled",panel:expected);return
+            }
+            if !key{
+                self.traceSwitcherKeyRepair("make_key_again",panel:expected)
+                expected.makeKey()
+            }
+            self.scheduleSwitcherKeyRepair(expected,generation:generation,deadline:deadline,
+                                            previouslyOwnActive:true,previouslyKey:key)
+        }
     }
     private func installPanelMonitors(){
         removeMonitors()
@@ -703,6 +777,7 @@ private final class WorkspacePanel:NSPanel {
     }
     private func commitSwitcherSelection(){
         guard isShowing,model.page == .windows else{return}
+        switcherKeyGeneration &+= 1
         heldSwitch=false
         if model.loadingWindows{commitPending=true}
         else{commitPending=false;model.focusSelection()}
@@ -713,6 +788,7 @@ private final class WorkspacePanel:NSPanel {
     }
     private func hide(restorePrevious:Bool=true){
         guard isShowing else{return}
+        switcherKeyGeneration &+= 1
         traceLauncher("hide")
         isShowing=false;heldSwitch=false;commitPending=false;removeMonitors();model.closePanel()
         resetLauncherCover(panel);panel?.orderOut(nil)
