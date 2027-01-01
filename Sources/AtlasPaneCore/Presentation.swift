@@ -42,26 +42,57 @@ public enum SwitcherStyle:String,CaseIterable,Codable,Hashable {
     case thumbnails, icons, titles
 }
 
-// Layout only changes when the window catalog or selected style changes;
-// no display polling or per-thumbnail resizing.
+/// One saved preference for the whole thumbnail collection. No per-window
+/// settings, display name/ID persistence or change to the bounded capture cache.
+public enum SwitcherThumbnailSize {
+    public static let range=70...150
+    public static let step=10
+    public static let standard=100
+    private static let key="switcherThumbnailPercent"
+    public static func normalized(_ value:Int)->Int {
+        min(range.upperBound,max(range.lowerBound,value))
+    }
+    public static func scale(_ value:Int)->CGFloat { CGFloat(normalized(value))/100 }
+    public static func adjusted(_ value:Int,larger:Bool)->Int {
+        normalized(normalized(value)+(larger ? step : -step))
+    }
+    public static func load(from store:UserDefaults)->Int {
+        normalized(store.object(forKey:key) as? Int ?? standard)
+    }
+    public static func save(_ value:Int,to store:UserDefaults){store.set(normalized(value),forKey:key)}
+}
+
+// Layout changes only for the catalog, selected style or explicit shared size;
+// no display polling, per-thumbnail resizing or re-capture.
 public enum SwitcherGrid {
-    public static func columns(count:Int,width:CGFloat,style:SwitcherStyle)->Int {
+    private static func idealWidth(style:SwitcherStyle,thumbnailPercent:Int)->CGFloat {
+        style == .icons ? 106:(260*SwitcherThumbnailSize.scale(thumbnailPercent)).rounded()
+    }
+    public static func previewHeight(thumbnailPercent:Int)->CGFloat {
+        132*SwitcherThumbnailSize.scale(thumbnailPercent)
+    }
+    public static func tileMaximumWidth(style:SwitcherStyle,thumbnailPercent:Int)->CGFloat {
+        style == .titles ? 540:(style == .icons ? 110:280*SwitcherThumbnailSize.scale(thumbnailPercent))
+    }
+    public static func columns(count:Int,width:CGFloat,style:SwitcherStyle,thumbnailPercent:Int=SwitcherThumbnailSize.standard)->Int {
         guard style != .titles else{return 1}
-        let ideal:CGFloat = style == .icons ? 106:260
+        let ideal=idealWidth(style:style,thumbnailPercent:thumbnailPercent)
         let finiteWidth=width.isFinite ? max(0,min(width,100_000)):0
         let capacity=max(1,Int(max(0,finiteWidth-24)/ideal))
         return min(max(1,count),min(style == .icons ? 9:5,capacity))
     }
-    public static func panelSize(count:Int,available:CGSize,style:SwitcherStyle,searchable:Bool=false)->CGSize {
+    public static func panelSize(count:Int,available:CGSize,style:SwitcherStyle,searchable:Bool=false,thumbnailPercent:Int=SwitcherThumbnailSize.standard)->CGSize {
         let n=max(1,count)
         let maxWidth=available.width.isFinite ? max(1,available.width-48):1
         let maxHeight=available.height.isFinite ? max(1,available.height-48):1
-        let ideal:CGFloat=style == .icons ? 106:260
-        let cols=columns(count:n,width:maxWidth,style:style)
+        let ideal=idealWidth(style:style,thumbnailPercent:thumbnailPercent)
+        let cols=columns(count:n,width:maxWidth,style:style,thumbnailPercent:thumbnailPercent)
         let rows=(n-1)/cols+1
-        let width:CGFloat=style == .titles ? 560:max(340,CGFloat(cols)*ideal+24)
-        let row:CGFloat=style == .icons ? 116:(style == .titles ? 44:184)
-        return CGSize(width:min(maxWidth,width),height:min(maxHeight,min(CGFloat(rows),style == .titles ? 9:3)*row+52+(searchable ? 38:0)))
+        let minimum:CGFloat=style == .thumbnails ? max(240,340*SwitcherThumbnailSize.scale(thumbnailPercent)):340
+        let width:CGFloat=style == .titles ? 560:max(minimum,CGFloat(cols)*ideal+24)
+        let row:CGFloat=style == .icons ? 116:(style == .titles ? 44:52+previewHeight(thumbnailPercent:thumbnailPercent))
+        let sizeControls:CGFloat=style == .thumbnails && count>0 ? 30:0
+        return CGSize(width:min(maxWidth,width),height:min(maxHeight,min(CGFloat(rows),style == .titles ? 9:3)*row+52+sizeControls+(searchable ? 38:0)))
     }
 }
 

@@ -33,10 +33,15 @@ private final class WorkspacePanel:NSPanel {
 @MainActor final class AtlasController:NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate{
     private var status:NSStatusItem?
     private var panel:WorkspacePanel?
+    // Preferences is a normal persistent window. Keep its actual hosting
+    // controller, frame and in-progress controls while a transient is open.
+    private var parkedSettings:(window:WorkspacePanel,wasKey:Bool)?
     private var surface:Page?
     private var display:NSScreen?
     private var keys:HotKeys?
     private var commandTab:CommandTabMonitor?
+    private var f4Monitor:F4LauncherMonitor?
+    private var keyboardGeneration:UInt64=0
     private var permissionSessionObserver:NSObjectProtocol?
     private var permissionRefreshGeneration:UInt64=0
     private var awaitingPermissionReturn=false
@@ -150,7 +155,10 @@ private final class WorkspacePanel:NSPanel {
             }
         }
         model.dismiss={[weak self] in self?.hide()}
-        model.dismissAfterActivation={[weak self] in self?.hide(restorePrevious:false)}
+        model.dismissAfterActivation={[weak self] in
+            guard let self,self.surface == .windows || self.surface == .launcher else{return}
+            self.hide(restorePrevious:false)
+        }
         model.windowReady={[weak self] in
             guard let self else{return}
             if self.isShowing && self.model.page == .windows {self.resizePanel()}
@@ -170,13 +178,13 @@ private final class WorkspacePanel:NSPanel {
         let groups:[[Placement]]=[
             [.left,.right,.top,.bottom],
             [.upperLeft,.upperRight,.lowerLeft,.lowerRight],
-            [.maximize,.center,.restore],
+            [.maximize,.center,.shrink,.enlarge,.restore],
             [.leftThird,.middleThird,.rightThird,.leftTwoThirds,.rightTwoThirds],
             [.nextDisplay,.previousDisplay]]
         for (index,group) in groups.enumerated(){
             if index>0{menu.addItem(.separator())}
             for p in group{
-                let item=NSMenuItem(title:p.text,action:#selector(placeFromMenu(_:)),keyEquivalent:"")
+                let item=NSMenuItem(title:placementMenuTitle(p),action:#selector(placeFromMenu(_:)),keyEquivalent:"")
                 item.target=self;item.representedObject=p.rawValue
                 item.image=placementIcon(p)
                 menu.addItem(item)
@@ -188,6 +196,12 @@ private final class WorkspacePanel:NSPanel {
         menu.addItem(.separator())
         add(menu,L("Quit AtlasPane","Выйти из AtlasPane"),#selector(quit))
         return menu
+    }
+    private func placementMenuTitle(_ placement:Placement)->String{
+        // Carbon is the only keyboard handler; menu suffixes are explanatory
+        // text so they cannot create a competing key equivalent.
+        guard model.keysEnabled,let keys=placement.shortcutLabel else{return placement.text}
+        return placement.text+"    "+keys
     }
     private func placementIcon(_ placement:Placement)->NSImage?{
         if let fraction=placement.fraction{
@@ -212,21 +226,49 @@ private final class WorkspacePanel:NSPanel {
         let actions=items.filter{$0.representedObject == nil}.map(\.title)
         let valid=placements.count == Placement.allCases.count && Set(placements)==Set(Placement.allCases.map(\.rawValue))
             && actions == [L("Save current layout…","Сохранить текущую раскладку…"),L("Settings…","Настройки…"),L("Quit AtlasPane","Выйти из AtlasPane")]
-            && items.filter{$0.representedObject != nil}.allSatisfy{$0.image != nil}
+            && items.filter{$0.representedObject != nil}.allSatisfy{item in
+                guard let raw=item.representedObject as? String,let placement=Placement(rawValue:raw) else{return false}
+                return item.image != nil && item.keyEquivalent.isEmpty && item.title==placementMenuTitle(placement)
+            }
         print(valid ? "Native status menu content: PASS":"Native status menu content: FAIL")
         return valid
     }
     private func add(_ menu:NSMenu,_ title:String,_ selector:Selector){
         let item=NSMenuItem(title:title,action:selector,keyEquivalent:"");item.target=self;menu.addItem(item)
     }
-    private func registerKeys(){
-        keys?.stop();keys=nil;commandTab?.stop();commandTab=nil
+    private func registerKeys(preferF4Tap:Bool=true){
+        keyboardGeneration &+= 1
+        let generation=keyboardGeneration
+        keys?.stop();keys=nil;commandTab?.stop();commandTab=nil;f4Monitor?.stop();f4Monitor=nil
         model.shortcutConflicts=0;model.commandTabReady=false
+        model.launcherF4Ready=false;model.launcherF4UsesTap=false
         guard model.keysEnabled,!fixture else{return}
-        let h=HotKeys{[weak self] command in
-            Task{@MainActor [weak self] in self?.handle(command)}
+        if model.launcherF4 && preferF4Tap {
+            let tap=F4LauncherMonitor(onPress:{[weak self] in
+                MainActor.assumeIsolated {
+                    guard let self,self.keyboardGeneration==generation,self.model.launcherF4UsesTap else{return}
+                    self.handle(.launcherF4)
+                }
+            },onUnavailable:{[weak self] in
+                MainActor.assumeIsolated {
+                    guard let self,self.keyboardGeneration==generation,self.model.launcherF4UsesTap else{return}
+                    // On an OS-disabled/revoked interception, stop it and
+                    // fall back to Carbon. Never silently re-enable that tap.
+                    self.registerKeys(preferF4Tap:false)
+                }
+            })
+            if tap.start(){f4Monitor=tap;model.launcherF4UsesTap=true}
         }
-        model.shortcutConflicts=h.start(shortcut:model.switcherShortcut,launcherF4:model.launcherF4);keys=h
+        let h=HotKeys{[weak self] command in
+            Task{@MainActor [weak self] in
+                guard let self,self.keyboardGeneration==generation else{return}
+                self.handle(command)
+            }
+        }
+        // Exactly one route for F4: never double-toggle by registering the
+        // same key in Carbon and the consuming event tap simultaneously.
+        model.shortcutConflicts=h.start(shortcut:model.switcherShortcut,launcherF4:model.launcherF4 && !model.launcherF4UsesTap);keys=h
+        model.launcherF4Ready=model.launcherF4UsesTap || h.registered.contains(.launcherF4)
         if model.switcherShortcut == .command{
             let tap=makeCommandTabMonitor()
             if tap.start(){commandTab=tap;model.commandTabReady=true}
@@ -250,6 +292,11 @@ private final class WorkspacePanel:NSPanel {
     }
     func menuWillOpen(_ menu:NSMenu){
         if !fixture{model.engine.rememberFrontmost();refreshPermissionState()}
+        for item in menu.items{
+            if let raw=item.representedObject as? String,let placement=Placement(rawValue:raw){
+                item.title=placementMenuTitle(placement)
+            }
+        }
     }
     private func refreshPermissionState(reloadScoped:Bool=false){
         guard !fixture else{return}
@@ -302,11 +349,15 @@ private final class WorkspacePanel:NSPanel {
             let reverse=command == .windowsBack
             if isShowing && model.page == .windows{model.cycle(reverse ? -1:1)}
             else{heldSwitch=model.holdToSwitch;heldMode=model.switcherShortcut;show(.windows,hotkey:true,reverse:reverse);if heldSwitch && !heldMode.held(NSEvent.modifierFlags){commitOnRelease()}}
-        case .launcher,.launcherF4:if isShowing && model.page == .launcher{hide()}else{show(.launcher)}
-        case .layout:if isShowing && model.page == .settings && model.preferenceSection == .layouts{hide()}else{show(.layout)}
+        case .launcher:toggleLauncher()
+        case .launcherF4:if model.launcherF4{toggleLauncher()}
+        case .layout:show(.layout)
         default:
             if let p=command.placement{performQuickPlacement(p)}
         }
+    }
+    private func toggleLauncher(){
+        if isShowing && model.page == .launcher{hide()}else{show(.launcher)}
     }
     @objc private func placeFromMenu(_ sender:NSMenuItem){
         guard let raw=sender.representedObject as? String,let placement=Placement(rawValue:raw) else{return}
@@ -327,8 +378,8 @@ private final class WorkspacePanel:NSPanel {
         p.isReleasedWhenClosed=false;p.hidesOnDeactivate=false
         // A full-screen launcher is not a floating tool palette; AppKit
         // may restore a palette's standard level during activation.
-        p.isFloatingPanel = !(page == .launcher && model.launcherIsFullscreen)
-        p.level = .floating
+        p.isFloatingPanel = transient && !(page == .launcher && model.launcherIsFullscreen)
+        p.level = transient ? .floating:.normal
         p.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary]
         p.isOpaque = !transient;p.backgroundColor=transient ? .clear:.windowBackgroundColor
         p.hasShadow=true
@@ -456,10 +507,22 @@ private final class WorkspacePanel:NSPanel {
         launcherSelectedDisplayID=nil
         launcherCoverActive=false
         panel?.launcherFrameScope=nil
-        panel?.isFloatingPanel=true;panel?.level = .floating
+        if let panel{
+            let transient = !panel.styleMask.contains(.titled)
+            panel.isFloatingPanel=transient;panel.level = transient ? .floating:.normal
+        }
         launcherPhase = .closed
     }
     private func resizePanel(){
+        // Refresh the selected display's live work area when resizing the
+        // switcher. If disconnected, use the display under the cursor.
+        // Never retarget the scoped fullscreen launcher via this path.
+        if model.page == .windows {
+            let id=display.flatMap{displayNumber($0)}
+            display=NSScreen.screens.first(where:{id != nil && displayNumber($0)==id})
+                ?? NSScreen.screens.first(where:{$0.frame.contains(NSEvent.mouseLocation)})
+                ?? NSScreen.main ?? NSScreen.screens.first
+        }
         guard let panel,let display else{return}
         let visible=display.visibleFrame
         if model.page == .launcher && model.launcherIsFullscreen{
@@ -480,7 +543,7 @@ private final class WorkspacePanel:NSPanel {
         resetLauncherCover(panel)
         let size:NSSize
         if model.page == .windows {
-            let normal=SwitcherGrid.panelSize(count:model.filtered.count,available:visible.size,style:model.switcherStyle,searchable:!model.holdToSwitch)
+            let normal=SwitcherGrid.panelSize(count:model.filtered.count,available:visible.size,style:model.switcherStyle,searchable:!model.holdToSwitch,thumbnailPercent:model.switcherThumbnailPercent)
             if !model.trusted || (model.windowAccessScope == .selectedApplications && model.filtered.isEmpty){
                 // Enough room for the permission explanation/actions even
                 // when the compact title/icon layout would be very short.
@@ -510,15 +573,42 @@ private final class WorkspacePanel:NSPanel {
     }
     private func show(_ page:Page,hotkey:Bool=false,reverse:Bool=false){
         model.launcherHiddenChanged={[weak self] in self?.resizeLauncherForHiddenMode()}
+        model.switcherThumbnailSizeChanged={[weak self] in
+            guard let self,self.isShowing,self.model.page == .windows else{return}
+            self.resizePanel()
+        }
         if page == .layout {
             model.preferenceSection = .layouts
             show(.settings,hotkey:hotkey,reverse:reverse);return
         }
         if !fixture{model.engine.rememberFrontmost()}
         if !hotkey{heldSwitch=false;commitPending=false}
+        if page == .settings,isShowing,surface == .settings,let panel {
+            // Reopening preferences must not recreate it or recenter a window
+            // the user has just moved or resized.
+            if model.preferenceSection == .layouts{model.loadWindows()}
+            if model.preferenceSection == .apps{model.loadApps()}
+            NSApp.activate(ignoringOtherApps:true);panel.makeKeyAndOrderFront(nil)
+            return
+        }
+        var restoredPreferences=false
         if surface != page || panel==nil {
-            resetLauncherCover(panel);panel?.orderOut(nil);panel?.delegate=nil
-            panel=makePanel(page);surface=page
+            removeMonitors()
+            let old=panel
+            resetLauncherCover(old)
+            if isShowing,surface == .settings,page != .settings,let old {
+                parkedSettings=(old,old.isKeyWindow && NSApp.isActive)
+            }
+            if page == .settings,let parked=parkedSettings {
+                panel=parked.window;parkedSettings=nil;restoredPreferences=true
+            }else{
+                panel=makePanel(page)
+            }
+            surface=page
+            if let old,old !== parkedSettings?.window{
+                old.delegate=nil;old.orderOut(nil)
+                DispatchQueue.main.async{old.contentViewController=nil}
+            }
         }
         guard let panel else{return}
         let cursor=NSScreen.screens.first(where:{$0.frame.contains(NSEvent.mouseLocation)})
@@ -528,7 +618,8 @@ private final class WorkspacePanel:NSPanel {
         model.launcherTopInset=page == .launcher && model.launcherIsFullscreen ? display?.safeAreaInsets.top ?? 0:0
         model.show(page,hotkey:hotkey,reverse:reverse);isShowing=true
         if page == .settings && model.preferenceSection == .layouts {model.loadWindows()}
-        resizePanel()
+        if page == .settings && model.preferenceSection == .apps {model.loadApps()}
+        if !restoredPreferences{resizePanel()}
         if page == .launcher {model.loadWallpaper(url:display.flatMap{NSWorkspace.shared.desktopImageURL(for:$0)},targetSize:panel.contentView?.bounds.size ?? panel.frame.size)}
         traceLauncher("before_activate")
         NSApp.activate(ignoringOtherApps:true);panel.makeKeyAndOrderFront(nil)
@@ -545,6 +636,9 @@ private final class WorkspacePanel:NSPanel {
     }
     private func installPanelMonitors(){
         removeMonitors()
+        // Escape and held-switch release belong to transient surfaces only.
+        // Preferences closes using the ordinary window close control.
+        guard surface == .windows || surface == .launcher else{return}
         local=NSEvent.addLocalMonitorForEvents(matching:[.keyDown,.flagsChanged]){[weak self] event in
             MainActor.assumeIsolated {
                 guard let self,self.isShowing else{return event}
@@ -563,6 +657,16 @@ private final class WorkspacePanel:NSPanel {
                 case kVK_Return,kVK_ANSI_KeypadEnter:
                     if self.model.page == .windows{self.commitSwitcherSelection();return nil}
                     if self.model.page == .launcher,let app=self.model.launchItems.compactMap({$0.app}).first,!self.model.query.isEmpty{self.model.open(app);return nil}
+                case kVK_ANSI_Minus,kVK_ANSI_KeypadMinus,kVK_ANSI_Equal,kVK_ANSI_KeypadPlus:
+                    // A distinct local chord avoids collisions with global
+                    // window-arrangement shortcuts and ordinary search text.
+                    let flags=event.modifierFlags
+                    if self.model.page == .windows && self.model.switcherStyle == .thumbnails &&
+                        flags.contains(.command) && flags.contains(.shift){
+                        let key=Int(event.keyCode)
+                        self.model.adjustSwitcherThumbnailSize(larger:key == kVK_ANSI_Equal || key == kVK_ANSI_KeypadPlus)
+                        return nil
+                    }
                 case kVK_UpArrow:
                     if self.model.page == .windows{self.model.cycle(-1);return nil}
                 case kVK_DownArrow:
@@ -584,8 +688,10 @@ private final class WorkspacePanel:NSPanel {
             }
         }
         // Only while the switcher is visible; no always-on keyboard listener.
-        globalFlags=NSEvent.addGlobalMonitorForEvents(matching:.flagsChanged){[weak self] event in
-            MainActor.assumeIsolated {if let self,self.heldSwitch && !self.heldMode.held(event.modifierFlags){self.commitOnRelease()}}
+        if surface == .windows{
+            globalFlags=NSEvent.addGlobalMonitorForEvents(matching:.flagsChanged){[weak self] event in
+                MainActor.assumeIsolated {if let self,self.heldSwitch && !self.heldMode.held(event.modifierFlags){self.commitOnRelease()}}
+            }
         }
     }
     private func commitOnRelease(){
@@ -610,11 +716,24 @@ private final class WorkspacePanel:NSPanel {
         traceLauncher("hide")
         isShowing=false;heldSwitch=false;commitPending=false;removeMonitors();model.closePanel()
         resetLauncherCover(panel);panel?.orderOut(nil)
+        if let parked=parkedSettings {
+            releaseClosedPanel();parkedSettings=nil
+            panel=parked.window;surface = .settings
+            model.show(.settings);isShowing=true
+            if model.preferenceSection == .layouts{model.loadWindows()}
+            if model.preferenceSection == .apps{model.loadApps()}
+            // Escape/toggle returns to Preferences if it initiated the
+            // transient. An app-launch/focus callback never steals focus.
+            if restorePrevious,parked.wasKey,NSApp.isActive,!NSApp.isHidden{
+                parked.window.makeKeyAndOrderFront(nil);return
+            }
+        }else{
 #if ATLAS_MODE_QA
-        if !qaRetainClosedPanel{releaseClosedPanel()}
+            if !qaRetainClosedPanel{releaseClosedPanel()}
 #else
-        releaseClosedPanel()
+            releaseClosedPanel()
 #endif
+        }
         // If no focus request preceded dismissal, don't leave an accessory app
         // holding activation. Previous front app is not raised by the normal close.
         if restorePrevious,let previous=model.engine.lastFront,NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier,!previous.isTerminated{previous.activate(options:[])}
@@ -629,9 +748,26 @@ private final class WorkspacePanel:NSPanel {
         // detaching it. No later opener can target this retired panel.
         if let old{DispatchQueue.main.async{old.contentViewController=nil}}
     }
-    func windowWillClose(_ notification:Notification){hide()}
+    func windowWillClose(_ notification:Notification){
+        guard let window=notification.object as? WorkspacePanel else{return}
+        if window===parkedSettings?.window{
+            parkedSettings=nil;window.delegate=nil
+            DispatchQueue.main.async{window.contentViewController=nil}
+        }else if window===panel{hide()}
+    }
     func windowDidBecomeKey(_ notification:Notification){
-        guard isShowing,let window=notification.object as? NSWindow,window===panel else{return}
+        guard isShowing,let window=notification.object as? NSWindow else{return}
+        if window===parkedSettings?.window {
+            // AppKit may promote Preferences as the old transient orders out.
+            // Defer, and only act if the user really focused the still-parked
+            // window; a synchronous restoration already removed the parking.
+            DispatchQueue.main.async{[weak self,weak window] in
+                guard let self,let window,window===self.parkedSettings?.window,window.isKeyWindow,NSApp.isActive,!self.launcherOpening else{return}
+                self.show(.settings)
+            }
+            return
+        }
+        guard window===panel else{return}
         traceLauncher("window_became_key")
         scheduleLauncherOpening()
         if !fixture{
@@ -652,6 +788,7 @@ private final class WorkspacePanel:NSPanel {
     }
     func applicationDidChangeScreenParameters(_ notification:Notification){
         traceLauncher("screen_parameters")
+        if isShowing,model.page == .windows{resizePanel();return}
         guard isShowing,model.page == .launcher,model.launcherIsFullscreen else{return}
         if launcherOpening{
             // The state machine validates the live selected display after
@@ -698,7 +835,11 @@ private final class WorkspacePanel:NSPanel {
     func applicationWillTerminate(_ notification:Notification){
         permissionRefreshGeneration &+= 1
         if let permissionSessionObserver{NSWorkspace.shared.notificationCenter.removeObserver(permissionSessionObserver)}
-        hide(restorePrevious:false);keys?.stop();commandTab?.stop();removeMonitors();model.capture.stop();model.drag.stop()
+        if let parked=parkedSettings{
+            parkedSettings=nil;parked.window.delegate=nil;parked.window.orderOut(nil);parked.window.contentViewController=nil
+        }
+        hide(restorePrevious:false);keyboardGeneration &+= 1
+        keys?.stop();commandTab?.stop();f4Monitor?.stop();removeMonitors();model.capture.stop();model.drag.stop()
     }
     private func renderFixture(to folder:URL){
         do{try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)}catch{exit(2)}
@@ -956,6 +1097,104 @@ private enum LauncherHostedHID{
 // and explicitly authorized HID injection on the disposable hosted fixture.
 // synthetic catalog only. No own-device input, permission requests or apps launched.
 @MainActor private extension AtlasController {
+    // Owned native preferences, standard F4 on a disposable hosted runner,
+    // and the production toggle function. Not a physical media-key test.
+    func verifyPreferencesF4(_ settings:WorkspacePanel,complete:@escaping([String:Any])->Void){
+        var result:[String:Any]=[:]
+        let originalSection=model.preferenceSection
+        let originalFrame=settings.frame
+        var presses=0,unavailable=false
+        var tap:F4LauncherMonitor?
+        var hotkeys:HotKeys?
+        func finish(_ outcome:String){
+            tap?.stop();hotkeys?.stop()
+            model.launcherF4=false;model.preferenceSection=originalSection
+            result["outcome"]=outcome;complete(result)
+        }
+        let pid=ProcessInfo.processInfo.processIdentifier
+        func ownFront()->Bool{
+            LauncherHostedHID.permitted && NSApp.isActive &&
+            NSWorkspace.shared.frontmostApplication?.processIdentifier==pid && self.panel?.isKeyWindow==true
+        }
+        guard fixture,Bundle.main.bundleIdentifier=="com.zel0th.AtlasPane.QALauncher",
+              settings===panel,settings.isVisible,settings.isKeyWindow,ownFront(),
+              settings.level == .normal,!settings.isFloatingPanel,!settings.hidesOnDeactivate else{
+            finish("fail_initial_owned_preferences");return
+        }
+        model.preferenceSection = .launcherBehavior
+        let host=NSWindow(contentRect:NSRect(x:settings.frame.midX-80,y:settings.frame.midY-60,width:160,height:120),
+                          styleMask:[.titled,.closable],backing:.buffered,defer:false)
+        host.isReleasedWhenClosed=false
+        host.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.25){
+            result["focusLossPreservesWindow"]=host.isKeyWindow && !settings.isKeyWindow &&
+                settings.isVisible && self.panel===settings && self.isShowing && self.model.page == .settings
+            host.orderOut(nil);settings.makeKeyAndOrderFront(nil)
+            guard result["focusLossPreservesWindow"] as? Bool==true else{finish("fail_focus_loss");return}
+            self.show(.settings)
+            result["reopenPreservesFrame"]=self.panel===settings && settings.frame==originalFrame
+            self.model.launcherF4=true
+            let onPress:()->Void={
+                MainActor.assumeIsolated {
+                    guard ownFront(),self.model.launcherF4 else{return}
+                    presses+=1;self.toggleLauncher()
+                }
+            }
+            let eventTap=F4LauncherMonitor(onPress:onPress,onUnavailable:{unavailable=true})
+            if eventTap.start(){tap=eventTap;result["route"]="consuming_standard_F4"}
+            else{
+                let carbon=HotKeys{command in if command == .launcherF4{onPress()}}
+                let conflicts=carbon.start(shortcut:.option,launcherF4:true,launcherF4Only:true)
+                guard conflicts==0,carbon.registered==Set([Command.launcherF4]) else{finish("fail_standard_F4_registration");return}
+                hotkeys=carbon;result["route"]="Carbon_standard_F4"
+            }
+            @MainActor func postF4()->Bool{
+                guard ownFront(),CGPreflightPostEventAccess(),
+                      !CGEventSource.keyState(.combinedSessionState,key:CGKeyCode(kVK_F4)),
+                      let down=CGEvent(keyboardEventSource:nil,virtualKey:CGKeyCode(kVK_F4),keyDown:true),
+                      let up=CGEvent(keyboardEventSource:nil,virtualKey:CGKeyCode(kVK_F4),keyDown:false) else{return false}
+                down.flags=[];up.flags=[]
+                let matchesPlain=F4LauncherMonitor.unmodifiedF4(down)
+                down.flags=[.maskShift]
+                let rejectsShift = !F4LauncherMonitor.unmodifiedF4(down)
+                down.flags=[]
+                result["matchesOnlyStandardF4"]=matchesPlain && rejectsShift
+                guard matchesPlain,rejectsShift else{return false}
+                down.post(tap:.cghidEventTap);up.post(tap:.cghidEventTap)
+                return true
+            }
+            guard postF4() else{finish("fail_F4_post_preflight");return}
+            let deadline=ProcessInfo.processInfo.systemUptime+3
+            @MainActor func afterOpen(){
+                if ProcessInfo.processInfo.systemUptime<deadline,
+                   presses==0 || self.panel?.isKeyWindow != true || self.model.page != .launcher{
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.12,execute:afterOpen);return
+                }
+                result["opensOnce"]=presses==1 && self.model.page == .launcher && self.panel?.isKeyWindow==true
+                result["parkedPreferencesVisible"]=self.parkedSettings?.window===settings && settings.isVisible &&
+                    settings.frame==originalFrame && self.model.preferenceSection == .launcherBehavior
+                guard !unavailable,result["opensOnce"] as? Bool==true,
+                      result["parkedPreferencesVisible"] as? Bool==true,
+                      postF4() else{finish("fail_F4_open_or_park");return}
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                    result["secondF4RestoresPreferences"]=presses==2 && self.panel===settings &&
+                        self.parkedSettings==nil && settings.isVisible && self.isShowing &&
+                        settings.frame==originalFrame && self.model.page == .settings &&
+                        self.model.preferenceSection == .launcherBehavior
+                    guard !unavailable,result["secondF4RestoresPreferences"] as? Bool==true else{
+                        finish("fail_F4_toggle_or_restore");return
+                    }
+                    settings.performClose(nil)
+                    result["explicitCloseReleasesSettings"]=self.panel==nil && self.surface==nil &&
+                        self.parkedSettings==nil && !settings.isVisible && !self.isShowing
+                    let pass=(result["reopenPreservesFrame"] as? Bool==true) &&
+                        (result["explicitCloseReleasesSettings"] as? Bool==true)
+                    finish(pass ? "pass_persistent_preferences_and_owned_standard_F4":"fail_settings_explicit_close")
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.25,execute:afterOpen)
+        }
+    }
     func renderLauncherFixture(to folder:URL){
         var report:[String:Any]=["schema":2,"scope":"actual_owned_panel_appkit_dispatch_hosted_hid_and_rendered_geometry_synthetic_catalog"]
         var finished=false,hostedDragActive=false
@@ -1450,8 +1689,15 @@ private enum LauncherHostedHID{
                   NSApp.presentationOptions==originalPresentation,frameSafe else{finish("fail_menu_bar_scope");return}
             self.show(.settings)
             report["menuBarRestoredOnSettings"]=(!launcher.isVisible && launcher.level == .floating && launcher.launcherFrameScope==nil && self.model.page == .settings && NSApp.presentationOptions==originalPresentation)
-            self.show(.launcher)
             settle{
+            guard let settings=self.panel else{finish("fail_settings_missing");return}
+            self.verifyPreferencesF4(settings){evidence in
+                report["settingsF4"]=evidence
+                guard evidence["outcome"] as? String=="pass_persistent_preferences_and_owned_standard_F4" else{
+                    finish("fail_settings_F4_acceptance");return
+                }
+                self.show(.launcher)
+                settle{
                 guard let active=self.panel,active.isVisible,active.isKeyWindow else{finish("inconclusive_launcher_escape_panel");return}
                 let now=ProcessInfo.processInfo.systemUptime
                 if let esc=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:now,windowNumber:active.windowNumber,context:nil,characters:"\u{1B}",charactersIgnoringModifiers:"\u{1B}",isARepeat:false,keyCode:UInt16(kVK_Escape)){
@@ -1504,6 +1750,8 @@ private enum LauncherHostedHID{
                         }
                     }
                 }
+            }
+            }
             }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+100){finish("inconclusive_overall_watchdog")}
@@ -1721,7 +1969,34 @@ private enum LauncherHostedHID{
                                 self.switchReport["thumbnailColorSampled"]=false
                                 self.switchReport["thumbnailOutcome"]=self.model.screenGranted ? "inconclusive_or_failed_no_exact_B_thumbnail":"inconclusive_permission_not_granted"
                             }
-                            release()
+                            let before=self.panel?.frame ?? .zero
+                            let scaleBefore=self.model.switcherThumbnailPercent
+                            let flags=self.switchModifierFlags.union([.maskCommand,.maskShift])
+                            self.switchReport["thumbnailSizeBefore"]=scaleBefore
+                            guard self.postSwitchKey(kVK_ANSI_Equal,down:true,flags:flags),
+                                  self.postSwitchKey(kVK_ANSI_Equal,down:false,flags:flags) else{
+                                self.finishSwitchFixture("inconclusive_post_thumbnail_resize",to:folder);return
+                            }
+                            self.switchWait(2,condition:{self.model.switcherThumbnailPercent==SwitcherThumbnailSize.adjusted(scaleBefore,larger:true)}){enlarged in
+                                let after=self.panel?.frame ?? .zero
+                                let currentScreen=self.panel?.screen?.visibleFrame ?? .zero
+                                let grew=enlarged && after.width>before.width && after.height>before.height &&
+                                    currentScreen.contains(after) && self.model.selected==eb.id && self.panel?.isKeyWindow==true
+                                self.switchReport["thumbnailResizeGrewAndKeptB"]=grew
+                                self.switchReport["thumbnailSizeAfter"]=self.model.switcherThumbnailPercent
+                                self.switchReport["thumbnailPanelSizes"]=[[before.width,before.height],[after.width,after.height]]
+                                guard grew,self.postSwitchKey(kVK_ANSI_Minus,down:true,flags:flags),
+                                      self.postSwitchKey(kVK_ANSI_Minus,down:false,flags:flags) else{
+                                    self.finishSwitchFixture("fail_thumbnail_resize",to:folder);return
+                                }
+                                self.switchWait(2,condition:{self.model.switcherThumbnailPercent==scaleBefore}){restored in
+                                    let final=self.panel?.frame ?? .zero
+                                    let matched=restored && final==before && self.model.selected==eb.id && self.panel?.isKeyWindow==true
+                                    self.switchReport["thumbnailResizeRestoredAndKeptB"]=matched
+                                    guard matched else{self.finishSwitchFixture("fail_thumbnail_resize_restore",to:folder);return}
+                                    release()
+                                }
+                            }
                         }
                     }else{release()}
                 }

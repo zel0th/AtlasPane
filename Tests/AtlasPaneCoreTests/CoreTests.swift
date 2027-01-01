@@ -55,6 +55,47 @@ final class CoreTests: XCTestCase {
         assertFrame(fraction.frame(in:area), CGRect(x:-400,y:-100,width:301,height:401))
         assertFrame(fraction.frame(in:area,gap:2), CGRect(x:-399,y:-99,width:299,height:399))
     }
+    func testCenteredScalePreservesCenterAspectAndRoundTrip() throws {
+        let start=CGRect(x:-1000,y:20,width:800,height:500)
+        let smaller=try XCTUnwrap(Geometry.centeredScale(start,in:left,enlarge:false))
+        XCTAssertEqual(smaller.midX,start.midX,accuracy:0.000001)
+        XCTAssertEqual(smaller.midY,start.midY,accuracy:0.000001)
+        XCTAssertEqual(smaller.width,720,accuracy:0.000001)
+        XCTAssertEqual(smaller.height,450,accuracy:0.000001)
+        let larger=try XCTUnwrap(Geometry.centeredScale(smaller,in:left,enlarge:true))
+        XCTAssertEqual(larger.midX,start.midX,accuracy:0.000001)
+        XCTAssertEqual(larger.midY,start.midY,accuracy:0.000001)
+        XCTAssertEqual(larger.width,start.width,accuracy:0.000001)
+        XCTAssertEqual(larger.height,start.height,accuracy:0.000001)
+    }
+    func testCenteredScaleCapsSizeNotPositionAtEdge() throws {
+        let start=CGRect(x:-1190,y:0,width:400,height:300)
+        let result=try XCTUnwrap(Geometry.centeredScale(start,in:left,enlarge:true))
+        XCTAssertEqual(result.midX,start.midX,accuracy:0.000001)
+        XCTAssertEqual(result.midY,start.midY,accuracy:0.000001)
+        XCTAssertEqual(result.minX,left.minX,accuracy:0.000001)
+        XCTAssertEqual(result.width,420,accuracy:0.000001)
+        XCTAssertEqual(result.height,315,accuracy:0.000001)
+        XCTAssertTrue(left.contains(result))
+        XCTAssertEqual(Geometry.centeredScale(result,in:left,enlarge:true),result)
+    }
+    func testCenteredScaleMinimumAndAlreadyOffscreenRules() throws {
+        let tiny=CGRect(x:300,y:300,width:240,height:160)
+        XCTAssertEqual(Geometry.centeredScale(tiny,in:main,enlarge:false),tiny)
+        let alreadySmall=CGRect(x:300,y:300,width:100,height:90)
+        XCTAssertEqual(Geometry.centeredScale(alreadySmall,in:main,enlarge:false),alreadySmall)
+        let partial=CGRect(x:-20,y:200,width:320,height:240)
+        let fitted=try XCTUnwrap(Geometry.centeredScale(partial,in:main,enlarge:false))
+        XCTAssertEqual(fitted.midX,partial.midX,accuracy:0.000001)
+        XCTAssertEqual(fitted.width,280,accuracy:0.000001)
+        XCTAssertTrue(main.contains(fitted))
+        XCTAssertNil(Geometry.centeredScale(partial,in:main,enlarge:true))
+        XCTAssertNil(Geometry.centeredScale(CGRect(x:-300,y:200,width:320,height:240),in:main,enlarge:false))
+        XCTAssertNil(Geometry.centeredScale(.zero,in:main,enlarge:false))
+        XCTAssertNil(Geometry.centeredScale(main,in:.zero,enlarge:true))
+        XCTAssertNil(Geometry.centeredScale(CGRect(x:0,y:0,width:CGFloat.nan,height:10),in:main,enlarge:true))
+        XCTAssertFalse(Placement.grid.contains(.shrink));XCTAssertFalse(Placement.grid.contains(.enlarge))
+    }
     func testScreenWithLargestIntersectionAndWrap() {
         XCTAssertEqual(Geometry.screenIndex(for:CGRect(x:-500,y:0,width:800,height:500),areas:[left,main]),0)
         XCTAssertEqual(Geometry.next(0,count:2,reverse:true),1)

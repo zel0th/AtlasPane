@@ -33,6 +33,8 @@ extension Placement {
         case .nextDisplay:return L("Next display","Следующий экран")
         case .previousDisplay:return L("Previous display","Предыдущий экран")
         case .restore:return L("Restore size","Восстановить размер")
+        case .shrink:return L("Shrink around center","Уменьшить к центру")
+        case .enlarge:return L("Enlarge around center","Увеличить от центра")
         }
     }
 }
@@ -85,11 +87,25 @@ extension Placement {
     @Published var excluded=""
     @Published var captureEnabled=true{didSet{saveSettings();syncCapture()}}
     @Published var dragEnabled=false{didSet{saveSettings();if !fixture{drag.configure(enabled:dragEnabled)}}}
-    @Published var keysEnabled=true{didSet{saveSettings();settingsChanged?()}}
+    @Published var keysEnabled=true{didSet{saveSettings();if !refreshPermissions(){settingsChanged?()}}}
     @Published var switcherShortcut:SwitcherShortcut = .option{didSet{saveSettings();if !refreshPermissions(){settingsChanged?()}}}
     @Published var holdToSwitch=true{didSet{saveSettings()}}
     @Published var gap:Double=8{didSet{saveSettings();drag.gap=gap}}
     @Published var switcherStyle:SwitcherStyle = .thumbnails{didSet{saveSettings();syncCapture()}}
+    @Published private(set) var switcherThumbnailPercent=SwitcherThumbnailSize.standard
+    var switcherThumbnailSizeChanged:(()->Void)?
+    func setSwitcherThumbnailPercent(_ value:Int){
+        let next=SwitcherThumbnailSize.normalized(value)
+        guard next != switcherThumbnailPercent else{return}
+        switcherThumbnailPercent=next
+        // Only this preference changes; do not register hotkeys, invalidate
+        // thumbnail capture, save unrelated preferences or touch user data.
+        if !fixture{SwitcherThumbnailSize.save(next,to:store)}
+        switcherThumbnailSizeChanged?()
+    }
+    func adjustSwitcherThumbnailSize(larger:Bool){
+        setSwitcherThumbnailPercent(SwitcherThumbnailSize.adjusted(switcherThumbnailPercent,larger:larger))
+    }
     @Published var launcherFullscreen=true{didSet{saveSettings()}}
     // Transient screen geometry only, not a user preference. The wallpaper
     // covers the notch area while launcher controls stay within safe bounds.
@@ -135,7 +151,10 @@ extension Placement {
     @Published private(set) var wallpaper:NSImage?
     @Published var launcherGridWidth:Double=100{didSet{saveSettings()}}
     @Published var launcherOnCursorScreen=true{didSet{saveSettings()}}
-    @Published var launcherF4=false{didSet{saveSettings();settingsChanged?()}}
+    @Published var launcherF4=false{didSet{saveSettings();if !refreshPermissions(){settingsChanged?()}}}
+    // Runtime registration state only: never persist these as a grant.
+    @Published var launcherF4Ready=false
+    @Published var launcherF4UsesTap=false
     @Published var launcherSources:[String]=[]{didSet{persist(launcherSources,key:"launcherSources")}}
     @Published var launcherDismissBlank=true{didSet{saveSettings()}}
     @Published var columns=7{didSet{saveSettings()}}
@@ -218,6 +237,7 @@ extension Placement {
         columns=min(max(store.object(forKey:"columns") as? Int ?? 7,4),10)
         excluded=store.string(forKey:"excluded") ?? ""
         switcherStyle=SwitcherStyle(rawValue:store.string(forKey:"switcherStyle") ?? "") ?? .thumbnails
+        switcherThumbnailPercent=SwitcherThumbnailSize.load(from:store)
         launcherFullscreen=store.object(forKey:"launcherFullscreen") as? Bool ?? true
         launcherFreePlacement=store.bool(forKey:"launcherFreePlacement")
         launcherOrdering=LauncherOrdering(rawValue:store.string(forKey:"launcherOrdering") ?? "") ?? .custom
@@ -278,7 +298,7 @@ extension Placement {
         guard !fixture else{return false}
         let ax=PlatformWindowAccess.scope(), screen=CGPreflightScreenCaptureAccess()
         let wantsCommand=switcherShortcut == .command
-        let input=wantsCommand ? CGPreflightListenEventAccess():false
+        let input=(wantsCommand || (keysEnabled && launcherF4)) ? CGPreflightListenEventAccess():false
         let command=wantsCommand && ax.permitsGlobalEventMonitor &&
             (!PlatformWindowAccess.isGranular || CGPreflightPostEventAccess())
         return applyPermissionPreflights(ax:ax,screen:screen,input:input,command:command)
@@ -334,7 +354,11 @@ extension Placement {
     }
     func checkPermissions(){
         let changed=refreshPermissions()
-        if !changed,switcherShortcut == .command,!commandTabReady,commandInterceptionGranted,inputGranted {settingsChanged?()}
+        if !changed,inputGranted,
+           (switcherShortcut == .command && !commandTabReady && commandInterceptionGranted) ||
+           (keysEnabled && launcherF4 && !launcherF4UsesTap && PlatformWindowAccess.permitsConsumingTap()) {
+            settingsChanged?()
+        }
         reloadWindowsAfterPermissionReturn()
         if !fixture {
             permissionMessageKind = .accessibility
@@ -414,7 +438,7 @@ extension Placement {
         case .screenCapture:return screenAccessDetail
         case .inputMonitoring:return inputGranted
             ? L("Input Monitoring verified for this process.","Мониторинг ввода подтверждён для текущего процесса.")
-            : L("Input Monitoring is optional for Command-Tab. Check the current installed app in Privacy & Security if already allowed.","Мониторинг ввода нужен только для необязательного ⌘Tab. Если доступ уже разрешён, проверьте текущую установленную программу в разделе «Конфиденциальность и безопасность».")
+            : L("Input Monitoring is optional for Command-Tab and standard F4 interception. Check the current installed app in Privacy & Security if already allowed.","Мониторинг ввода нужен для необязательного перехвата ⌘Tab и обычной клавиши F4. Если доступ уже разрешён, проверьте текущую установленную программу в разделе «Конфиденциальность и безопасность».")
         }
     }
     private func routePermissionAction(_ kind:PrivacyPermission,_ intent:PermissionIntent,granularAX:Bool?=nil)->PermissionRoute {
@@ -428,7 +452,7 @@ extension Placement {
         message=permissionDetail(kind)
     }
     private func performPermissionAction(_ kind:PrivacyPermission,_ intent:PermissionIntent){
-        guard !fixture,kind != .inputMonitoring || switcherShortcut == .command else{return}
+        guard !fixture,kind != .inputMonitoring || switcherShortcut == .command || (keysEnabled && launcherF4) else{return}
         refreshPermissions()
         switch routePermissionAction(kind,intent) {
         case .nativeRequest:
@@ -875,7 +899,7 @@ extension Placement {
             return
         }
         guard page != .windows || (!loadingWindows && windows.contains(where:{$0.id==w.id})) else{return}
-        if engine.activate(w){dismissAfterActivation?()}else{message=L("Couldn't focus this window. Refresh or verify Accessibility.","Не удалось активировать окно. Обновите список или проверьте доступ.")}
+        if engine.activate(w){if page == .windows{dismissAfterActivation?()}}else{message=L("Couldn't focus this window. Refresh or verify Accessibility.","Не удалось активировать окно. Обновите список или проверьте доступ.")}
     }
     func target()->WindowEntry? {
         // An explicitly selected window which disappeared must not fall back
@@ -919,9 +943,13 @@ extension Placement {
         guard !fixture,apps.contains(where:{$0.id==app.id}),app.path.hasSuffix(".app"),
               FileManager.default.fileExists(atPath:app.path) else{return}
         let config=NSWorkspace.OpenConfiguration();config.activates=true
+        let openingGeneration=generation
         NSWorkspace.shared.openApplication(at:URL(fileURLWithPath:app.path),configuration:config){[weak self] _,error in
             Task{@MainActor [weak self] in
-                if let error{self?.message=error.localizedDescription}else{self?.recordLauncherUse(app);self?.dismissAfterActivation?()}
+                guard let self else{return}
+                let stillOpening=self.visible && self.page == .launcher && self.generation==openingGeneration
+                if let error{if stillOpening{self.message=error.localizedDescription}}
+                else{self.recordLauncherUse(app);if stillOpening{self.dismissAfterActivation?()}}
             }
         }
     }

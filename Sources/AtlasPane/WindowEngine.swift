@@ -302,7 +302,7 @@ struct WindowAccessTarget {
         guard let app=e.app,!app.isTerminated,let element=e.element else{return false}
         return u.pid==app.processIdentifier && u.launched==app.launchDate && CFEqual(u.element,element)
     }
-    func resize(_ e:WindowEntry,to target:CGRect,remember:Bool=true)->Bool {
+    func resize(_ e:WindowEntry,to target:CGRect,remember:Bool=true,centeredIn area:CGRect?=nil)->Bool {
         guard permits(e),let w=e.element,let app=e.app,!app.isTerminated,
               !AX.bool(w,"AXFullScreen"),!AX.bool(w,kAXMinimizedAttribute),
               let original=AX.frame(w),AX.settable(w,kAXPositionAttribute),AX.settable(w,kAXSizeAttribute),
@@ -316,6 +316,25 @@ struct WindowAccessTarget {
         // Resize/position/resize handles app minima without polling. Some apps
         // impose their own size constraints; return actual readback status.
         let sizeOK=AX.set(w,kAXSizeAttribute,sv)
+        if let area {
+            // An app may enforce its own minimum or maximum. Centre the
+            // actual accepted size, not the rejected target size.
+            guard let accepted=AX.frame(w),accepted.width>0,accepted.height>0 else{return false}
+            var centered=CGPoint(x:target.midX-accepted.width/2,y:target.midY-accepted.height/2)
+            let acceptedTarget=CGRect(origin:centered,size:accepted.size)
+            guard area.insetBy(dx:-1,dy:-1).contains(acceptedTarget),
+                  let centeredValue=AXValueCreate(.cgPoint,&centered) else {
+                // Refuse to introduce an off-screen frame due to app constraints.
+                var oldSize=original.size,oldPosition=original.origin
+                if let restoreSize=AXValueCreate(.cgSize,&oldSize){_=AX.set(w,kAXSizeAttribute,restoreSize)}
+                if let restorePosition=AXValueCreate(.cgPoint,&oldPosition){_=AX.set(w,kAXPositionAttribute,restorePosition)}
+                return false
+            }
+            let posOK=AX.set(w,kAXPositionAttribute,centeredValue)
+            guard let actual=AX.frame(w) else{return false}
+            return sizeOK && posOK && abs(actual.midX-target.midX)<6 && abs(actual.midY-target.midY)<6 &&
+                   abs(actual.width-target.width)<6 && abs(actual.height-target.height)<6
+        }
         let posOK=AX.set(w,kAXPositionAttribute,pv)
         _=AX.set(w,kAXSizeAttribute,sv)
         guard let actual=AX.frame(w) else{return false}
@@ -337,6 +356,15 @@ struct WindowAccessTarget {
             guard let next=Geometry.next(index,count:areas.count,reverse:command == .previousDisplay),
                   let relative=FractionFrame.from(f,in:areas[index]),let target=relative.frame(in:areas[next]) else{return false}
             return resize(e,to:target)
+        }
+        if command == .shrink || command == .enlarge {
+            guard !AX.bool(w,"AXFullScreen"),!AX.bool(w,kAXMinimizedAttribute),
+                  AX.settable(w,kAXPositionAttribute),AX.settable(w,kAXSizeAttribute),
+                  let target=Geometry.centeredScale(f,in:areas[index],enlarge:command == .enlarge) else{return false}
+            // A reached geometric limit is a successful no-op. Do not record
+            // an undo entry, send unnecessary AX writes, or pop open settings.
+            if abs(target.width-f.width)<0.5 && abs(target.height-f.height)<0.5{return true}
+            return resize(e,to:target,centeredIn:areas[index])
         }
         let dest=displayIndex ?? index
         guard areas.indices.contains(dest),let target=command.fraction?.frame(in:areas[dest],gap:gap) else{return false}

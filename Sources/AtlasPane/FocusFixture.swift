@@ -231,6 +231,27 @@ import AtlasPaneCore
         }
         report["layoutOutcome"]="pass_left_right_restore_save_apply_exact_B"
         report["layoutScope"]="direct_engine_single_display_fixture_B_other_window_unchanged"
+
+        // Baseline save/apply completed. Now exercise exact same B using the
+        // centered commands with independent 90%/reciprocal readback, verify
+        // A never moved, and consume the original undo entry exactly once.
+        report["centeredResizeOutcome"]="fail_centered_preflight"
+        guard observe("centeredRestoreBefore",engine.place(entry,.restore,gap:0),original),
+              near(AX.frame(b),original),focusIs(b),targetIsFront(),ownedStillLive() else{return}
+        let shrunk=CGRect(x:original.midX-original.width*0.45,y:original.midY-original.height*0.45,
+                          width:original.width*0.9,height:original.height*0.9)
+        guard original.width*0.9>=240,original.height*0.9>=160,area.contains(shrunk) else{return}
+        guard observe("centeredShrink",engine.place(focused,.shrink,gap:0),shrunk) else{
+            report["centeredResizeOutcome"]="fail_shrink_readback";return
+        }
+        guard observe("centeredEnlarge",engine.place(focused,.enlarge,gap:0),original) else{
+            report["centeredResizeOutcome"]="fail_enlarge_readback";return
+        }
+        guard observe("centeredRestore",engine.place(entry,.restore,gap:0),original),
+              !engine.place(entry,.restore,gap:0),near(AX.frame(b),original),near(AX.frame(a),control) else{
+            report["centeredResizeOutcome"]="fail_restore_history";return
+        }
+        report["centeredResizeOutcome"]="pass_shrink_enlarge_restore_exact_B"
     }
 
     private func closeBForStaleTest(_ entry:WindowEntry){

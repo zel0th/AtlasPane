@@ -16,25 +16,47 @@ extension SwitcherShortcut {
     }
 }
 enum Command: UInt32,CaseIterable {
-    case windows=1, launcher, layout, left, right, top, bottom, maximize, restore, nextDisplay, previousDisplay, windowsBack, launcherF4
+    case windows=1, launcher, layout, left, right, top, bottom, maximize, restore, nextDisplay, previousDisplay, windowsBack, launcherF4, shrink, enlarge
     var placement:Placement? {
         switch self {
         case .left:return .left;case .right:return .right;case .top:return .top;case .bottom:return .bottom
         case .maximize:return .maximize;case .restore:return .restore;case .nextDisplay:return .nextDisplay
-        case .previousDisplay:return .previousDisplay;default:return nil
+        case .previousDisplay:return .previousDisplay;case .shrink:return .shrink;case .enlarge:return .enlarge;default:return nil
         }
     }
 }
 struct Shortcut {
     let command:Command,key:UInt32,modifiers:UInt32
+    // Keep the registered Carbon keycode and its human-readable hint together.
+    static let placements:[(binding:Shortcut,label:String)]={
+        let opt=UInt32(optionKey),ctrl=UInt32(controlKey),cmd=UInt32(cmdKey)
+        let base=ctrl|opt
+        return [
+            (.init(command:.left,key:UInt32(kVK_LeftArrow),modifiers:base),"⌃⌥←"),
+            (.init(command:.right,key:UInt32(kVK_RightArrow),modifiers:base),"⌃⌥→"),
+            (.init(command:.top,key:UInt32(kVK_UpArrow),modifiers:base),"⌃⌥↑"),
+            (.init(command:.bottom,key:UInt32(kVK_DownArrow),modifiers:base),"⌃⌥↓"),
+            (.init(command:.maximize,key:UInt32(kVK_Return),modifiers:base),"⌃⌥↩"),
+            (.init(command:.restore,key:UInt32(kVK_Delete),modifiers:base),"⌃⌥⌫"),
+            (.init(command:.nextDisplay,key:UInt32(kVK_RightArrow),modifiers:base|cmd),"⌘⌃⌥→"),
+            (.init(command:.previousDisplay,key:UInt32(kVK_LeftArrow),modifiers:base|cmd),"⌘⌃⌥←"),
+            (.init(command:.shrink,key:UInt32(kVK_ANSI_Minus),modifiers:base),"⌃⌥−"),
+            (.init(command:.enlarge,key:UInt32(kVK_ANSI_Equal),modifiers:base),"⌃⌥=")
+        ]
+    }()
+}
+extension Placement {
+    var shortcutLabel:String?{Shortcut.placements.first(where:{$0.binding.command.placement == self})?.label}
+    var shortcutHint:String{shortcutLabel ?? L("No shortcut assigned","Сочетание не назначено")}
 }
 final class HotKeys {
     private var handler:EventHandlerRef?
     private var keys:[EventHotKeyRef]=[]
+    private(set) var registered=Set<Command>()
     private let onPress:(Command)->Void
     init(onPress:@escaping(Command)->Void){self.onPress=onPress}
     deinit{stop()}
-    @discardableResult func start(shortcut:SwitcherShortcut,launcherF4:Bool=false,switcherOnly:Bool=false)->Int {
+    @discardableResult func start(shortcut:SwitcherShortcut,launcherF4:Bool=false,switcherOnly:Bool=false,launcherF4Only:Bool=false)->Int {
         stop()
         var spec=EventTypeSpec(eventClass:OSType(kEventClassKeyboard),eventKind:UInt32(kEventHotKeyPressed))
         let code=InstallEventHandler(GetApplicationEventTarget(),{ _,event,userData in
@@ -54,17 +76,11 @@ final class HotKeys {
             .init(command:.windows,key:UInt32(kVK_Tab),modifiers:switcherModifiers),
             .init(command:.windowsBack,key:UInt32(kVK_Tab),modifiers:switcherModifiers|shift),
             .init(command:.launcher,key:UInt32(kVK_Space),modifiers:ctrl|opt),
-            .init(command:.layout,key:UInt32(kVK_ANSI_L),modifiers:ctrl|opt),
-            .init(command:.left,key:UInt32(kVK_LeftArrow),modifiers:ctrl|opt),
-            .init(command:.right,key:UInt32(kVK_RightArrow),modifiers:ctrl|opt),
-            .init(command:.top,key:UInt32(kVK_UpArrow),modifiers:ctrl|opt),
-            .init(command:.bottom,key:UInt32(kVK_DownArrow),modifiers:ctrl|opt),
-            .init(command:.maximize,key:UInt32(kVK_Return),modifiers:ctrl|opt),
-            .init(command:.restore,key:UInt32(kVK_Delete),modifiers:ctrl|opt),
-            .init(command:.nextDisplay,key:UInt32(kVK_RightArrow),modifiers:ctrl|opt|cmd),
-            .init(command:.previousDisplay,key:UInt32(kVK_LeftArrow),modifiers:ctrl|opt|cmd)]
+            .init(command:.layout,key:UInt32(kVK_ANSI_L),modifiers:ctrl|opt)]
+        shortcutList.append(contentsOf:Shortcut.placements.map{ $0.binding })
         if launcherF4 {shortcutList.append(.init(command:.launcherF4,key:UInt32(kVK_F4),modifiers:0))}
         if switcherOnly {shortcutList=shortcutList.filter{$0.command == .windows || $0.command == .windowsBack}}
+        if launcherF4Only {shortcutList=shortcutList.filter{$0.command == .launcherF4}}
         // Command-Tab is owned by macOS, not a Carbon registration. Only
         // the explicit Command mode installs the isolated event tap below.
         if shortcut == .command {shortcutList.removeAll{$0.command == .windows || $0.command == .windowsBack}}
@@ -72,13 +88,13 @@ final class HotKeys {
             var ref:EventHotKeyRef?
             let id=EventHotKeyID(signature:0x4154504E,id:s.command.rawValue)
             if RegisterEventHotKey(s.key,s.modifiers,id,GetApplicationEventTarget(),0,&ref)==noErr,let ref {
-                keys.append(ref)
+                keys.append(ref);registered.insert(s.command)
             }
         }
         return shortcutList.count-keys.count
     }
     func stop(){
-        for key in keys{UnregisterEventHotKey(key)};keys.removeAll()
+        for key in keys{UnregisterEventHotKey(key)};keys.removeAll();registered.removeAll()
         if let handler{RemoveEventHandler(handler);self.handler=nil}
     }
 }
@@ -135,6 +151,65 @@ final class CommandTabMonitor {
         if let source{CFRunLoopRemoveSource(CFRunLoopGetMain(),source,.commonModes)}
         if let port{CGEvent.tapEnable(tap:port,enable:false);CFMachPortInvalidate(port)}
         source=nil;port=nil
+    }
+}
+final class F4LauncherMonitor {
+    private var port:CFMachPort?
+    private var source:CFRunLoopSource?
+    private var claimed=false
+    private let onPress:()->Void
+    private let onUnavailable:()->Void
+    init(onPress:@escaping()->Void,onUnavailable:@escaping()->Void){
+        self.onPress=onPress;self.onUnavailable=onUnavailable
+    }
+    deinit{stop()}
+    static func unmodifiedF4(_ event:CGEvent)->Bool{
+        event.getIntegerValueField(.keyboardEventKeycode)==Int64(kVK_F4) &&
+        event.flags.intersection([.maskCommand,.maskAlternate,.maskControl,.maskShift]).isEmpty
+    }
+    func start()->Bool{
+        stop()
+        guard PlatformWindowAccess.permitsConsumingTap(),CGPreflightListenEventAccess() else{return false}
+        let mask=(CGEventMask(1)<<CGEventType.keyDown.rawValue)|(CGEventMask(1)<<CGEventType.keyUp.rawValue)
+        guard let tap=CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,options:.defaultTap,
+            eventsOfInterest:mask,callback:{_,type,event,context in
+                guard let context else{return Unmanaged.passUnretained(event)}
+                let owner=Unmanaged<F4LauncherMonitor>.fromOpaque(context).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput{
+                    DispatchQueue.main.async{[weak owner] in owner?.onUnavailable()}
+                    return Unmanaged.passUnretained(event)
+                }
+                // Do no permission work for other keys; never inspect characters.
+                guard (type == .keyDown || type == .keyUp),
+                      event.getIntegerValueField(.keyboardEventKeycode)==Int64(kVK_F4) else{
+                    return Unmanaged.passUnretained(event)
+                }
+                guard type == .keyUp ? owner.claimed:F4LauncherMonitor.unmodifiedF4(event) else{
+                    return Unmanaged.passUnretained(event)
+                }
+                guard PlatformWindowAccess.permitsConsumingTap(),CGPreflightListenEventAccess() else{
+                    owner.claimed=false
+                    DispatchQueue.main.async{[weak owner] in owner?.onUnavailable()}
+                    return Unmanaged.passUnretained(event)
+                }
+                if type == .keyUp{owner.claimed=false;return nil}
+                // A held or auto-repeated F4 must toggle only once.
+                if !owner.claimed && event.getIntegerValueField(.keyboardEventAutorepeat)==0{
+                    owner.claimed=true;DispatchQueue.main.async{[weak owner] in owner?.onPress()}
+                }
+                return owner.claimed ? nil:Unmanaged.passUnretained(event)
+            },userInfo:Unmanaged.passUnretained(self).toOpaque()) else{return false}
+        guard let runSource=CFMachPortCreateRunLoopSource(kCFAllocatorDefault,tap,0) else{CFMachPortInvalidate(tap);return false}
+        port=tap;source=runSource
+        CFRunLoopAddSource(CFRunLoopGetMain(),runSource,.commonModes)
+        CGEvent.tapEnable(tap:tap,enable:true)
+        if !CGEvent.tapIsEnabled(tap:tap){stop();return false}
+        return true
+    }
+    func stop(){
+        if let source{CFRunLoopRemoveSource(CFRunLoopGetMain(),source,.commonModes)}
+        if let port{CGEvent.tapEnable(tap:port,enable:false);CFMachPortInvalidate(port)}
+        source=nil;port=nil;claimed=false
     }
 }
 @MainActor final class DragSnap {

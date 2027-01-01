@@ -27,6 +27,10 @@ python3 - <<'PY'
 import json,math,pathlib
 r=json.loads(pathlib.Path("dist/focus-report/report.json").read_text())
 if r.get("layoutOutcome")=="pass_left_right_restore_save_apply_exact_B":
+    assert r.get("centeredResizeOutcome")=="pass_shrink_enlarge_restore_exact_B",r
+    for name in ("centeredShrink","centeredEnlarge","centeredRestore"):
+        e=r.get(name,{})
+        assert e.get("accepted") and e.get("frameMatches") and e.get("otherWindowUnchanged"),e
     m=r.get("layoutModeResources",{})
     assert m.get("samples",0)>2 and m.get("elapsed_s",0)>0,m
     assert math.isfinite(m["cpu_seconds"]) and m["cpu_seconds"]>=0,m

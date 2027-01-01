@@ -100,8 +100,8 @@ struct PreferencesSurface:View {
             permissionRow(L("Window management","Управление окнами"),detail:L("Uses the same access; only authorized apps can be controlled.","Использует тот же доступ; управление только разрешёнными приложениями."),kind:.accessibility,granted:model.trusted,request:model.requestAX,settings:model.openAXSettings)
             permissionRow(L("Screen recording (optional)","Запись экрана (необязательно)"),detail:model.screenAccessDetail,kind:.screenCapture,granted:model.screenGranted,request:model.requestScreen,settings:model.openScreenSettings)
             Toggle(L("Show window thumbnails","Показывать миниатюры окон"),isOn:$model.captureEnabled)
-            if model.switcherShortcut == .command {
-                permissionRow(L("Input Monitoring (optional)","Мониторинг ввода (необязательно)"),detail:L("Only for optional Command-Tab.","Только для необязательного ⌘Tab."),kind:.inputMonitoring,granted:model.inputGranted,request:model.requestInput,settings:model.openInputSettings)
+            if model.switcherShortcut == .command || model.launcherF4 {
+                permissionRow(L("Input Monitoring (optional)","Мониторинг ввода (необязательно)"),detail:L("Optional for Command-Tab and standard F4 interception.","Для необязательного перехвата ⌘Tab и обычной клавиши F4."),kind:.inputMonitoring,granted:model.inputGranted,request:model.requestInput,settings:model.openInputSettings)
             }
             Button(L("Refresh permissions","Проверить разрешения")){model.checkPermissions()}
         }
@@ -154,6 +154,12 @@ struct PreferencesSurface:View {
             Picker(L("Style","Стиль"),selection:$model.switcherStyle){
                 ForEach(SwitcherStyle.allCases,id:\.self){style in Text(style.label).tag(style)}
             }.pickerStyle(.segmented)
+            Stepper(L("Thumbnail size","Размер миниатюр")+": \(model.switcherThumbnailPercent)%",
+                    value:Binding(get:{model.switcherThumbnailPercent},set:{model.setSwitcherThumbnailPercent($0)}),
+                    in:SwitcherThumbnailSize.range,step:SwitcherThumbnailSize.step)
+                .disabled(model.switcherStyle != .thumbnails)
+            Text(L("Change the entire thumbnail grid here or with − / + in the switcher. The size is saved automatically; ⌘⇧− / ⌘⇧+ also work while it is open.","Размер всего блока меняется здесь или кнопками − / + в переключателе. Размер сохраняется автоматически; при открытом переключателе работают ⌘⇧− / ⌘⇧+."))
+                .font(.caption).foregroundStyle(.secondary)
             Toggle(L("Capture thumbnails while the switcher is visible","Создавать миниатюры при открытом переключателе"),isOn:$model.captureEnabled)
             Text(L("Thumbnails require optional screen recording permission.","Для миниатюр требуется отдельное разрешение записи экрана.")).font(.caption).foregroundStyle(.secondary)
             if model.captureEnabled && !model.screenGranted {
@@ -211,12 +217,40 @@ struct PreferencesSurface:View {
             LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:8),count:4),spacing:8){
                 ForEach(Placement.grid){p in
                     Button{model.move(p)}label:{
-                        VStack(spacing:4){LayoutGlyph(fraction:p.fraction!).frame(width:44,height:28);Text(p.text).font(.caption).lineLimit(2).multilineTextAlignment(.center)}
-                            .frame(maxWidth:.infinity,minHeight:58).padding(5).background(.quaternary,in:RoundedRectangle(cornerRadius:8))
-                    }.buttonStyle(.plain).disabled(!model.trusted)
+                        VStack(spacing:4){
+                            LayoutGlyph(fraction:p.fraction!).frame(width:44,height:28)
+                            Text(p.text).font(.caption).lineLimit(2).multilineTextAlignment(.center)
+                            Text(p.shortcutLabel ?? "—").font(.caption2.monospaced()).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth:.infinity,minHeight:76).padding(5).background(.quaternary,in:RoundedRectangle(cornerRadius:8))
+                    }.buttonStyle(.plain).disabled(!model.trusted).help(p.shortcutHint)
                 }
             }
-            HStack{ForEach([Placement.previousDisplay,.nextDisplay,.restore]){p in Button(p.text){model.move(p)}.disabled(!model.trusted)}}
+            Text(L("— means no shortcut is assigned. Configured shortcuts work when global shortcuts are enabled and available.",
+                   "— означает, что сочетание не назначено. Указанные сочетания работают при включённых глобальных сочетаниях и успешной регистрации."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            HStack{
+                ForEach([Placement.previousDisplay,.nextDisplay,.restore]){p in
+                    Button{model.move(p)}label:{VStack(spacing:2){Text(p.text);Text(p.shortcutHint).font(.caption2.monospaced()).foregroundStyle(.secondary)}}
+                        .disabled(!model.trusted)
+                }
+            }
+        }
+        Section(L("Resize around the center","Размер относительно центра")){
+            HStack{
+                ForEach([Placement.shrink,.enlarge]){p in
+                    Button{model.move(p)}label:{
+                        HStack{
+                            Image(systemName:p.menuSymbol)
+                            VStack(alignment:.leading,spacing:2){Text(p.text);Text(p.shortcutHint).font(.caption2.monospaced()).foregroundStyle(.secondary)}
+                        }
+                    }.disabled(!model.trusted)
+                    Spacer(minLength:0)
+                }
+            }
+            Text(L("Keeps the window center and aspect ratio, within the usable display and app size limits.",
+                   "Центр и пропорции окна сохраняются в пределах рабочей области экрана и ограничений приложения."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
         Section(L("Custom size & position","Свой размер и позиция")){
             HStack{
@@ -250,12 +284,22 @@ struct PreferencesSurface:View {
             HStack{Text(L("Gap between windows","Отступы между окнами"));Slider(value:$model.gap,in:0...40,step:1);Text("\(Int(model.gap)) pt").monospacedDigit()}
         }
         Section(L("Quick commands","Быстрые команды")){
-            shortcut(L("Left / right","Влево / вправо"),"⌃⌥←  ⌃⌥→")
-            shortcut(L("Top / bottom","Вверх / вниз"),"⌃⌥↑  ⌃⌥↓")
-            shortcut(L("Maximize","Развернуть"),"⌃⌥Return")
-            shortcut(L("Restore","Восстановить"),"⌃⌥Delete")
-            shortcut(L("Move across screens","Перенос между экранами"),"⌘⌃⌥←  ⌘⌃⌥→")
+            Toggle(L("Global shortcuts","Глобальные сочетания"),isOn:$model.keysEnabled)
+            if !model.keysEnabled {
+                Text(L("Keyboard commands are disabled; the placement buttons and menu still work.",
+                       "Клавиатурные команды выключены; кнопки раскладок и меню продолжают работать."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }else if model.shortcutConflicts>0{
+                Text(L("Some shortcut registrations are unavailable: ","Число недоступных сочетаний: ")+String(model.shortcutConflicts))
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            ForEach(Placement.allCases.filter{$0.shortcutLabel != nil}){p in
+                shortcut(p.text,p.shortcutHint)
+            }
             shortcut(L("Open layout settings","Настройки раскладок"),"⌃⌥L")
+            Text(L("Other placement commands have no assigned global shortcut. Use the menu or layout buttons.",
+                   "Для остальных раскладок сочетания не назначены. Используйте меню или кнопки раскладок."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
     }
     private func shortcut(_ label:String,_ keys:String)->some View{
@@ -318,7 +362,16 @@ struct PreferencesSurface:View {
         Section(L("Launch and behavior","Запуск и поведение")){
             shortcut(L("Open launcher","Открыть меню приложений"),"⌃⌥Space")
             Toggle(L("Register F4 as a launcher shortcut","Использовать F4 для запуска меню"),isOn:$model.launcherF4)
-            Text(L("F4 registration may conflict with the system or other apps.","Регистрация F4 может конфликтовать с системным или другим сочетанием.")).font(.caption).foregroundStyle(.secondary)
+            if model.launcherF4 {
+                if !model.keysEnabled {
+                    Label(L("Global shortcuts are disabled.","Глобальные сочетания выключены."),systemImage:"exclamationmark.circle").foregroundStyle(.orange).font(.caption)
+                }else if model.launcherF4Ready{
+                    Label(model.launcherF4UsesTap ? L("Standard F4 interception is active.","Перехват обычной клавиши F4 активен."):L("Standard F4 is registered.","Обычная клавиша F4 зарегистрирована."),systemImage:"checkmark.circle.fill").foregroundStyle(.green).font(.caption)
+                }else{
+                    Label(L("F4 is unavailable; use ⌃⌥Space or check General → Permissions.","F4 недоступна: используйте ⌃⌥Пробел или проверьте «Основные → Разрешения»."),systemImage:"exclamationmark.circle").foregroundStyle(.orange).font(.caption)
+                }
+                Text(L("On a keyboard with media functions, press Fn+F4 (or use standard function-key mode). The Spotlight/media action is not a standard F4 event.","На клавиатуре с системными функциями нажимайте Fn+F4 (или используйте режим стандартных функциональных клавиш). Действие Spotlight не является обычной клавишей F4.")).font(.caption).foregroundStyle(.secondary)
+            }
             Toggle(L("Open on screen with cursor","Показывать на экране с курсором"),isOn:$model.launcherOnCursorScreen)
             Picker(L("Return to first page","Вернуться на главную страницу"),selection:$model.launcherResumePolicy){
                 Text(L("Always","Всегда")).tag(LauncherResumePolicy.alwaysFirst)

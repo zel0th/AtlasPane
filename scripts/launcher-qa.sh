@@ -36,6 +36,12 @@ launcher=json.loads((root/"report.json").read_text())
 perf=json.loads((root/"perf/report.json").read_text())
 assert launcher.get("hostedHIDPermitted") is True, launcher
 assert launcher.get("menuBarLifecycleOutcome")=="pass_owned_panel_geometry_and_dismissal_paths", launcher
+settings=launcher.get("settingsF4",{})
+assert settings.get("outcome")=="pass_persistent_preferences_and_owned_standard_F4", settings
+assert settings.get("route") in ("consuming_standard_F4","Carbon_standard_F4"), settings
+for key in ("focusLossPreservesWindow","reopenPreservesFrame","matchesOnlyStandardF4",
+            "opensOnce","parkedPreferencesVisible","secondF4RestoresPreferences","explicitCloseReleasesSettings"):
+    assert settings.get(key) is True,(key,settings)
 for key in ("menuBarReleasedControllerOnEscape","menuBarReleasedControllerOnActivation","menuBarReleasedControllerOnHide"):
     assert launcher.get(key) is True,(key,launcher)
 assert launcher.get("menuBarRetainedOnStaleResign") is True and launcher.get("menuBarRestoredOnOwnAppHide") is True, launcher

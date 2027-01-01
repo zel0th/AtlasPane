@@ -43,6 +43,9 @@ for mode,report in (("option",option),("command",command)):
     assert math.isfinite(metrics["cpu_seconds"]) and metrics["cpu_seconds"]>=0,(mode,metrics)
     assert metrics["footprint_sampled_peak_bytes"]>=max(metrics["footprint_start_bytes"],metrics["footprint_end_bytes"])>0,(mode,metrics)
     assert metrics["lifetime_physical_peak_bytes"]>0,(mode,metrics)
+assert option.get("thumbnailResizeGrewAndKeptB") is True, option
+assert option.get("thumbnailResizeRestoredAndKeptB") is True, option
+assert option.get("thumbnailSizeBefore")==100 and option.get("thumbnailSizeAfter")==110, option
 if option.get("thumbnailScreenPreflight") is False:
     assert option.get("thumbnailOutcome")=="inconclusive_permission_not_granted", option
     print("SCK acceptance inconclusive: Screen Recording not authorized")

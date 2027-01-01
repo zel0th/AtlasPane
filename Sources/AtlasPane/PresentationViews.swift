@@ -25,6 +25,8 @@ extension Placement {
         case .nextDisplay:return "arrow.right.to.line"
         case .previousDisplay:return "arrow.left.to.line"
         case .restore:return "arrow.uturn.backward"
+        case .shrink:return "arrow.down.right.and.arrow.up.left"
+        case .enlarge:return "arrow.up.left.and.arrow.down.right"
         case .maximize:return "rectangle.fill"
         default:return "rectangle.split.3x1"
         }
@@ -86,7 +88,7 @@ struct WindowSwitchSurface:View {
                     }
                     ScrollViewReader{proxy in
                         ScrollView {
-                            let cols=SwitcherGrid.columns(count:rows.count,width:g.size.width,style:model.switcherStyle)
+                            let cols=SwitcherGrid.columns(count:rows.count,width:g.size.width,style:model.switcherStyle,thumbnailPercent:model.switcherThumbnailPercent)
                             LazyVStack(spacing:8){
                                 ForEach(Array(stride(from:0,to:rows.count,by:cols)),id:\.self){offset in
                                     HStack(spacing:8){
@@ -97,9 +99,11 @@ struct WindowSwitchSurface:View {
                                 }
                             }.padding(.vertical,4)
                         }.onChange(of:model.selected){_,id in if let id{proxy.scrollTo(id,anchor:.center)}}
+                            .onChange(of:model.switcherThumbnailPercent){_,_ in if let id=model.selected{proxy.scrollTo(id,anchor:.center)}}
                     }
                     if !model.message.isEmpty{Text(model.message).font(.caption).lineLimit(2)}
                     if model.switcherStyle == .thumbnails {
+                        thumbnailSizeControls
                         if !model.captureEnabled || !model.screenGranted {
                             HStack{
                                 if !model.captureEnabled || model.canRequest(.screenCapture){
@@ -124,9 +128,26 @@ struct WindowSwitchSurface:View {
                 Button(L("Close","Закрыть"),role:.destructive){if let w=confirm{_=model.engine.close(w);model.loadWindows()};confirm=nil}
             }message:{Text(L("The application may ask to save changes.","Приложение может предложить сохранить изменения."))}
     }
+    private var thumbnailSizeControls:some View {
+        HStack(spacing:6){
+            Button{model.adjustSwitcherThumbnailSize(larger:false)}label:{Image(systemName:"minus.circle").frame(width:22,height:20)}
+                .buttonStyle(.plain).disabled(model.switcherThumbnailPercent<=SwitcherThumbnailSize.range.lowerBound)
+                .help(L("Shrink all thumbnails (⌘⇧−)","Уменьшить все миниатюры (⌘⇧−)"))
+                .accessibilityLabel(L("Shrink all thumbnails","Уменьшить все миниатюры"))
+            Button{model.setSwitcherThumbnailPercent(SwitcherThumbnailSize.standard)}label:{
+                Text("\(model.switcherThumbnailPercent)%").font(.caption.monospacedDigit()).frame(minWidth:42)
+            }.buttonStyle(.plain).help(L("Reset thumbnail size","Сбросить размер миниатюр"))
+                .accessibilityLabel(L("Reset thumbnail size","Сбросить размер миниатюр"))
+                .accessibilityValue("\(model.switcherThumbnailPercent)%")
+            Button{model.adjustSwitcherThumbnailSize(larger:true)}label:{Image(systemName:"plus.circle").frame(width:22,height:20)}
+                .buttonStyle(.plain).disabled(model.switcherThumbnailPercent>=SwitcherThumbnailSize.range.upperBound)
+                .help(L("Enlarge all thumbnails (⌘⇧+)","Увеличить все миниатюры (⌘⇧+)"))
+                .accessibilityLabel(L("Enlarge all thumbnails","Увеличить все миниатюры"))
+        }.foregroundStyle(.secondary).frame(maxWidth:.infinity)
+    }
     private func tileWidth(_ available:CGFloat,columns:Int)->CGFloat {
-        let maxWidth=model.switcherStyle == .titles ? 540:(model.switcherStyle == .icons ? 110:280)
-        return max(40,min(CGFloat(maxWidth),(available-24-CGFloat(columns-1)*8)/CGFloat(columns)))
+        let maxWidth=SwitcherGrid.tileMaximumWidth(style:model.switcherStyle,thumbnailPercent:model.switcherThumbnailPercent)
+        return max(40,min(maxWidth,(available-24-CGFloat(columns-1)*8)/CGFloat(columns)))
     }
     private func icon(_ w:WindowEntry,size:CGFloat)->some View {
         Image(nsImage:model.icons.icon(path:w.app?.bundleURL?.path ?? (model.fixture ? model.icons.fixturePath(bundleID:w.bundleID):nil),fixtureSymbol:model.icons.fixtureSymbol(bundleID:w.bundleID))).resizable().scaledToFit().frame(width:size,height:size)
@@ -149,7 +170,7 @@ struct WindowSwitchSurface:View {
                             RoundedRectangle(cornerRadius:6).fill(.primary.opacity(0.05))
                             if let thumb=model.thumbnails[w.id]{Image(nsImage:thumb).resizable().scaledToFit()}
                             else{icon(w,size:52)}
-                        }.frame(height:132)
+                        }.frame(height:SwitcherGrid.previewHeight(thumbnailPercent:model.switcherThumbnailPercent))
                     }.padding(7)
                 }
             }.contentShape(Rectangle()).background(selected ? Color.accentColor.opacity(0.14):Color.clear,in:RoundedRectangle(cornerRadius:12))

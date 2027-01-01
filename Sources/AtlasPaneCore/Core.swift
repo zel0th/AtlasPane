@@ -43,7 +43,7 @@ public struct FractionFrame: Codable, Equatable, Hashable {
 public enum Placement: String, CaseIterable, Codable, Identifiable {
     case left, right, top, bottom, upperLeft, upperRight, lowerLeft, lowerRight
     case leftThird, middleThird, rightThird, leftTwoThirds, rightTwoThirds, center, maximize
-    case nextDisplay, previousDisplay, restore
+    case nextDisplay, previousDisplay, restore, shrink, enlarge
     public var id: String { rawValue }
     public var fraction: FractionFrame? {
         switch self {
@@ -88,6 +88,27 @@ public enum Geometry {
         let w = min(max(rect.width, 1), area.width), h = min(max(rect.height, 1), area.height)
         return .init(x: min(max(rect.minX, area.minX), area.maxX-w),
                      y: min(max(rect.minY, area.minY), area.maxY-h), width: w, height: h)
+    }
+    /// Scale both dimensions by a common factor around the existing centre.
+    /// At the display edge, cap expansion symmetrically rather than translate
+    /// the window. An already-offscreen centre or incompatible min size is
+    /// rejected, rather than abruptly moving the window to another position.
+    public static func centeredScale(_ rect: CGRect, in area: CGRect, enlarge: Bool,
+                                     minimum: CGSize = CGSize(width: 240, height: 160)) -> CGRect? {
+        guard [rect.minX, rect.minY, rect.width, rect.height, area.minX, area.minY,
+               area.width, area.height, minimum.width, minimum.height].allSatisfy(\.isFinite),
+              rect.width > 0, rect.height > 0, area.width > 0, area.height > 0,
+              minimum.width > 0, minimum.height > 0 else { return nil }
+        let cx = rect.midX, cy = rect.midY
+        let availableW = 2 * min(cx - area.minX, area.maxX - cx)
+        let availableH = 2 * min(cy - area.minY, area.maxY - cy)
+        let upper = min(availableW / rect.width, availableH / rect.height)
+        let lower = max(min(1, minimum.width / rect.width), min(1, minimum.height / rect.height))
+        guard upper > 0, lower <= upper, !enlarge || upper >= 1 else { return nil }
+        let desired: CGFloat = enlarge ? (1 / 0.9) : 0.9
+        let factor = min(max(desired, lower), upper)
+        let w = rect.width * factor, h = rect.height * factor
+        return CGRect(x: cx - w/2, y: cy - h/2, width: w, height: h)
     }
     public static func snap(at point: CGPoint, display: CGRect, threshold: CGFloat = 14) -> Placement? {
         guard display.insetBy(dx: -threshold, dy: -threshold).contains(point) else { return nil }
