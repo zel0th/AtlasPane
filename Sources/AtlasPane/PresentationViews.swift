@@ -166,7 +166,6 @@ struct WindowSwitchSurface:View {
     }
 }
 
-#if ATLAS_LAUNCHER_QA
 // Per-cell state avoids invalidating the launcher grid when one icon arrives.
 private struct LauncherArtwork:View{
     let cache:IconCache
@@ -196,6 +195,7 @@ private struct LauncherArtwork:View{
     }
 }
 
+#if ATLAS_LAUNCHER_QA
 private struct LauncherFixtureRectsKey:PreferenceKey {
     static var defaultValue:[String:CGRect]{[:]}
     static func reduce(value:inout [String:CGRect],nextValue:()->[String:CGRect]){
