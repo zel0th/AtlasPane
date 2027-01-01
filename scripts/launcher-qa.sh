@@ -61,6 +61,10 @@ for key in ("nativeCreateFolder","nativeJoinFolder","nativeEdgeReorder","nativeS
     if e.get("taggedWitnessComplete") is True:
         assert all(e.get(k,0)>0 for k in ("taggedSessionDown","taggedSessionDrag","taggedSessionUp")), (key,e)
     assert e.get("deliveredOwnedPanel") is True, (key,e)
+    drop=e.get("localPointerDrop",{})
+    assert drop.get("accepted") is True and drop.get("insideViewport") is True, (key,drop)
+    assert drop.get("gestureSource")==drop.get("source"), (key,drop)
+    assert "launcher.item."+drop.get("source","")==e.get("source") and "launcher.item."+drop.get("target","")==e.get("target"), (key,drop)
 assert not launcher.get("outcome","fail_missing").startswith("fail_"), launcher
 assert perf.get("deterministicOutcome")=="pass_anchor_and_preblur", perf
 assert perf.get("iconCachePointerReused") is True and perf.get("iconConcrete256Pixels") is True, perf

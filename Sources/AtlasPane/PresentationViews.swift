@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 import AtlasPaneCore
 
 enum LauncherBackdrop:String,CaseIterable,Hashable {
@@ -176,14 +175,80 @@ private extension View {
     }
 }
 
+// A launcher drag is entirely local to this surface. Do not start a system
+// pasteboard drag from a SwiftUI Button: native tracking may never begin,
+// even when the window receives mouseDown/Dragged/Up. Keep hit geometry out
+// of ObservableObject so scrolling updates only these bounded visible rects.
+private final class LauncherDragGeometry {
+    private(set) var tiles:[String:CGRect]=[:]
+    private var tokens:[String:UUID]=[:]
+    var viewport:CGRect = .null
+    private var suppressedID:String?
+    private var suppressedUntil:TimeInterval=0
+    func record(_ id:String,token:UUID,rect:CGRect){
+        if rect.isNull || rect.isEmpty || rect.isInfinite{remove(id,token:token);return}
+        tiles[id]=rect;tokens[id]=token
+    }
+    func remove(_ id:String,token:UUID){
+        guard tokens[id]==token else{return}
+        tiles.removeValue(forKey:id);tokens.removeValue(forKey:id)
+    }
+    func suppressClick(_ id:String){
+        suppressedID=id
+        suppressedUntil=ProcessInfo.processInfo.systemUptime+0.3
+    }
+    func permitsClick(_ id:String)->Bool{
+        suppressedID != id || ProcessInfo.processInfo.systemUptime>=suppressedUntil
+    }
+    func target(at point:CGPoint,excluding source:String)->LauncherPointerHit?{
+        LauncherPointerHit.resolve(point:point,viewport:viewport,tiles:tiles,excluding:source)
+    }
+}
+private struct LauncherTileMeasurement:ViewModifier{
+    let id:String
+    let geometry:LauncherDragGeometry
+    @State private var token=UUID()
+    func body(content:Content)->some View{
+        content.onGeometryChange(for:CGRect.self){$0.frame(in:.named("atlas.launcher.drag"))} action:{rect in
+            geometry.record(id,token:token,rect:rect)
+        }.onDisappear{geometry.remove(id,token:token)}
+    }
+}
+private struct LauncherPointerDrag<Preview:View>:ViewModifier {
+    let id:String
+    let geometry:LauncherDragGeometry
+    let preview:Preview
+    let changed:(String)->Void
+    let finish:(String,CGPoint)->Void
+    @GestureState private var translation:CGSize? = nil
+    func body(content:Content)->some View {
+        content.contentShape(Rectangle())
+            .highPriorityGesture(DragGesture(minimumDistance:8,coordinateSpace:.named("atlas.launcher.drag"))
+                .updating($translation){value,state,_ in state=value.translation}
+                .onChanged{_ in geometry.suppressClick(id);changed(id)}
+                .onEnded{value in
+                    geometry.suppressClick(id)
+                    finish(id,value.location)
+                })
+            .overlay{
+                if let translation{
+                    ZStack{
+                        RoundedRectangle(cornerRadius:12).strokeBorder(Color.accentColor.opacity(0.75),lineWidth:2)
+                        preview.opacity(0.78).offset(translation)
+                            .shadow(color:.black.opacity(0.3),radius:5,y:3)
+                    }.allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }.zIndex(translation == nil ? 0:1)
+    }
+}
+
 struct AppLaunchSurface:View {
     @ObservedObject var model:AtlasModel
     @Environment(\.displayScale) private var displayScale
     @State private var editApp:AppEntry?
     @State private var editFolder=false
     @State private var editText=""
-    @State private var dragNonce=UUID().uuidString
-    private static let dragType=UTType(exportedAs:"com.zel0th.atlaspane.launcher-item",conformingTo:.data)
+    @State private var dragGeometry=LauncherDragGeometry()
     @FocusState private var searchFocused:Bool
     var body:some View {
         let items=model.launchItems
@@ -195,7 +260,6 @@ struct AppLaunchSurface:View {
         let inFolder=folder != nil
         GeometryReader { geo in
             let gridWidth=geo.size.width*0.84*CGFloat(model.launcherGridWidth/100)
-            let cellWidth=max(1,(gridWidth-CGFloat(cols-1)*8)/CGFloat(cols))
             let contentHeight=max(100,geo.size.height-model.launcherTopInset)
             let folderHeightBudget=max(100,contentHeight-154)
             let cellHeight=inFolder ? max(58,min(124,folderHeightBudget/CGFloat(rows))) :
@@ -295,16 +359,16 @@ struct AppLaunchSurface:View {
                                         ForEach(displayedCells){cell in
                                             Group{
                                                 if let item=cell.item {
-                                                    if let app=item.app{appTile(app,size:iconSize,height:cellHeight,width:cellWidth,inFolder:false,freeIndex:cell.index)}
-                                                    else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight,width:cellWidth,freeIndex:cell.index)}
+                                                    if let app=item.app{appTile(app,size:iconSize,height:cellHeight,inFolder:false)}
+                                                    else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight)}
                                                 }else{emptyCell(cell.index,height:cellHeight)}
                                             }.id(cell.id)
                                         }
                                     }else{
                                         ForEach(displayed){item in
                                             Group{
-                                                if let app=item.app{appTile(app,size:iconSize,height:cellHeight,width:cellWidth,inFolder:inFolder)}
-                                                else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight,width:cellWidth)}
+                                                if let app=item.app{appTile(app,size:iconSize,height:cellHeight,inFolder:inFolder)}
+                                                else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight)}
                                             }.id(item.id)
                                         }
                                     }
@@ -313,7 +377,9 @@ struct AppLaunchSurface:View {
                                     if model.showHidden{model.setHiddenLauncher(false)}
                                     else if !inFolder && model.launcherDismissBlank{model.dismiss?()}
                                 })
-                            }.accessibilityIdentifier("launcher.scroll").launcherFixtureRect("launcher.scroll",model:model).scrollPosition(id:Binding<String?>(
+                            }.accessibilityIdentifier("launcher.scroll").launcherFixtureRect("launcher.scroll",model:model)
+                            .onGeometryChange(for:CGRect.self){$0.frame(in:.named("atlas.launcher.drag"))} action:{dragGeometry.viewport=$0}
+                            .scrollPosition(id:Binding<String?>(
                                 get:{model.launcherPaged ? nil:model.launcherAnchor},
                                 set:{model.recordLauncherAnchor($0)}
                             ),anchor:.top)
@@ -350,6 +416,7 @@ struct AppLaunchSurface:View {
                 .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:inFolder ? .center:.top)
             }
         }
+        .coordinateSpace(name:"atlas.launcher.drag")
         .clipShape(RoundedRectangle(cornerRadius:model.launcherIsFullscreen ? 0:24))
         .launcherFixtureRect("launcher.root",model:model).launcherFixtureSurface(model)
         .onAppear{searchFocused=model.selectedFolder==nil}
@@ -386,41 +453,52 @@ struct AppLaunchSurface:View {
             .foregroundStyle(!inFolder && model.wallpaper != nil ? Color.white:Color.primary)
             .shadow(color:!inFolder && model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)
     }
-    private func dragProvider(_ id:String)->NSItemProvider{
-        let provider=NSItemProvider(),data=Data((dragNonce+"\n"+id).utf8)
-        provider.registerDataRepresentation(forTypeIdentifier:Self.dragType.identifier,visibility:.ownProcess){complete in
-            complete(data,nil);return nil
+    private func completeDrag(_ source:String,at point:CGPoint){
+        let target=model.launcherCanEdit ? dragGeometry.target(at:point,excluding:source):nil
+#if ATLAS_LAUNCHER_QA
+        if model.fixture{
+            model.qaLauncherPointerDrop.merge(["source":source,"target":target?.id ?? "",
+                "point":[Double(point.x),Double(point.y)],"targetCount":dragGeometry.tiles.count,
+                "insideViewport":dragGeometry.viewport.contains(point),"accepted":false],uniquingKeysWith:{_,new in new})
         }
-        return provider
-    }
-    private func loadDrop(_ providers:[NSItemProvider],perform:@escaping @MainActor (String)->Void)->Bool{
-        guard model.launcherCanEdit,providers.count==1,let provider=providers.first,
-              provider.hasItemConformingToTypeIdentifier(Self.dragType.identifier) else{return false}
-        let prefix=dragNonce+"\n"
-        _=provider.loadDataRepresentation(forTypeIdentifier:Self.dragType.identifier){data,_ in
-            guard let data,data.count<=4300,let payload=String(data:data,encoding:.utf8),payload.hasPrefix(prefix) else{return}
-            let id=String(payload.dropFirst(prefix.count))
-            guard id.hasPrefix("app:") || id.hasPrefix("folder:") else{return}
-            Task{@MainActor in perform(id)}
+#endif
+        guard let target else{return}
+        // Resolve the cell index at release, never retain an old index
+        // across sorting, paging or a layout change during a gesture.
+        let freeIndex=model.freePlacementActive ? model.freeGridCells.first(where:{$0.id==target.id})?.index:nil
+        let accepted:Bool
+        if target.id.hasPrefix("empty:"){
+            accepted=freeIndex.map{model.moveFreeItem(source,to:$0)} ?? false
+        }else{
+            accepted=model.dropLauncherItem(source,on:target.id,zone:target.zone,freeIndex:freeIndex)
         }
-        return true
+#if ATLAS_LAUNCHER_QA
+        if model.fixture{model.qaLauncherPointerDrop["accepted"]=accepted}
+#endif
     }
-    @ViewBuilder private func draggableTile<V:View>(_ tile:V,id:String,width:CGFloat,height:CGFloat,freeIndex:Int?)->some View{
+    private func measuredTile<V:View>(_ tile:V,id:String)->some View{
+        tile.modifier(LauncherTileMeasurement(id:id,geometry:dragGeometry))
+    }
+    @ViewBuilder private func draggableTile<V:View,P:View>(_ tile:V,id:String,preview:P)->some View{
         if model.launcherCanEdit{
-            tile.onDrag{dragProvider(id)}
-                .onDrop(of:[Self.dragType],isTargeted:nil){providers,point in
-                    guard let zone=LauncherDropZone.at(location:point,size:CGSize(width:width,height:height)) else{return false}
-                    return loadDrop(providers){source in _=model.dropLauncherItem(source,on:id,zone:zone,freeIndex:freeIndex)}
-                }
+            measuredTile(tile,id:id)
+                .modifier(LauncherPointerDrag(id:id,geometry:dragGeometry,preview:preview,changed:{source in
+#if ATLAS_LAUNCHER_QA
+                    if model.fixture && model.qaLauncherPointerDrop["gestureSource"]==nil{
+                        model.qaLauncherPointerDrop["gestureSource"]=source
+                    }
+#endif
+                },finish:{source,point in completeDrag(source,at:point)}))
         }else{tile}
     }
-    @ViewBuilder private func appTile(_ app:AppEntry,size:CGFloat,height:CGFloat,width:CGFloat,inFolder:Bool,freeIndex:Int?=nil)->some View{
+    @ViewBuilder private func appTile(_ app:AppEntry,size:CGFloat,height:CGFloat,inFolder:Bool)->some View{
         let id="app:"+app.id
-        let tile=Button{model.open(app)}label:{
+        let art=icon(app,size:size)
+        let tile=Button{if dragGeometry.permitsClick(id){model.open(app)}}label:{
             VStack(spacing:6){
-                icon(app,size:size)
+                art
                 if !model.launcherHideNames{name(model.organizer.name(app),inFolder:inFolder)}
-            }.frame(maxWidth:.infinity,minHeight:height).opacity(!model.showHidden && model.organizer.hidden.contains(app.id) ? 0.53:1)
+            }.frame(maxWidth:.infinity,minHeight:height).contentShape(Rectangle()).opacity(!model.showHidden && model.organizer.hidden.contains(app.id) ? 0.53:1)
         }.buttonStyle(.plain).accessibilityLabel(model.organizer.name(app)).accessibilityIdentifier("launcher.item."+id).launcherFixtureRect("launcher.item."+id,model:model)
         .contextMenu{
             Button(L("Open","Открыть")){model.open(app)}
@@ -438,31 +516,29 @@ struct AppLaunchSurface:View {
                     .accessibilityIdentifier("launcher.hidden.restore:"+app.id).launcherFixtureRect("launcher.hidden.restore:"+app.id,model:model)
             }
         }else{
-            draggableTile(tile,id:id,width:width,height:height,freeIndex:freeIndex)
+            draggableTile(tile,id:id,preview:art.scaleEffect(min(1,64/size)).accessibilityHidden(true).allowsHitTesting(false))
         }
     }
-    private func folderTile(_ folder:String,apps:[AppEntry],size:CGFloat,height:CGFloat,width:CGFloat,freeIndex:Int?=nil)->some View{
+    private func folderTile(_ folder:String,apps:[AppEntry],size:CGFloat,height:CGFloat)->some View{
         let id="folder:"+folder
-        let tile=Button{model.selectedFolder=folder;model.resetLauncherPosition()}label:{
+        let tile=Button{if dragGeometry.permitsClick(id){model.selectedFolder=folder;model.resetLauncherPosition()}}label:{
             VStack(spacing:6){
                 LazyVGrid(columns:Array(repeating:GridItem(.fixed(size*0.22),spacing:size*0.065),count:3),spacing:size*0.065){
                     ForEach(Array(apps.prefix(9))){app in icon(app,size:size*0.22)}
                 }.frame(width:size,height:size,alignment:.top).padding(.top,size*0.085)
                     .frame(width:size,height:size).background(.regularMaterial,in:RoundedRectangle(cornerRadius:size*0.23))
                 if !model.launcherHideNames{name(folder)}
-            }.frame(maxWidth:.infinity,minHeight:height)
+            }.frame(maxWidth:.infinity,minHeight:height).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel(folder).accessibilityIdentifier("launcher.item."+id).launcherFixtureRect("launcher.item."+id,model:model)
-        return draggableTile(tile,id:id,width:width,height:height,freeIndex:freeIndex)
+        return draggableTile(tile,id:id,preview:Image(systemName:"folder.fill").font(.system(size:min(64,size))).foregroundStyle(.blue).accessibilityHidden(true).allowsHitTesting(false))
     }
     private func emptyCell(_ index:Int,height:CGFloat)->some View{
-        RoundedRectangle(cornerRadius:12).strokeBorder(.white.opacity(0.16),style:StrokeStyle(lineWidth:1,dash:[4,5]))
+        let tile=RoundedRectangle(cornerRadius:12).strokeBorder(.white.opacity(0.16),style:StrokeStyle(lineWidth:1,dash:[4,5]))
             .padding(6).frame(maxWidth:.infinity,minHeight:height,maxHeight:height)
             .contentShape(Rectangle())
             .accessibilityLabel(L("Empty cell","Свободная ячейка")+" "+String(index+1))
             .accessibilityIdentifier("launcher.empty:"+String(index))
             .launcherFixtureRect("launcher.empty:"+String(index),model:model)
-            .onDrop(of:[Self.dragType],isTargeted:nil){providers in
-                loadDrop(providers){source in _=model.moveFreeItem(source,to:index)}
-            }
+        return measuredTile(tile,id:"empty:"+String(index))
     }
 }

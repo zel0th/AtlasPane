@@ -1045,6 +1045,7 @@ private enum LauncherHostedHID{
                            "action":"hosted_owned_hid_pointer_drag","ownedKeyPanel":true,
                            "sourceAndTargetPanelTopmost":topmost]
             guard topmost else{finish("inconclusive_owned_drag_topmost_"+label);return}
+            model.qaLauncherPointerDrop=[:]
             let tag=Int64.random(in:100_000...(Int64.max-1))
             let witness=LauncherHIDWitness(tag:tag),witnessActive=witness.start()
             if var evidence=report[label] as? [String:Any]{
@@ -1080,10 +1081,18 @@ private enum LauncherHostedHID{
                             evidence["taggedSessionDown"]=sessionDown;evidence["taggedSessionDrag"]=sessionDrag;evidence["taggedSessionUp"]=sessionUp
                             evidence["taggedWitnessComplete"]=witnessComplete
                             evidence["ownedPanelRetained"]=panelRetained;evidence["deliveredOwnedPanel"]=delivered
+                            evidence["localPointerDrop"]=self.model.qaLauncherPointerDrop
                             report[label]=evidence
                         }
                         guard delivered else{
                             finish("inconclusive_hosted_hid_drag_delivery_"+label);return
+                        }
+                        let localDrop=self.model.qaLauncherPointerDrop
+                        guard localDrop["gestureSource"] as? String == String(source.dropFirst("launcher.item.".count)),
+                              localDrop["source"] as? String == String(source.dropFirst("launcher.item.".count)),
+                              localDrop["target"] as? String == String(target.dropFirst("launcher.item.".count)),
+                              localDrop["accepted"] as? Bool == true else{
+                            finish("fail_local_pointer_drop_"+label);return
                         }
                         completion()
                     }

@@ -222,6 +222,23 @@ public enum LauncherDropZone:Equatable{
     }
 }
 
+// Resolve one actual visible tile from the local pointer's release position.
+// No pasteboard payload, no offscreen match, and no ambiguous target.
+public struct LauncherPointerHit:Equatable {
+    public let id:String
+    public let zone:LauncherDropZone
+    public static func resolve(point:CGPoint,viewport:CGRect,tiles:[String:CGRect],excluding source:String)->Self?{
+        guard point.x.isFinite,point.y.isFinite,!viewport.isNull,!viewport.isInfinite,viewport.contains(point) else{return nil}
+        var found:Self?
+        for (id,rect) in tiles where id != source && !rect.isNull && !rect.isInfinite && rect.contains(point){
+            guard found==nil,
+                  let zone=LauncherDropZone.at(location:CGPoint(x:point.x-rect.minX,y:point.y-rect.minY),size:rect.size) else{return nil}
+            found=Self(id:id,zone:zone)
+        }
+        return found
+    }
+}
+
 public enum LauncherLayoutEdit {
     private static func preserveOrder(_ visible:[String],old:[String])->[String]{
         var seen=Set<String>()

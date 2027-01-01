@@ -327,6 +327,30 @@ final class PresentationTests:XCTestCase {
         XCTAssertNil(LauncherDropZone.at(location:CGPoint(x:-1,y:50),size:size))
         XCTAssertNil(LauncherDropZone.at(location:CGPoint(x:60,y:CGFloat.infinity),size:size))
     }
+    func testLauncherPointerHitUsesActualTileRectAndClippedViewport(){
+        let viewport=CGRect(x:0,y:0,width:240,height:100)
+        let tiles=["app:a":CGRect(x:0,y:0,width:90,height:100),
+                   "app:b":CGRect(x:100,y:0,width:100,height:100),
+                   "empty:4":CGRect(x:210,y:0,width:100,height:100),
+                   "app:offscreen":CGRect(x:100,y:110,width:100,height:100)]
+        func hit(_ x:CGFloat,_ y:CGFloat,tiles candidates:[String:CGRect]?=nil)->LauncherPointerHit?{
+            LauncherPointerHit.resolve(point:CGPoint(x:x,y:y),viewport:viewport,tiles:candidates ?? tiles,excluding:"app:a")
+        }
+        XCTAssertEqual(hit(150,50)?.id,"app:b")
+        XCTAssertEqual(hit(150,50)?.zone,.center)
+        XCTAssertEqual(hit(105,50)?.zone,.before)
+        XCTAssertEqual(hit(195,50)?.zone,.after)
+        XCTAssertEqual(hit(225,50)?.id,"empty:4")
+        XCTAssertNil(hit(250,50)) // clipped part of an instantiated cell
+        XCTAssertNil(hit(150,150)) // offscreen lazy row
+        XCTAssertNil(hit(45,50)) // source is not a target
+        XCTAssertNil(hit(95,50)) // gap
+        XCTAssertNil(hit(.infinity,50))
+        var ambiguous=tiles
+        ambiguous["folder:F"]=CGRect(x:120,y:0,width:100,height:100)
+        XCTAssertNil(hit(150,50,tiles:ambiguous))
+    }
+
     func testUsageCounterBoundedAndLocalPreferencesRoundTrip() throws{
         let old=["a":999_999]
         XCTAssertNil(LauncherUsageCounter.record("invalid",counts:old,valid:["a"]))

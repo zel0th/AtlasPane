@@ -15,9 +15,4 @@
 <key>NSAccessibilityDescription</key><string>AtlasPane uses Accessibility to list, focus and arrange windows of apps you choose.</string>
 <key>NSScreenCaptureUsageDescription</key><string>AtlasPane shows optional thumbnails of windows while the switcher is open. Images are never saved.</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>UTExportedTypeDeclarations</key><array><dict>
-<key>UTTypeIdentifier</key><string>com.zel0th.atlaspane.launcher-item</string>
-<key>UTTypeDescription</key><string>AtlasPane launcher item</string>
-<key>UTTypeConformsTo</key><array><string>public.data</string></array>
-</dict></array>
 </dict></plist>

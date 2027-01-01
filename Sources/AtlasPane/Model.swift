@@ -99,6 +99,7 @@ extension Placement {
 #if ATLAS_LAUNCHER_QA
     // Actual rendered geometry, diagnostic-only; deliberately not published.
     var qaLauncherRects:[String:CGRect]=[:]
+    var qaLauncherPointerDrop:[String:Any]=[:]
     var qaLiveWallpaperBlur=false
     func qaSetWallpaper(_ image:CGImage){
         guard fixture else{return}
