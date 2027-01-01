@@ -47,6 +47,7 @@ struct ModeResourceSample {
     private let hide:()->Void
     private let panel:()->NSWindow?
     private let retainClosedPanel:(Bool)->Void
+    private let launcherState:()->[String:Any]
     private let seedWindows:[WindowEntry]
     private let entries:[AppEntry]
     private let names=["idle_before","switcher_thumbnails","switcher_icons","switcher_titles",
@@ -60,9 +61,10 @@ struct ModeResourceSample {
     private var didWork=0
     private var scrollMoved=false
     private var checks:[String:Any]=[:]
+    private var failureState:[String:Any]=[:]
     private let folder="Fixture Folder"
-    init(model:AtlasModel,output:URL,show:@escaping(Page)->Void,hide:@escaping()->Void,panel:@escaping()->NSWindow?,retainClosedPanel:@escaping(Bool)->Void){
-        self.model=model;self.output=output;self.show=show;self.hide=hide;self.panel=panel;self.retainClosedPanel=retainClosedPanel
+    init(model:AtlasModel,output:URL,show:@escaping(Page)->Void,hide:@escaping()->Void,panel:@escaping()->NSWindow?,retainClosedPanel:@escaping(Bool)->Void,launcherState:@escaping()->[String:Any]){
+        self.model=model;self.output=output;self.show=show;self.hide=hide;self.panel=panel;self.retainClosedPanel=retainClosedPanel;self.launcherState=launcherState
         seedWindows=model.windows
         entries=(0..<128).map{AppEntry(path:"fixture:mode-\($0)",name:String(format:"QA item %03d",$0),bundleID:String(format:"demo.atlas.mode.%03d",$0))}
     }
@@ -82,14 +84,14 @@ struct ModeResourceSample {
         // No screenshots are saved, no owned/native input is injected.
         next(0)
     }
-    private func fail(_ reason:String){finish("failed_"+reason)}
+    private func fail(_ reason:String){failureState=launcherState();failureState["reason"]=reason;failureState["modeChecks"]=checks;finish("failed_"+reason)}
     private func finish(_ outcome:String){
         guard !finished else{return};finished=true;hide()
         let report:[String:Any]=["schema":1,"outcome":outcome,
             "scope":"native_hosted_controller_panel_synthetic_windows_and_catalog_process_only",
             "limitations":["fixture excludes live application discovery and real window capture/placement","scroll uses native clip movement, not wheel event or FPS","CPU includes harness; GPU and WindowServer excluded",
                            "physical peak sampled per phase; lifetime peak is cumulative; repeat cycles are not leak proof","retained vs released panel cycles run in fixed order in one process; allocation reuse may affect comparison"],
-            "appCount":entries.count,"windowCount":seedWindows.count,"modes":records,
+            "appCount":entries.count,"windowCount":seedWindows.count,"modes":records,"failureState":failureState,
             "distinctSyntheticBundlePaths":model.icons.qaModeDistinctFiles.count,
             "iconCacheHits":model.icons.qaModeIconHits,"iconCacheMisses":model.icons.qaModeIconMisses]
         do{try FileManager.default.createDirectory(at:output,withIntermediateDirectories:true)
@@ -188,16 +190,27 @@ struct ModeResourceSample {
         let retain=name.hasPrefix("close_cycle_") || name=="idle_retained_after"
         retainClosedPanel(retain)
         let iconsBefore=(model.icons.qaModeIconHits,model.icons.qaModeIconMisses)
-        guard sample(),begin(name) else{fail("begin_"+name);return}
-        // Four seconds per scenario. Each workload step yields to AppKit.
-        // Sampling after discrete steps avoids any periodic production profiling.
+        guard sample() else{fail("begin_"+name);return}
+        let openStarted=ProcessInfo.processInfo.systemUptime
+        guard begin(name) else{fail("begin_"+name);return}
+        checks["open_call_ms"]=(ProcessInfo.processInfo.systemUptime-openStarted)*1000
+        // The actual visible/key state must settle before the workload;
+        // the interval includes this cold opening time. Eight steps yield
+        // to AppKit, with no periodic production profiling.
         func step(_ n:Int){
             guard !self.finished else{return}
             if n==0 {
                 let visible=self.panel()?.isVisible==true
                 let expected = !name.hasPrefix("idle_")
                 guard visible==expected else{self.fail("panel_visibility_"+name);return}
+                if expected && (name.hasPrefix("launcher_") || name.hasPrefix("close_")) && self.model.launcherIsFullscreen{
+                    guard self.launcherState()["scopeActive"] as? Bool == true,
+                          self.panel()?.isKeyWindow==true else{self.fail("launcher_scope_"+name);return}
+                }
                 self.checks["visible_panel_at_start"]=visible
+                if expected && (name.hasPrefix("launcher_") || name.hasPrefix("close_")) && self.model.launcherIsFullscreen{
+                    self.checks["fullscreen_scope_verified"]=true
+                }
             }
             self.tick(name,n)
             guard self.sample() else{self.fail("sample_"+name);return}
@@ -235,7 +248,25 @@ struct ModeResourceSample {
             self.records[name]=record
             self.next(i+1)
         }
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.8){step(0)}
+        // Do not assume SwiftUI has opened a cold full-screen panel after a
+        // fixed sleep. Observe the controller's native state, with a finite
+        // start deadline after begin() returned; no hidden retries or new opens.
+        let readyDeadline=ProcessInfo.processInfo.systemUptime+3
+        func awaitReady(){
+            guard !self.finished else{return}
+            let idle=name.hasPrefix("idle_")
+            let fullscreen=(name.hasPrefix("launcher_") || name.hasPrefix("close_")) && self.model.launcherIsFullscreen
+            let visible=self.panel()?.isVisible==true
+            let scopeReady = !fullscreen || (self.launcherState()["scopeActive"] as? Bool == true)
+            let ready=idle ? !visible : (visible && self.panel()?.isKeyWindow==true && scopeReady)
+            if ready{
+                self.checks["open_until_ready_ms"]=(ProcessInfo.processInfo.systemUptime-openStarted)*1000
+                step(0);return
+            }
+            guard ProcessInfo.processInfo.systemUptime<readyDeadline else{self.fail("native_ready_"+name);return}
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.1){awaitReady()}
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.15){awaitReady()}
     }
 }
 #endif

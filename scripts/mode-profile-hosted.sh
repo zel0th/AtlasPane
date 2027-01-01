@@ -57,6 +57,11 @@ for name,m in r["modes"].items():
     assert m["lifetime_physical_peak_bytes"]>=m["footprint_sampled_peak_bytes"],name
     c=m["checks"]
     assert c["steps"]==8
+    for k in ("open_call_ms","open_until_ready_ms"):
+        assert math.isfinite(c[k]) and c[k]>=0,(name,k,c)
+    assert c["open_until_ready_ms"]>=c["open_call_ms"],name
+    if name.startswith("close_") or name in {"launcher_wallpaper","launcher_glass","launcher_sort_search","launcher_folder_scroll","launcher_hidden"}:
+        assert c["fullscreen_scope_verified"] is True,name
     if name.startswith(("idle_","close_")):
         assert not c["visible_panel_at_end"] and c["content_released"],name
     else:

@@ -59,6 +59,7 @@ private final class WorkspacePanel:NSPanel {
 #if ATLAS_MODE_QA
     // Hosted A/B only; released app always tears down closed panel content.
     private var qaRetainClosedPanel=false
+    private var qaModeLauncherTrace:[[String:Any]]=[]
 #endif
 #if ATLAS_LAUNCHER_QA
     private var qaLauncherTrace:[[String:Any]]=[]
@@ -95,6 +96,12 @@ private final class WorkspacePanel:NSPanel {
                         guard let self else{return}
                         self.qaRetainClosedPanel=keep
                         if !keep,!self.isShowing{self.releaseClosedPanel()}
+                    },launcherState:{[weak self] in
+                        guard let self else{return [:]}
+                        return ["phase":String(describing:self.launcherPhase),"active":NSApp.isActive,
+                                "showing":self.isShowing,"scopeActive":self.launcherCoverActive,
+                                "visible":self.panel?.isVisible==true,"key":self.panel?.isKeyWindow==true,
+                                "trace":self.qaModeLauncherTrace]
                     }).start()
                 return
             }
@@ -343,6 +350,14 @@ private final class WorkspacePanel:NSPanel {
         NSWindow.Level(rawValue:max(NSWindow.Level.mainMenu.rawValue,NSWindow.Level.statusBar.rawValue)+1)
     }
     private func traceLauncher(_ event:String){
+#if ATLAS_MODE_QA
+        if fixture,ProcessInfo.processInfo.environment["ATLAS_MODE_QA"]=="1"{
+            if qaModeLauncherTrace.count>=32{qaModeLauncherTrace.removeFirst()}
+            qaModeLauncherTrace.append(["event":event,"uptime":ProcessInfo.processInfo.systemUptime,
+                "phase":String(describing:launcherPhase),"active":NSApp.isActive,
+                "visible":panel?.isVisible==true,"key":panel?.isKeyWindow==true])
+        }
+#endif
 #if ATLAS_LAUNCHER_QA
         guard fixture,ProcessInfo.processInfo.environment["ATLAS_LAUNCHER_QA"]=="1",qaLauncherTrace.count<64 else{return}
         var item:[String:Any]=["event":event,"active":NSApp.isActive,"showing":isShowing,
@@ -365,12 +380,20 @@ private final class WorkspacePanel:NSPanel {
         launcherOpenGeneration &+= 1
         launcherOpenRetryPending=false;launcherGeometryCheckPending=false;launcherOpenStableFrame=nil
         launcherSelectedDisplayID=screen.flatMap{displayNumber($0)}
-        launcherOpenDeadline=ProcessInfo.processInfo.systemUptime+2
+        launcherOpenDeadline=0 // arm only after the synchronous native ordering call returns
         launcherPhase = .opening
         traceLauncher("opening_started")
     }
+    private func armLauncherOpening(){
+        guard launcherOpening else{return}
+        // Cold view construction/order-front can be synchronous. The
+        // bounded settling interval belongs to the live activation phase,
+        // not the time spent constructing the view before ordering.
+        launcherOpenDeadline=ProcessInfo.processInfo.systemUptime+2
+        scheduleLauncherOpening()
+    }
     private func scheduleLauncherOpening(){
-        guard launcherOpening,!launcherOpenRetryPending else{return}
+        guard launcherOpening,launcherOpenDeadline>0,!launcherOpenRetryPending else{return}
         let generation=launcherOpenGeneration
         launcherOpenRetryPending=true
         DispatchQueue.main.asyncAfter(deadline:.now()+0.06){[weak self] in
@@ -483,7 +506,7 @@ private final class WorkspacePanel:NSPanel {
         resizePanel()
         model.loadWallpaper(url:NSWorkspace.shared.desktopImageURL(for:display),targetSize:panel.contentView?.bounds.size ?? panel.frame.size)
         panel.makeKeyAndOrderFront(nil)
-        scheduleLauncherOpening()
+        armLauncherOpening()
     }
     private func show(_ page:Page,hotkey:Bool=false,reverse:Bool=false){
         model.launcherHiddenChanged={[weak self] in self?.resizeLauncherForHiddenMode()}
@@ -510,7 +533,7 @@ private final class WorkspacePanel:NSPanel {
         traceLauncher("before_activate")
         NSApp.activate(ignoringOtherApps:true);panel.makeKeyAndOrderFront(nil)
         traceLauncher("after_make_key")
-        scheduleLauncherOpening()
+        armLauncherOpening()
 #if ATLAS_SWITCH_QA
         if !fixture || interactiveFixture{installPanelMonitors()}
 #else
