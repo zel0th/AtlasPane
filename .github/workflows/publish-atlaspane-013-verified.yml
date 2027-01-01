@@ -1,0 +1,116 @@
+name: Publish verified AtlasPane 0.1.3 preview release
+on:
+  push:
+    branches: [codex/publish-0.1.3]
+    paths: ['.github/workflows/publish-atlaspane-013-verified.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: atlaspane-publish-013
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'zel0th/AtlasPane' && github.ref == 'refs/heads/codex/publish-0.1.3'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: zel0th/AtlasPane
+    steps:
+      - name: Verify native run and assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=b9ddaad3dfaad9bcfc5f5c25de80b9bd24e30ebe
+          gh api repos/zel0th/AtlasPane/actions/runs/53155335457 > run.json
+          jq -e --arg sha "$sha" '.head_sha == $sha and .run_attempt == 1 and .status == "completed" and .conclusion == "success"' run.json >/dev/null
+          gh api repos/zel0th/AtlasPane/actions/runs/53155335457/attempts/1/jobs > jobs.json
+          jq -e 'any(.jobs[]; . as $job | .id == 164603576835 and .name == "native" and .conclusion == "success" and all(["Build and deterministic unit tests","Package and verify","Synthetic AppKit/SwiftUI surface renders","Actual global Option-Tab, Command-Tab and exact thumbnail acceptance","Native launcher lifecycle, scroll restoration and synthetic 5K A/B","Upload verified release archive only after strict acceptance"][]; . as $step | any($job.steps[]; .name == $step and .conclusion == "success")))' jobs.json >/dev/null
+          gh api repos/zel0th/AtlasPane/actions/artifacts/18409015002 > meta.json
+          jq -e --arg sha "$sha" '.workflow_run.id == 53155335457 and .workflow_run.head_sha == $sha and .expired == false and .size_in_bytes == 1139002 and .digest == "sha256:d784fddc4768ab73e0ad97c9b3f79f6221d24d135cd6db6f40875f843e4148b5"' meta.json >/dev/null
+          gh api repos/zel0th/AtlasPane/actions/artifacts/18409015002/zip > preview.zip
+          echo 'd784fddc4768ab73e0ad97c9b3f79f6221d24d135cd6db6f40875f843e4148b5  preview.zip' | sha256sum -c
+          unzip -tq preview.zip
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('preview.zip') as z:
+              assert sorted(z.namelist()) == ['AtlasPane-0.1.3-macOS-arm64.zip','SHA256SUMS'], z.namelist()
+              z.extractall('release')
+          PY
+          gh api 'repos/zel0th/AtlasPane/contents/LICENSE?ref=b9ddaad3dfaad9bcfc5f5c25de80b9bd24e30ebe' > license.json
+          jq -e '.sha=="4e3370d0a12de05463883964e2dc4f4fe2bfcc02" and .encoding=="base64"' license.json >/dev/null
+          jq -r .content license.json | base64 -d > release/LICENSE
+          test "$(git hash-object release/LICENSE)" = 4e3370d0a12de05463883964e2dc4f4fe2bfcc02
+          cd release
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -c < SHA256SUMS)" = 98
+          grep -Fx 'fc1ffc1c368d22192912a1c5ca3b15b46025d6697be9b25a9f71874533c13bb8  AtlasPane-0.1.3-macOS-arm64.zip' SHA256SUMS
+          echo '814f6bf46164c384df571175f6d9de8d6c5ec730ac67289a9bbf6a6df4433e8d  SHA256SUMS' | sha256sum -c
+          test "$(wc -c < AtlasPane-0.1.3-macOS-arm64.zip)" = 1146391
+          sha256sum -c SHA256SUMS
+          unzip -tq AtlasPane-0.1.3-macOS-arm64.zip
+          python3 - <<'PY'
+          import hashlib, plistlib, zipfile
+          with zipfile.ZipFile('AtlasPane-0.1.3-macOS-arm64.zip') as z:
+              root='AtlasPane.app/Contents/'
+              p=plistlib.loads(z.read(root+'Info.plist'))
+              assert p['CFBundleShortVersionString']=='0.1.3'
+              assert str(p['CFBundleVersion'])=='4'
+              assert p['CFBundleIdentifier']=='com.zel0th.AtlasPane'
+              assert root+'MacOS/AtlasPane' in z.namelist()
+              assert root+'_CodeSignature/CodeResources' in z.namelist()
+              assert z.read(root+'MacOS/AtlasPane')[:8].hex()=='cffaedfe0c000001'
+              assert hashlib.sha256(z.read(root+'MacOS/AtlasPane')).hexdigest()=='c5abce8ca4e4330d158b554536cbf5c4254f1061c497a2976f37d5d84d2050a5'
+              assert p['LSMinimumSystemVersion']=='14.0'
+          PY
+      - name: Publish only after remote asset verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.1.3
+          sha=b9ddaad3dfaad9bcfc5f5c25de80b9bd24e30ebe
+          if gh release view "$tag" >/dev/null 2>&1 || gh api repos/zel0th/AtlasPane/git/ref/tags/"$tag" >/dev/null 2>&1; then
+            echo "Release or tag already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          ## Русский
+          Предварительный выпуск AtlasPane 0.1.3 для macOS, Apple Silicon.
+          - Состояние разрешений проверяется заново при запуске и возвращении к приложению. Запрос разрешения и открытие системных настроек разделены; зелёные индикаторы отражают подтверждённый доступ.
+          - Перетаскивание значка в центр другого создаёт папку, в центр папки добавляет приложение, к краю меняет порядок. Ручная сортировка автоматически включает пользовательский режим.
+          - Сортировка по алфавиту, использованию (только успешные запуски из AtlasPane) или пользовательскому порядку. Папки могут быть первыми или вперемешку; свободные ячейки сохраняются.
+          - Отдельное полноэкранное меню скрытых приложений с поиском, восстановлением и возвращением к прежнему режиму окна.
+          - Ограничения: разрешения и плавность прокрутки на реальном Mac требуют проверки после обновления. MacOS может потребовать повторного разрешения из-за ad hoc подписи. Синтетический рендер 5K не измеряет FPS, а проверка слоёв WindowServer не подтверждает итоговый визуальный эффект прозрачности. 
+          ## English
+          Native Apple Silicon preview.
+          - Refresh real permission status on launch and return; separate native request from System Settings and show green only for confirmed grants.
+          - Drag an app onto another app to create a folder, onto a folder to join it, or to a tile edge to reorder. Manual edits activate Custom ordering.
+          - Alphabetical, local usage and custom ordering; folders first or mixed, with sparse custom-grid slots preserved. Usage counts only successful launches via AtlasPane.
+          - Separate fullscreen hidden-app grid with search, restore and return to the previous window mode.
+          - Preview limits: real-device permission recovery, physical wheel scrolling and 5K/75 Hz pacing are unverified. Ad hoc signatures may require a fresh system grant. WindowServer ordering passed, but compositor preflight was inconclusive.
+          ## Verification
+          [Native macOS 27 Apple Silicon run](https://github.com/zel0th/AtlasPane/actions/runs/53155335457), attempt 1: 46/46 unit tests plus four actual owned-panel pointer drags (create, join, edge reorder and cross-mode sparse reorder) with gesture delivery and rendered layout evidence. Actual hidden-only grid/restore/Back/Escape, permission state routing (synthetic), Option-Tab and Command-Tab with exact test-window B, ScreenCaptureKit blue-window thumbnail, focus and layout passed. 60-second idle CPU was 0.000592% of one core, sampled peak physical footprint 11,372,736 bytes. Synthetic 5K bitmap and scroll-model checks are not frame-rate or physical wheel measurements. ARM64, strict ad hoc signature and ZIP checks passed; not Apple-notarized.
+          MIT license: see the accompanying LICENSE file.
+          NOTES
+          gh release create "$tag" release/AtlasPane-0.1.3-macOS-arm64.zip release/SHA256SUMS release/LICENSE --target "$sha" --title 'AtlasPane 0.1.3 — Native preview' --notes-file notes.md --draft --prerelease
+          rid=$(gh api repos/zel0th/AtlasPane/releases --paginate | jq -s -er '[.[][] | select(.tag_name == "v0.1.3" and .draft == true)] | if length == 1 then .[0].id else error("Expected one matching draft") end')
+          gh api repos/zel0th/AtlasPane/releases/"$rid"/assets > assets.json
+          jq -e 'length == 3 and all(.[]; .state == "uploaded")' assets.json >/dev/null
+          for f in release/*; do
+            name=$(basename "$f")
+            digest=$(sha256sum "$f" | cut -d' ' -f1)
+            size=$(stat -c %s "$f")
+            jq -e --arg n "$name" --arg digest "sha256:$digest" --argjson size "$size" 'any(.[]; .name == $n and .digest == $digest and .size == $size)' assets.json >/dev/null
+          done
+          gh release edit "$tag" --draft=false --prerelease
+          gh api repos/zel0th/AtlasPane/releases/tags/"$tag" > published.json
+          jq -e --arg sha "$sha" '.tag_name=="v0.1.3" and .target_commitish==$sha and .draft==false and .prerelease==true and (.assets | length)==3' published.json >/dev/null
+          gh api repos/zel0th/AtlasPane/git/ref/tags/"$tag" | jq -e --arg sha "$sha" '.object.type=="commit" and .object.sha==$sha' >/dev/null
+          for f in release/*; do
+            name=$(basename "$f")
+            digest=$(sha256sum "$f" | cut -d' ' -f1)
+            size=$(stat -c %s "$f")
+            jq -e --arg n "$name" --arg digest "sha256:$digest" --argjson size "$size" 'any(.assets[]; .name==$n and .digest==$digest and .size==$size and .state=="uploaded")' published.json >/dev/null
+          done
+          jq '{tag_name, target_commitish, draft, prerelease, assets: [.assets[] | {name, size, digest}]}' published.json
