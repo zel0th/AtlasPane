@@ -43,6 +43,8 @@ assert launcher.get("hiddenOnlyFullscreen") is True and launcher.get("hiddenRest
 assert launcher.get("nativeDragOutcome")=="pass_pointer_create_join_and_edge_reorder", launcher
 assert launcher.get("nativeFolderCreationAndAutoCustom") is True and launcher.get("nativeFolderJoin") is True and launcher.get("nativeEdgeReorderVerified") is True, launcher
 assert launcher.get("sortModeReturnsCustomOrder") is True and launcher.get("folderPlacementRoundTrip") is True and launcher.get("zeroUsageAlphabeticalTie") is True, launcher
+assert launcher.get("nativeSparseModeOutcome")=="pass_automatic_folders_first_drag_preserved_mixed_gaps", launcher
+assert launcher.get("nativeSparseCrossModeReorder") is True, launcher
 assert not launcher.get("outcome","fail_missing").startswith("fail_"), launcher
 assert perf.get("deterministicOutcome")=="pass_anchor_and_preblur", perf
 assert perf.get("iconCachePointerReused") is True and perf.get("iconConcrete256Pixels") is True, perf

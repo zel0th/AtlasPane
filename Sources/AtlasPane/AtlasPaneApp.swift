@@ -922,6 +922,46 @@ private final class WorkspacePanel:NSPanel {
                 }
             }
         }
+        func sparseModeGate(_ folder:String){
+            // Establish genuine gaps on our disposable catalog, then make an
+            // actual edge drag from a partitioned automatic view to Custom.
+            // Switching back to mixed must retain the unrelated folder slot.
+            let folderKey="folder:"+folder,aKey="app:"+entries[84].id,bKey="app:"+entries[85].id
+            model.organizer.freeSlots=[aKey:2,folderKey:5,bKey:8]
+            model.launcherFreePlacement=true
+            model.launcherFolderPlacement = .foldersFirst
+            model.launcherOrdering = .alphabetical
+            recreateLauncher()
+            settle{
+                guard !self.model.freePlacementActive,self.model.organizer.freeSlots==[aKey:2,folderKey:5,bKey:8] else{
+                    finish("fail_sparse_mode_toggle_mutated_slots");return
+                }
+                dragProbe(tileID(85),tileID(84),targetX:0.12,label:"nativeSparseDenseReorder"){
+                    guard self.model.launcherOrdering == .custom,self.model.launcherFolderPlacement == .foldersFirst,
+                          self.model.organizer.freeSlots?[bKey]==2,self.model.organizer.freeSlots?[folderKey]==5,
+                          self.model.organizer.freeSlots?[aKey]==8 else{finish("fail_sparse_dense_reorder");return}
+                    self.model.launcherFolderPlacement = .mixed
+                    settle{
+                        let cells=self.model.freeGridCells
+                        guard self.model.freePlacementActive,cells.count>8,cells[2].item?.id==bKey,
+                              cells[5].item?.id==folderKey,cells[8].item?.id==aKey,
+                              [0,1,3,4,6,7].allSatisfy({cells[$0].item==nil}) else{
+                            finish("fail_sparse_mixed_gap_restoration");return
+                        }
+                        report["nativeSparseCrossModeReorder"]=true
+                        probe("visible",tileID(85),"nativeSparseRestoredSource"){
+                            probe("visible","launcher.item."+folderKey,"nativeSparseUnaffectedFolder"){
+                                probe("visible",tileID(84),"nativeSparseRestoredTarget"){
+                                    report["nativeSparseModeOutcome"]="pass_automatic_folders_first_drag_preserved_mixed_gaps"
+                                    self.model.launcherFreePlacement=false
+                                    scrollGate()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         func sortingAndDragGate(){
             model.launcherFullscreen=true
             model.launcherOrdering = .alphabetical
@@ -967,7 +1007,7 @@ private final class WorkspacePanel:NSPanel {
                                 finish("fail_sort_mode_roundtrip");return
                             }
                             report["nativeDragOutcome"]="pass_pointer_create_join_and_edge_reorder"
-                            scrollGate()
+                            sparseModeGate(folder)
                         }
                     }
                 }
@@ -1125,7 +1165,7 @@ private final class WorkspacePanel:NSPanel {
                 }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline:.now()+85){finish("inconclusive_overall_watchdog")}
+        DispatchQueue.main.asyncAfter(deadline:.now()+100){finish("inconclusive_overall_watchdog")}
     }
 }
 #endif

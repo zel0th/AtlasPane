@@ -348,4 +348,84 @@ final class PresentationTests:XCTestCase {
         XCTAssertEqual(reopened.dictionary(forKey:"launcherUsage") as? [String:Int],added)
     }
 
+    func testSparseManualRootReorderAcrossDenseModesPreservesActualGaps() throws {
+        let apps=[AppEntry(path:"a",name:"Alpha",bundleID:"a"),AppEntry(path:"b",name:"Beta",bundleID:"b"),
+                  AppEntry(path:"f1",name:"One",bundleID:"f1"),AppEntry(path:"f2",name:"Two",bundleID:"f2"),
+                  AppEntry(path:"u",name:"Zulu",bundleID:"u")]
+        var original=Organizer()
+        original.folders=["f1":"Work","f2":"Work"]
+        original.rootOrder=["app:a","folder:Work","app:b","app:u","app:hidden"]
+        original.freeSlots=["app:a":2,"folder:Work":5,"app:b":8,"app:u":12,"app:hidden":17]
+        func project(_ o:Organizer,_ order:LauncherOrdering,_ placement:LauncherFolderPlacement)->[LauncherItem]{
+            LauncherProjectionCache.project(apps:apps,organizer:o,query:"",folder:nil,showHidden:false,searchHidden:false,
+                ordering:order,folderPlacement:placement)
+        }
+        let oldMixed=project(original,.custom,.mixed)
+        for (order,placement) in [(LauncherOrdering.custom,LauncherFolderPlacement.foldersFirst),(.alphabetical,.foldersFirst),(.alphabetical,.mixed)]{
+            let before=original.freeSlots
+            let dense=project(original,order,placement),mixed=project(original,order,.mixed)
+            XCTAssertEqual(original.freeSlots,before) // mode projection alone never writes
+            let edited=try XCTUnwrap(LauncherLayoutEdit.drop(source:"app:b",target:"app:a",zone:.before,items:dense,
+                organizer:original,inFolder:false,folderPlacement:placement,newFolderName:"New Folder",
+                slots:before,mixedItems:mixed,sparseItems:oldMixed))
+            XCTAssertEqual(edited.freeSlots,["app:b":2,"folder:Work":5,"app:a":8,"app:u":12,"app:hidden":17])
+            XCTAssertTrue(edited.validForImport)
+            let reopened=try JSONDecoder().decode(Organizer.self,from:JSONEncoder().encode(edited))
+            let returned=project(reopened,.custom,.mixed)
+            let cells=LauncherFreeGrid.cells(items:returned,saved:reopened.freeSlots ?? [:],padding:7)
+            XCTAssertEqual(cells[2].item?.id,"app:b")
+            XCTAssertEqual(cells[5].item?.id,"folder:Work")
+            XCTAssertEqual(cells[8].item?.id,"app:a")
+            XCTAssertEqual(cells[12].item?.id,"app:u")
+            for gap in [0,1,3,4,6,7,9,10,11]{XCTAssertNil(cells[gap].item)}
+            if order == .custom {
+                XCTAssertEqual(returned.map(\.id),["app:b","folder:Work","app:a","app:u"])
+            }
+            XCTAssertEqual(Set((reopened.freeSlots ?? [:]).values).count,(reopened.freeSlots ?? [:]).count)
+        }
+        XCTAssertEqual(original.freeSlots,["app:a":2,"folder:Work":5,"app:b":8,"app:u":12,"app:hidden":17])
+    }
+
+    func testSparseFolderCreationAndJoinKeepTargetSlotsAndUnrelatedGaps() throws{
+        let apps=[AppEntry(path:"a",name:"Alpha",bundleID:"a"),AppEntry(path:"b",name:"Beta",bundleID:"b"),
+                  AppEntry(path:"f",name:"Folder member",bundleID:"f"),AppEntry(path:"u",name:"Zulu",bundleID:"u")]
+        var original=Organizer();original.folders=["f":"Work"]
+        original.rootOrder=["app:a","folder:Work","app:b","app:u"]
+        original.freeSlots=["app:a":2,"folder:Work":5,"app:b":8,"app:u":12,"app:unshown":17]
+        func project(_ o:Organizer,_ placement:LauncherFolderPlacement)->[LauncherItem]{
+            LauncherProjectionCache.project(apps:apps,organizer:o,query:"",folder:nil,showHidden:false,searchHidden:false,
+                ordering:.custom,folderPlacement:placement)
+        }
+        func grouped(_ o:Organizer,source:String,target:String)throws->Organizer{
+            try XCTUnwrap(LauncherLayoutEdit.drop(source:source,target:target,zone:.center,items:project(o,.foldersFirst),
+                organizer:o,inFolder:false,folderPlacement:.foldersFirst,newFolderName:"New Folder",
+                slots:o.freeSlots,mixedItems:project(o,.mixed),sparseItems:project(o,.mixed)))
+        }
+        let made=try grouped(original,source:"app:a",target:"app:b")
+        XCTAssertEqual(made.freeSlots,["folder:Work":5,"folder:New Folder":8,"app:u":12,"app:unshown":17])
+        let joined=try grouped(made,source:"app:u",target:"folder:New Folder")
+        XCTAssertEqual(joined.freeSlots,["folder:Work":5,"folder:New Folder":8,"app:unshown":17])
+        let reopened=try JSONDecoder().decode(Organizer.self,from:JSONEncoder().encode(joined))
+        let cells=LauncherFreeGrid.cells(items:project(reopened,.mixed),saved:reopened.freeSlots ?? [:],padding:14)
+        XCTAssertEqual(cells[5].item?.id,"folder:Work");XCTAssertEqual(cells[8].item?.id,"folder:New Folder")
+        XCTAssertEqual(cells[8].item?.members.count,3)
+        for gap in [0,1,2,3,4,6,7,9,10,11,12]{XCTAssertNil(cells[gap].item)}
+        XCTAssertTrue(reopened.validForImport)
+    }
+
+    func testSparseReconciliationRejectsNoOpCrossKindAndInvalidSlots(){
+        let a=AppEntry(path:"a",name:"A",bundleID:"a"),b=AppEntry(path:"b",name:"B",bundleID:"b")
+        var org=Organizer();org.folders=["b":"Work"];org.freeSlots=["app:a":2,"folder:Work":8]
+        let displayed=LauncherProjectionCache.project(apps:[a,b],organizer:org,query:"",folder:nil,showHidden:false,
+            searchHidden:false,ordering:.custom,folderPlacement:.foldersFirst)
+        XCTAssertNil(LauncherLayoutEdit.drop(source:"app:a",target:"folder:Work",zone:.before,items:displayed,
+            organizer:org,inFolder:false,folderPlacement:.foldersFirst,newFolderName:"New"))
+        XCTAssertNil(LauncherLayoutEdit.drop(source:"app:a",target:"app:a",zone:.before,items:displayed,
+            organizer:org,inFolder:false,folderPlacement:.foldersFirst,newFolderName:"New"))
+        XCTAssertNil(LauncherFreeGrid.preservingInactive(active:["app:bad":2400],saved:[:]))
+        XCTAssertNil(LauncherFreeGrid.preservingInactive(active:["app:a":2,"app:b":2],saved:[:]))
+        XCTAssertEqual(LauncherFreeGrid.preservingInactive(active:["app:a":2],saved:["app:collision":2,"app:negative":-1,
+            "app:valid":9,"app:z":9,"app:oversize":2401]),["app:a":2,"app:valid":9])
+    }
+
 }

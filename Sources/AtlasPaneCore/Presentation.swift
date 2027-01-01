@@ -237,14 +237,27 @@ public enum LauncherLayoutEdit {
         }
         return name+" "+String(UUID().uuidString.prefix(5))
     }
-    // Operate on the exact rendered projection. A root folder is one tile;
-    // manual order never depends on which member happens to sort first.
+    // Operate on the exact rendered projection. When folders are partitioned,
+    // a separate mixed projection preserves the positions of the other kind.
+    // The sparse projection reconstructs the *previous* custom free grid;
+    // automatic dense sorting must not compact or reposition its saved gaps.
     public static func drop(source:String,target:String,zone:LauncherDropZone,items:[LauncherItem],
                             organizer:Organizer,inFolder:Bool,folderPlacement:LauncherFolderPlacement,
-                            newFolderName:String,slots:[String:Int]?=nil)->Organizer?{
+                            newFolderName:String,slots:[String:Int]?=nil,mixedItems:[LauncherItem]?=nil,
+                            sparseItems:[LauncherItem]?=nil)->Organizer?{
         guard source != target,let a=items.first(where:{$0.id==source}),let b=items.first(where:{$0.id==target}) else{return nil}
         var result=organizer,ids=items.map(\.id)
+        let mixed=mixedItems ?? items
+        let saved=slots ?? organizer.freeSlots
         let center=zone == .center
+        if !inFolder {
+            // The projections may differ only by order, never membership.
+            let expected=Set(ids)
+            guard expected.count==ids.count,mixed.count==ids.count,Set(mixed.map(\.id))==expected else{return nil}
+            if let sparseItems{
+                guard sparseItems.count==ids.count,Set(sparseItems.map(\.id))==expected else{return nil}
+            }
+        }
         if !inFolder,center,let app=a.app {
             // Moving onto an existing folder or another app has no nesting.
             let folder:String
@@ -256,16 +269,19 @@ public enum LauncherLayoutEdit {
             }else{return nil}
             result.folders[app.id]=folder
             let folderID="folder:"+folder
-            ids=ids.filter{$0 != source}
+            // The folder inherits the target's position in mixed mode.
+            ids=mixed.map(\.id).filter{$0 != source}
             guard let index=ids.firstIndex(of:target) else{return nil}
             ids[index]=folderID
             let previous=(result.rootOrder ?? []).filter{$0 != source && $0 != target}
             result.rootOrder=preserveOrder(ids,old:previous)
-            if var positions=slots ?? result.freeSlots{
-                let targetSlot=positions[target] ?? positions[source]
+            if let saved{
+                guard var positions=LauncherFreeGrid.snapshot(items:sparseItems ?? mixed,saved:saved),
+                      let targetSlot=positions[target] else{return nil}
                 positions.removeValue(forKey:source);positions.removeValue(forKey:target)
-                if let targetSlot{positions[folderID]=targetSlot}
-                result.freeSlots=positions
+                positions[folderID]=targetSlot
+                guard let reconciled=LauncherFreeGrid.preservingInactive(active:positions,saved:saved,excluding:[source,target,folderID]) else{return nil}
+                result.freeSlots=reconciled
             }
             return result
         }
@@ -282,7 +298,33 @@ public enum LauncherLayoutEdit {
             let paths=ids.compactMap{byID[$0]}
             result.order=preserveOrder(paths,old:result.order)
         }else{
+            // In folders-first mode, reorder just that category in the mixed
+            // logical order. Toggling back must not group every folder first.
+            let selectedKind=a.folder != nil
+            let affected=Set(mixed.filter{folderPlacement == .mixed || ($0.folder != nil) == selectedKind}.map(\.id))
+            if folderPlacement == .foldersFirst {
+                let ranked=ids.filter{affected.contains($0)}
+                var cursor=0
+                ids=mixed.map{item in
+                    guard affected.contains(item.id) else{return item.id}
+                    defer{cursor+=1};return ranked[cursor]
+                }
+            }
             result.rootOrder=preserveOrder(ids,old:result.rootOrder ?? [])
+            if let saved{
+                guard var positions=LauncherFreeGrid.snapshot(items:sparseItems ?? mixed,saved:saved) else{return nil}
+                // Rotate only the affected category's occupied cells, from
+                // source to target; never renumber gaps or the other category.
+                let current=positions.filter{affected.contains($0.key)}.sorted{$0.value<$1.value}
+                let occupied=current.map(\.value)
+                var ranked=current.map(\.key)
+                ranked.removeAll{$0==source}
+                guard let index=ranked.firstIndex(of:target),ranked.count+1==occupied.count else{return nil}
+                ranked.insert(source,at:index+(zone == .after ? 1:0))
+                for (id,slot) in zip(ranked,occupied){positions[id]=slot}
+                guard let reconciled=LauncherFreeGrid.preservingInactive(active:positions,saved:saved) else{return nil}
+                result.freeSlots=reconciled
+            }
         }
         return result
     }
@@ -316,6 +358,32 @@ public enum LauncherFreeGrid {
         // sparse array because of imported positions.
         let length=min(max(maxSlots,items.count),max(step,((used+step)/step)*step))
         return (0..<length).map{LauncherGridCell(index:$0,item:placed[$0])}
+    }
+    // Materialize the exact occupied cells only for an accepted edit, not on
+    // mode changes or reads. The catalog is bounded to 1200 apps.
+    public static func snapshot(items:[LauncherItem],saved:[String:Int])->[String:Int]?{
+        guard items.count<=1200,Set(items.map(\.id)).count==items.count else{return nil}
+        let occupied=cells(items:items,saved:saved,padding:1).compactMap{cell in
+            cell.item.map{($0.id,cell.index)}
+        }
+        guard occupied.count==items.count,occupied.allSatisfy({$0.1>=0 && $0.1<maxSlots}) else{return nil}
+        return Dictionary(uniqueKeysWithValues:occupied)
+    }
+    // Preserve stored but currently unshown tiles when their positions remain
+    // available. Active assignments win a conflict; malformed imported
+    // positions never survive reconciliation.
+    public static func preservingInactive(active:[String:Int],saved:[String:Int],excluding:Set<String> = [])->[String:Int]?{
+        func valid(_ id:String,_ index:Int)->Bool{
+            id.utf8.count<=4103 && (id.hasPrefix("app:") || id.hasPrefix("folder:")) && index>=0 && index<maxSlots
+        }
+        var occupied=Set(active.values)
+        guard active.count<=1200,occupied.count==active.count,active.allSatisfy({valid($0.key,$0.value)}) else{return nil}
+        var result=active
+        for (id,index) in saved.sorted(by:{$0.key<$1.key}) where result.count<1200 {
+            guard result[id]==nil,!excluding.contains(id),valid(id,index),occupied.insert(index).inserted else{continue}
+            result[id]=index
+        }
+        return result
     }
     public static func move(_ id:String,to destination:Int,cells:[LauncherGridCell])->[String:Int]?{
         guard destination>=0,destination<maxSlots,

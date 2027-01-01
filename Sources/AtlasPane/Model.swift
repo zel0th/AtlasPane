@@ -481,7 +481,8 @@ extension Placement {
         var next=organizer,seen=Set<String>()
         let ordered=slots.sorted{$0.value<$1.value}.map(\.key)
         next.rootOrder=Array((ordered+(next.rootOrder ?? [])).filter{seen.insert($0).inserted}.prefix(1200))
-        next.freeSlots=slots
+        guard let reconciled=LauncherFreeGrid.preservingInactive(active:slots,saved:organizer.freeSlots ?? [:]) else{return false}
+        next.freeSlots=reconciled
         organizer=next
         return true
     }
@@ -491,20 +492,23 @@ extension Placement {
         guard let a=items.first(where:{$0.id==source}),let b=items.first(where:{$0.id==target}) else{return false}
         let creatingOrJoining=selectedFolder==nil && zone == .center && a.app != nil && (b.app != nil || b.folder != nil)
         if freePlacementActive,!creatingOrJoining,let freeIndex{return moveFreeItem(source,to:freeIndex)}
-        var slots:[String:Int]?
-        if freePlacementActive{
-            slots=Dictionary(uniqueKeysWithValues:freeGridCells.compactMap{cell in cell.item.map{($0.id,cell.index)}})
+        var mixed:[LauncherItem]? = nil,sparse:[LauncherItem]? = nil,slots:[String:Int]? = nil
+        if selectedFolder==nil {
+            mixed=launcherFolderPlacement == .mixed ? items:LauncherProjectionCache.project(apps:apps,organizer:organizer,query:"",folder:nil,
+                showHidden:false,searchHidden:false,ordering:launcherOrdering,folderPlacement:.mixed,usage:launcherUsage)
+            if launcherFreePlacement || organizer.freeSlots != nil {
+                slots=organizer.freeSlots ?? [:]
+                // Existing positions belong to the custom mixed grid, not the
+                // currently displayed alphabetical/usage/folders-first list.
+                sparse=organizer.freeSlots == nil ? mixed:LauncherProjectionCache.project(apps:apps,organizer:organizer,query:"",folder:nil,
+                    showHidden:false,searchHidden:false,ordering:.custom,folderPlacement:.mixed)
+            }
         }
-        guard var next=LauncherLayoutEdit.drop(source:source,target:target,zone:zone,items:items,organizer:organizer,
+        guard let next=LauncherLayoutEdit.drop(source:source,target:target,zone:zone,items:items,organizer:organizer,
                 inFolder:selectedFolder != nil,folderPlacement:launcherFolderPlacement,
-                newFolderName:L("New Folder","Новая папка"),slots:slots) else{return false}
-        // Dragging from an automatic mode adopts its displayed order rather
-        // than unexpectedly jumping back to an older sparse layout.
-        if launcherOrdering != .custom,launcherFreePlacement,launcherFolderPlacement == .mixed,selectedFolder==nil{
-            let ordered=LauncherProjectionCache.project(apps:apps,organizer:next,query:"",folder:nil,
-                showHidden:false,searchHidden:false,ordering:.custom)
-            next.freeSlots=Dictionary(uniqueKeysWithValues:ordered.prefix(LauncherFreeGrid.maxSlots).enumerated().map{($0.element.id,$0.offset)})
-        }
+                newFolderName:L("New Folder","Новая папка"),slots:slots,mixedItems:mixed,sparseItems:sparse) else{return false}
+        // Reconciliation happens only after a real accepted root edit; merely
+        // selecting an automatic or folders-first view leaves saved gaps intact.
         organizer=next
         if launcherOrdering != .custom{launcherOrdering = .custom}
         return true
