@@ -49,7 +49,8 @@ struct WindowSwitchSurface:View {
                 if !model.trusted{
                     VStack(spacing:10){
                         Label(L("Allow window management","Разрешите управление окнами"),systemImage:"lock.shield").font(.headline)
-                        Button(L("Open Accessibility settings","Открыть универсальный доступ")){model.requestAX()}
+                        if model.canRequest(.accessibility){Button(L("Request access","Запросить доступ")){model.requestAX()}}
+                        Button(L("Open Accessibility settings","Открыть настройки доступа")){model.openAXSettings()}
                         Button(L("Check access","Проверить доступ")){model.checkPermissions()}
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 }else if rows.isEmpty{
@@ -75,7 +76,14 @@ struct WindowSwitchSurface:View {
                     if !model.message.isEmpty{Text(model.message).font(.caption).lineLimit(2)}
                     if model.switcherStyle == .thumbnails {
                         if !model.captureEnabled || !model.screenGranted {
-                            Button(L("Enable window previews","Разрешить миниатюры")){model.enablePreviews()}.controlSize(.small)
+                            HStack{
+                                if !model.captureEnabled || model.canRequest(.screenCapture){
+                                    Button(L("Enable window previews","Разрешить миниатюры")){model.enablePreviews()}.controlSize(.small)
+                                }
+                                if !model.screenGranted{
+                                    Button(L("Screen recording settings","Настройки записи экрана")){model.openScreenSettings()}.controlSize(.small)
+                                }
+                            }
                         } else if model.thumbnailOutcome == .noTargets || model.thumbnailOutcome == .completed(0) || model.thumbnailOutcome == .unavailable {
                             Text(L("Window previews unavailable; icons shown instead.","Миниатюры недоступны; показаны значки.")).font(.caption).foregroundStyle(.secondary)
                         }
@@ -174,6 +182,8 @@ struct AppLaunchSurface:View {
     @State private var editApp:AppEntry?
     @State private var editFolder=false
     @State private var editText=""
+    @State private var dragNonce=UUID().uuidString
+    private static let dragType=UTType(exportedAs:"com.zel0th.atlaspane.launcher-item",conformingTo:.data)
     @FocusState private var searchFocused:Bool
     var body:some View {
         let items=model.launchItems
@@ -181,14 +191,15 @@ struct AppLaunchSurface:View {
         let free=model.freePlacementActive
         let cells=free ? model.freeGridCells:[]
         let pages=LauncherItem.pageCount(total:free ? cells.count:items.count,columns:cols,rows:rows)
-        let folder=model.query.isEmpty ? model.selectedFolder:nil
+        let folder=model.query.isEmpty && !model.showHidden ? model.selectedFolder:nil
         let inFolder=folder != nil
         GeometryReader { geo in
             let gridWidth=geo.size.width*0.84*CGFloat(model.launcherGridWidth/100)
+            let cellWidth=max(1,(gridWidth-CGFloat(cols-1)*8)/CGFloat(cols))
             let contentHeight=max(100,geo.size.height-model.launcherTopInset)
             let folderHeightBudget=max(100,contentHeight-154)
             let cellHeight=inFolder ? max(58,min(124,folderHeightBudget/CGFloat(rows))) :
-                max(64,(contentHeight-104)/CGFloat(rows))
+                max(64,(contentHeight-(model.showHidden ? 146:104))/CGFloat(rows))
             let iconSize=max(28,min(115,min(cellHeight-(model.launcherHideNames ? 12:32),gridWidth/CGFloat(cols)-14)))
             let position=min(model.launcherPage,pages-1)
             let first=position*cols*rows
@@ -214,6 +225,7 @@ struct AppLaunchSurface:View {
                     }else{Rectangle().fill(.ultraThinMaterial)}
                 }.contentShape(Rectangle()).onTapGesture{
                     if inFolder{leaveFolder()}
+                    else if model.showHidden{model.setHiddenLauncher(false)}
                     else if model.launcherDismissBlank{model.dismiss?()}
                 }
                 VStack(spacing:inFolder ? 18:14){
@@ -228,16 +240,48 @@ struct AppLaunchSurface:View {
                         }.foregroundStyle(model.wallpaper != nil ? Color.white:Color.primary)
                             .shadow(color:model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)
                     }else{
-                        HStack(spacing:9){
-                            Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                            TextField(L("Search apps","Поиск приложений"),text:$model.query).textFieldStyle(.plain).focused($searchFocused)
-                            if !model.query.isEmpty{Button{model.query=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.plain)}
-                            Menu{
-                                Button(L("Settings…","Настройки…")){model.navigate?(.settings)}
-                                Button(L("Refresh apps","Обновить список")){model.loadApps(force:true)}
-                                Toggle(L("Show hidden","Показать скрытые"),isOn:$model.showHidden)
-                            }label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton).fixedSize()
-                        }.padding(10).background(.regularMaterial,in:Capsule()).frame(maxWidth:380).padding(.top,16)
+                        VStack(spacing:8){
+                            if model.showHidden{
+                                HStack(spacing:10){
+                                    Button{model.setHiddenLauncher(false)}label:{
+                                        Image(systemName:"chevron.left").font(.headline).frame(width:30,height:30)
+                                    }.buttonStyle(.plain)
+                                    .accessibilityLabel(L("Back to applications","К списку приложений"))
+                                    .accessibilityIdentifier("launcher.hidden.back").launcherFixtureRect("launcher.hidden.back",model:model)
+                                    Text(L("Hidden applications","Скрытые приложения")).font(.system(size:23,weight:.medium))
+                                }.foregroundStyle(model.wallpaper != nil ? Color.white:Color.primary)
+                                    .shadow(color:model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)
+                            }
+                            HStack(spacing:9){
+                                Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                                TextField(model.showHidden ? L("Search hidden apps","Поиск скрытых приложений"):L("Search apps","Поиск приложений"),
+                                          text:$model.query).textFieldStyle(.plain).focused($searchFocused)
+                                if !model.query.isEmpty{Button{model.query=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.plain)}
+                                if !model.showHidden{
+                                    Button{model.setHiddenLauncher(true)}label:{Image(systemName:"eye.slash")}
+                                        .buttonStyle(.plain).help(L("Show hidden","Показать скрытые"))
+                                        .accessibilityLabel(L("Show hidden","Показать скрытые"))
+                                        .accessibilityIdentifier("launcher.hidden.open").launcherFixtureRect("launcher.hidden.open",model:model)
+                                }
+                                Menu{
+                                    Button(L("Settings…","Настройки…")){model.navigate?(.settings)}
+                                    Button(L("Refresh apps","Обновить список")){model.loadApps(force:true)}
+                                    Button(model.showHidden ? L("Back to applications","К списку приложений"):L("Show hidden","Показать скрытые")){
+                                        model.setHiddenLauncher(!model.showHidden)
+                                    }
+                                    Divider()
+                                    Picker(L("Sort by","Сортировать по"),selection:$model.launcherOrdering){
+                                        Text(L("Custom","Пользовательский")).tag(LauncherOrdering.custom)
+                                        Text(L("Alphabetical","По алфавиту")).tag(LauncherOrdering.alphabetical)
+                                        Text(L("Most used","По использованию")).tag(LauncherOrdering.usage)
+                                    }
+                                    Picker(L("Folders","Папки"),selection:$model.launcherFolderPlacement){
+                                        Text(L("Mixed with apps","Вместе с приложениями")).tag(LauncherFolderPlacement.mixed)
+                                        Text(L("Folders first","Сначала папки")).tag(LauncherFolderPlacement.foldersFirst)
+                                    }
+                                }label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton).fixedSize()
+                            }.padding(10).background(.regularMaterial,in:Capsule()).frame(maxWidth:380)
+                        }.padding(.top,16)
                     }
                     VStack(spacing:12){
                         if model.loadingApps && items.isEmpty{
@@ -251,22 +295,23 @@ struct AppLaunchSurface:View {
                                         ForEach(displayedCells){cell in
                                             Group{
                                                 if let item=cell.item {
-                                                    if let app=item.app{appTile(app,size:iconSize,height:cellHeight,inFolder:false,freeIndex:cell.index)}
-                                                    else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight,freeIndex:cell.index)}
+                                                    if let app=item.app{appTile(app,size:iconSize,height:cellHeight,width:cellWidth,inFolder:false,freeIndex:cell.index)}
+                                                    else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight,width:cellWidth,freeIndex:cell.index)}
                                                 }else{emptyCell(cell.index,height:cellHeight)}
                                             }.id(cell.id)
                                         }
                                     }else{
                                         ForEach(displayed){item in
                                             Group{
-                                                if let app=item.app{appTile(app,size:iconSize,height:cellHeight,inFolder:inFolder)}
-                                                else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight)}
+                                                if let app=item.app{appTile(app,size:iconSize,height:cellHeight,width:cellWidth,inFolder:inFolder)}
+                                                else if let folder=item.folder{folderTile(folder,apps:item.members,size:iconSize,height:cellHeight,width:cellWidth)}
                                             }.id(item.id)
                                         }
                                     }
                                 }.scrollTargetLayout().frame(maxWidth:gridWidth).frame(maxWidth:.infinity)
                                 .background(Color.clear.contentShape(Rectangle()).onTapGesture{
-                                    if !inFolder && model.launcherDismissBlank{model.dismiss?()}
+                                    if model.showHidden{model.setHiddenLauncher(false)}
+                                    else if !inFolder && model.launcherDismissBlank{model.dismiss?()}
                                 })
                             }.accessibilityIdentifier("launcher.scroll").launcherFixtureRect("launcher.scroll",model:model).scrollPosition(id:Binding<String?>(
                                 get:{model.launcherPaged ? nil:model.launcherAnchor},
@@ -305,12 +350,15 @@ struct AppLaunchSurface:View {
                 .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:inFolder ? .center:.top)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius:model.launcherFullscreen ? 0:24))
+        .clipShape(RoundedRectangle(cornerRadius:model.launcherIsFullscreen ? 0:24))
         .launcherFixtureRect("launcher.root",model:model).launcherFixtureSurface(model)
         .onAppear{searchFocused=model.selectedFolder==nil}
         .onChange(of:model.query){_,_ in model.resetLauncherPosition()}
         .onChange(of:model.selectedFolder){_,folder in model.resetLauncherPosition();searchFocused=folder==nil}
         .onChange(of:model.launcherPaged){_,_ in model.resetLauncherPosition()}
+        .onChange(of:model.showHidden){_,_ in model.resetLauncherPosition();searchFocused=true}
+        .onChange(of:model.launcherOrdering){_,new in if new != .custom{model.resetLauncherPosition()}}
+        .onChange(of:model.launcherFolderPlacement){_,_ in model.resetLauncherPosition()}
         .onChange(of:pages){_,new in
             if !model.loadingApps{model.launcherPage=min(model.launcherPage,max(0,new-1))}
         }
@@ -338,13 +386,42 @@ struct AppLaunchSurface:View {
             .foregroundStyle(!inFolder && model.wallpaper != nil ? Color.white:Color.primary)
             .shadow(color:!inFolder && model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)
     }
-    private func appTile(_ app:AppEntry,size:CGFloat,height:CGFloat,inFolder:Bool,freeIndex:Int?=nil)->some View{
-        Button{model.open(app)}label:{
+    private func dragProvider(_ id:String)->NSItemProvider{
+        let provider=NSItemProvider(),data=Data((dragNonce+"\n"+id).utf8)
+        provider.registerDataRepresentation(forTypeIdentifier:Self.dragType.identifier,visibility:.ownProcess){complete in
+            complete(data,nil);return nil
+        }
+        return provider
+    }
+    private func loadDrop(_ providers:[NSItemProvider],perform:@escaping @MainActor (String)->Void)->Bool{
+        guard model.launcherCanEdit,providers.count==1,let provider=providers.first,
+              provider.hasItemConformingToTypeIdentifier(Self.dragType.identifier) else{return false}
+        let prefix=dragNonce+"\n"
+        _=provider.loadDataRepresentation(forTypeIdentifier:Self.dragType.identifier){data,_ in
+            guard let data,data.count<=4300,let payload=String(data:data,encoding:.utf8),payload.hasPrefix(prefix) else{return}
+            let id=String(payload.dropFirst(prefix.count))
+            guard id.hasPrefix("app:") || id.hasPrefix("folder:") else{return}
+            Task{@MainActor in perform(id)}
+        }
+        return true
+    }
+    @ViewBuilder private func draggableTile<V:View>(_ tile:V,id:String,width:CGFloat,height:CGFloat,freeIndex:Int?)->some View{
+        if model.launcherCanEdit{
+            tile.onDrag{dragProvider(id)}
+                .onDrop(of:[Self.dragType],isTargeted:nil){providers,point in
+                    guard let zone=LauncherDropZone.at(location:point,size:CGSize(width:width,height:height)) else{return false}
+                    return loadDrop(providers){source in _=model.dropLauncherItem(source,on:id,zone:zone,freeIndex:freeIndex)}
+                }
+        }else{tile}
+    }
+    @ViewBuilder private func appTile(_ app:AppEntry,size:CGFloat,height:CGFloat,width:CGFloat,inFolder:Bool,freeIndex:Int?=nil)->some View{
+        let id="app:"+app.id
+        let tile=Button{model.open(app)}label:{
             VStack(spacing:6){
                 icon(app,size:size)
                 if !model.launcherHideNames{name(model.organizer.name(app),inFolder:inFolder)}
-            }.frame(maxWidth:.infinity,minHeight:height).opacity(model.organizer.hidden.contains(app.id) ? 0.53:1)
-        }.buttonStyle(.plain).accessibilityLabel(model.organizer.name(app)).accessibilityIdentifier("launcher.item.app:"+app.id).launcherFixtureRect("launcher.item.app:"+app.id,model:model)
+            }.frame(maxWidth:.infinity,minHeight:height).opacity(!model.showHidden && model.organizer.hidden.contains(app.id) ? 0.53:1)
+        }.buttonStyle(.plain).accessibilityLabel(model.organizer.name(app)).accessibilityIdentifier("launcher.item."+id).launcherFixtureRect("launcher.item."+id,model:model)
         .contextMenu{
             Button(L("Open","Открыть")){model.open(app)}
             Button(model.organizer.favorites.contains(app.id) ? L("Remove favorite","Убрать из избранного"):L("Favorite","В избранное")){model.favorite(app)}
@@ -352,16 +429,20 @@ struct AppLaunchSurface:View {
             Button(L("Rename…","Переименовать…")){editFolder=false;editText=model.organizer.aliases[app.id] ?? "";editApp=app}
             Button(model.organizer.hidden.contains(app.id) ? L("Show again","Показать снова"):L("Hide from launcher","Скрыть в меню")){model.hideApp(app)}
             if !model.fixture{Button(L("Reveal in Finder","Показать в Finder")){NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:app.path)])}}
-        }.onDrag{NSItemProvider(object:(freeIndex != nil ? "app:"+app.id:app.id) as NSString)}
-        .onDrop(of:[UTType.text],isTargeted:nil){providers in
-            guard let provider=providers.first else{return false}
-            _=provider.loadObject(ofClass:NSString.self){value,_ in
-                guard let id=value as? String else{return}
-                Task{@MainActor in if let freeIndex{model.moveFreeItem(id,to:freeIndex)}else{model.moveApp(id,before:app.id)}}
-            };return true
+        }
+        if model.showHidden{
+            tile.overlay(alignment:.topTrailing){
+                Button{model.hideApp(app)}label:{Image(systemName:"eye").frame(width:26,height:26).background(.regularMaterial,in:Circle())}
+                    .buttonStyle(.plain).help(L("Show again","Показать снова"))
+                    .accessibilityLabel(L("Show again","Показать снова"))
+                    .accessibilityIdentifier("launcher.hidden.restore:"+app.id).launcherFixtureRect("launcher.hidden.restore:"+app.id,model:model)
+            }
+        }else{
+            draggableTile(tile,id:id,width:width,height:height,freeIndex:freeIndex)
         }
     }
-    @ViewBuilder private func folderTile(_ folder:String,apps:[AppEntry],size:CGFloat,height:CGFloat,freeIndex:Int?=nil)->some View{
+    private func folderTile(_ folder:String,apps:[AppEntry],size:CGFloat,height:CGFloat,width:CGFloat,freeIndex:Int?=nil)->some View{
+        let id="folder:"+folder
         let tile=Button{model.selectedFolder=folder;model.resetLauncherPosition()}label:{
             VStack(spacing:6){
                 LazyVGrid(columns:Array(repeating:GridItem(.fixed(size*0.22),spacing:size*0.065),count:3),spacing:size*0.065){
@@ -370,19 +451,8 @@ struct AppLaunchSurface:View {
                     .frame(width:size,height:size).background(.regularMaterial,in:RoundedRectangle(cornerRadius:size*0.23))
                 if !model.launcherHideNames{name(folder)}
             }.frame(maxWidth:.infinity,minHeight:height)
-        }.buttonStyle(.plain).accessibilityLabel(folder).accessibilityIdentifier("launcher.item.folder:"+folder).launcherFixtureRect("launcher.item.folder:"+folder,model:model)
-        if let freeIndex {
-            tile.onDrag{NSItemProvider(object:("folder:"+folder) as NSString)}
-                .onDrop(of:[UTType.text],isTargeted:nil){providers in dropFree(providers,to:freeIndex)}
-        }else{
-            tile.onDrop(of:[UTType.text],isTargeted:nil){providers in
-                guard let provider=providers.first else{return false}
-                _=provider.loadObject(ofClass:NSString.self){value,_ in
-                    guard let id=value as? String else{return}
-                    Task{@MainActor in if let app=model.apps.first(where:{$0.id==id}){model.assign(app,folder:folder)}}
-                };return true
-            }
-        }
+        }.buttonStyle(.plain).accessibilityLabel(folder).accessibilityIdentifier("launcher.item."+id).launcherFixtureRect("launcher.item."+id,model:model)
+        return draggableTile(tile,id:id,width:width,height:height,freeIndex:freeIndex)
     }
     private func emptyCell(_ index:Int,height:CGFloat)->some View{
         RoundedRectangle(cornerRadius:12).strokeBorder(.white.opacity(0.16),style:StrokeStyle(lineWidth:1,dash:[4,5]))
@@ -390,13 +460,9 @@ struct AppLaunchSurface:View {
             .contentShape(Rectangle())
             .accessibilityLabel(L("Empty cell","Свободная ячейка")+" "+String(index+1))
             .accessibilityIdentifier("launcher.empty:"+String(index))
-            .onDrop(of:[UTType.text],isTargeted:nil){providers in dropFree(providers,to:index)}
-    }
-    private func dropFree(_ providers:[NSItemProvider],to index:Int)->Bool{
-        guard let provider=providers.first else{return false}
-        _=provider.loadObject(ofClass:NSString.self){value,_ in
-            guard let id=value as? String else{return}
-            Task{@MainActor in model.moveFreeItem(id,to:index)}
-        };return true
+            .launcherFixtureRect("launcher.empty:"+String(index),model:model)
+            .onDrop(of:[Self.dragType],isTargeted:nil){providers in
+                loadDrop(providers){source in _=model.moveFreeItem(source,to:index)}
+            }
     }
 }

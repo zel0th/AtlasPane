@@ -37,6 +37,8 @@ private final class WorkspacePanel:NSPanel {
     private var display:NSScreen?
     private var keys:HotKeys?
     private var commandTab:CommandTabMonitor?
+    private var permissionSessionObserver:NSObjectProtocol?
+    private var permissionRefreshGeneration:UInt64=0
     private var heldMode:SwitcherShortcut = .option
     private var local:Any?
     private var globalFlags:Any?
@@ -97,7 +99,8 @@ private final class WorkspacePanel:NSPanel {
                 return
             }
 #endif
-            guard verifyFixtureMenu() else{exit(4)}
+            guard verifyFixtureMenu(),model.verifyFixturePermissionState() else{exit(4)}
+            print("Synthetic permission status transitions and exclusive request/settings routing: PASS")
             show(.windows)
             renderFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true))
             return
@@ -110,6 +113,13 @@ private final class WorkspacePanel:NSPanel {
         status?.menu=makeStatusMenu()
         model.navigate={[weak self] page in self?.show(page)}
         model.settingsChanged={[weak self] in self?.registerKeys()}
+        model.permissionRefreshRequested={[weak self] in self?.schedulePermissionRefresh()}
+        permissionSessionObserver=NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.sessionDidBecomeActiveNotification,object:nil,queue:.main){[weak self] _ in
+            Task{@MainActor [weak self] in
+                self?.refreshPermissionState()
+                self?.schedulePermissionRefresh()
+            }
+        }
         model.dismiss={[weak self] in self?.hide()}
         model.dismissAfterActivation={[weak self] in self?.hide(restorePrevious:false)}
         model.windowReady={[weak self] in
@@ -118,6 +128,9 @@ private final class WorkspacePanel:NSPanel {
             if self.commitPending && self.isShowing && self.model.page == .windows {self.commitPending=false;self.model.focusSelection()}
         }
         registerKeys()
+        // The model's initial preflights may precede the settled AppKit session.
+        // Recheck once after startup without prompting or polling.
+        schedulePermissionRefresh()
         // Keep launch quiet. One explicit first-run panel; no automatic permission prompt.
         if !UserDefaults.standard.bool(forKey:"didShowFirstRun"){
             UserDefaults.standard.set(true,forKey:"didShowFirstRun");show(.settings)
@@ -207,7 +220,25 @@ private final class WorkspacePanel:NSPanel {
         })
     }
     func menuWillOpen(_ menu:NSMenu){
-        if !fixture{model.engine.rememberFrontmost();model.refreshPermissions()}
+        if !fixture{model.engine.rememberFrontmost();refreshPermissionState()}
+    }
+    private func refreshPermissionState(){
+        guard !fixture else{return}
+        let hadAccess=model.trusted
+        model.refreshPermissions()
+        if isShowing,hadAccess != model.trusted,
+           model.page == .windows || (model.page == .settings && model.preferenceSection == .layouts){model.loadWindows()}
+    }
+    private func schedulePermissionRefresh(){
+        guard !fixture else{return}
+        permissionRefreshGeneration &+= 1
+        let generation=permissionRefreshGeneration
+        // At most one effective delayed preflight, coalesced per observed event.
+        // No periodic TCC probes or background capture.
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.35){[weak self] in
+            guard let self,self.permissionRefreshGeneration==generation else{return}
+            self.refreshPermissionState()
+        }
     }
     private func performQuickPlacement(_ placement:Placement){
         guard !model.move(placement,fromHotkey:true) else{return}
@@ -264,7 +295,7 @@ private final class WorkspacePanel:NSPanel {
         p.isReleasedWhenClosed=false;p.hidesOnDeactivate=false
         // A full-screen launcher is not a floating tool palette; AppKit
         // may restore a palette's standard level during activation.
-        p.isFloatingPanel = !(page == .launcher && model.launcherFullscreen)
+        p.isFloatingPanel = !(page == .launcher && model.launcherIsFullscreen)
         p.level = .floating
         p.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary]
         p.isOpaque = !transient;p.backgroundColor=transient ? .clear:.windowBackgroundColor
@@ -324,7 +355,7 @@ private final class WorkspacePanel:NSPanel {
         }
     }
     private func advanceLauncherOpening(){
-        guard launcherOpening,isShowing,model.page == .launcher,model.launcherFullscreen,
+        guard launcherOpening,isShowing,model.page == .launcher,model.launcherIsFullscreen,
               let panel else{return}
         guard ProcessInfo.processInfo.systemUptime<launcherOpenDeadline else{
             traceLauncher("opening_timeout");hide(restorePrevious:false);return
@@ -383,7 +414,7 @@ private final class WorkspacePanel:NSPanel {
     private func resizePanel(){
         guard let panel,let display else{return}
         let visible=display.visibleFrame
-        if model.page == .launcher && model.launcherFullscreen{
+        if model.page == .launcher && model.launcherIsFullscreen{
             let target=model.launcherDisplayArea.frame(display:display.frame,visible:visible,coverMenuBar:true)
             panel.isFloatingPanel=false
             if let id=displayNumber(display),display.frame.contains(target),!target.isEmpty {
@@ -409,7 +440,21 @@ private final class WorkspacePanel:NSPanel {
         }
         panel.setFrame(NSRect(x:visible.midX-size.width/2,y:visible.midY-size.height/2,width:size.width,height:size.height),display:true)
     }
+    // Entering hidden-only browsing from a window-sized launcher temporarily
+    // uses the same scoped fullscreen panel. The saved display preference is
+    // untouched and the previous selected display is retained.
+    private func resizeLauncherForHiddenMode(){
+        guard isShowing,model.page == .launcher,let panel,let display else{return}
+        if model.launcherIsFullscreen{startLauncherOpening(on:display)}
+        else{resetLauncherCover(panel);panel.isFloatingPanel=true}
+        model.launcherTopInset=model.launcherIsFullscreen ? display.safeAreaInsets.top:0
+        resizePanel()
+        model.loadWallpaper(url:NSWorkspace.shared.desktopImageURL(for:display),targetSize:panel.contentView?.bounds.size ?? panel.frame.size)
+        panel.makeKeyAndOrderFront(nil)
+        scheduleLauncherOpening()
+    }
     private func show(_ page:Page,hotkey:Bool=false,reverse:Bool=false){
+        model.launcherHiddenChanged={[weak self] in self?.resizeLauncherForHiddenMode()}
         if page == .layout {
             model.preferenceSection = .layouts
             show(.settings,hotkey:hotkey,reverse:reverse);return
@@ -423,9 +468,9 @@ private final class WorkspacePanel:NSPanel {
         guard let panel else{return}
         let cursor=NSScreen.screens.first(where:{$0.frame.contains(NSEvent.mouseLocation)})
         display=(page == .launcher && !model.launcherOnCursorScreen ? NSScreen.screens.first:cursor) ?? NSScreen.main ?? NSScreen.screens.first
-        if page == .launcher && model.launcherFullscreen{startLauncherOpening(on:display)}
+        if page == .launcher && model.launcherIsFullscreen{startLauncherOpening(on:display)}
         else{resetLauncherCover(panel)}
-        model.launcherTopInset=page == .launcher && model.launcherFullscreen ? display?.safeAreaInsets.top ?? 0:0
+        model.launcherTopInset=page == .launcher && model.launcherIsFullscreen ? display?.safeAreaInsets.top ?? 0:0
         model.show(page,hotkey:hotkey,reverse:reverse);isShowing=true
         if page == .settings && model.preferenceSection == .layouts {model.loadWindows()}
         resizePanel()
@@ -454,7 +499,9 @@ private final class WorkspacePanel:NSPanel {
                 }
                 switch Int(event.keyCode){
                 case kVK_Escape:
-                    if self.model.page == .launcher && self.model.selectedFolder != nil && self.model.query.isEmpty{
+                    if self.model.page == .launcher && self.model.showHidden{
+                        self.model.setHiddenLauncher(false)
+                    }else if self.model.page == .launcher && self.model.selectedFolder != nil && self.model.query.isEmpty{
                         self.model.selectedFolder=nil;self.model.resetLauncherPosition()
                     }else{self.hide()}
                     return nil
@@ -517,22 +564,25 @@ private final class WorkspacePanel:NSPanel {
         guard isShowing,let window=notification.object as? NSWindow,window===panel else{return}
         traceLauncher("window_became_key")
         scheduleLauncherOpening()
-        if !fixture{model.refreshPermissions()}
+        if !fixture{
+            refreshPermissionState()
+            if model.page == .settings,model.preferenceSection == .general{schedulePermissionRefresh()}
+        }
     }
     func applicationDidResignActive(_ notification:Notification){
         traceLauncher("application_resigned")
         // A queued notification after reacquiring activation is stale.
-        guard !NSApp.isActive,isShowing,model.page == .launcher,model.launcherFullscreen else{return}
+        guard !NSApp.isActive,isShowing,model.page == .launcher,model.launcherIsFullscreen else{return}
         if launcherOpening{launcherOpenStableFrame=nil;scheduleLauncherOpening();return}
         hide(restorePrevious:false)
     }
     func applicationDidHide(_ notification:Notification){
         traceLauncher("application_hidden")
-        if isShowing,model.page == .launcher,model.launcherFullscreen{hide(restorePrevious:false)}
+        if isShowing,model.page == .launcher,model.launcherIsFullscreen{hide(restorePrevious:false)}
     }
     func applicationDidChangeScreenParameters(_ notification:Notification){
         traceLauncher("screen_parameters")
-        guard isShowing,model.page == .launcher,model.launcherFullscreen else{return}
+        guard isShowing,model.page == .launcher,model.launcherIsFullscreen else{return}
         if launcherOpening{
             // The state machine validates the live selected display after
             // activation. A stale pre-activation NSScreen is not authoritative.
@@ -564,13 +614,18 @@ private final class WorkspacePanel:NSPanel {
         traceLauncher("application_became_active")
         scheduleLauncherOpening()
         guard !fixture else{return}
-        let hadAccess=model.trusted;model.refreshPermissions()
-        if isShowing,model.page == .settings,model.preferenceSection == .general{model.refreshLoginItem()}
-        if isShowing,!hadAccess,model.trusted,
-           model.page == .windows || (model.page == .settings && model.preferenceSection == .layouts){model.loadWindows()}
+        refreshPermissionState()
+        if isShowing,model.page == .settings,model.preferenceSection == .general {
+            model.refreshLoginItem()
+            schedulePermissionRefresh()
+        }
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool)->Bool{show(.launcher);return true}
-    func applicationWillTerminate(_ notification:Notification){hide(restorePrevious:false);keys?.stop();commandTab?.stop();removeMonitors();model.capture.stop();model.drag.stop()}
+    func applicationWillTerminate(_ notification:Notification){
+        permissionRefreshGeneration &+= 1
+        if let permissionSessionObserver{NSWorkspace.shared.notificationCenter.removeObserver(permissionSessionObserver)}
+        hide(restorePrevious:false);keys?.stop();commandTab?.stop();removeMonitors();model.capture.stop();model.drag.stop()
+    }
     private func renderFixture(to folder:URL){
         do{try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)}catch{exit(2)}
         var ok=true
@@ -579,6 +634,7 @@ private final class WorkspacePanel:NSPanel {
             (.windows,.general,"windows",false),(.windows,.general,"windows-search",true),
             (.layout,.layouts,"layout",false),(.launcher,.launcher,"launcher",false),
             (.launcher,.launcher,"launcher-scroll",false),(.launcher,.launcher,"launcher-free-grid",false),(.launcher,.launcher,"launcher-folder",false),
+            (.launcher,.launcher,"launcher-hidden",false),
             (.settings,.general,"settings",false),(.settings,.general,"settings-denied",false),
             (.settings,.general,"settings-dark",false),(.settings,.general,"settings-denied-dark",false),
             (.settings,.switcher,"switcher-shortcuts",false),(.settings,.filters,"filters",false),
@@ -600,6 +656,10 @@ private final class WorkspacePanel:NSPanel {
                 if let id=model.launchItems.first?.id,let vacancy=model.freeGridCells.first(where:{$0.item==nil})?.index{
                     model.moveFreeItem(id,to:vacancy)
                 }
+            }
+            if scene.name=="launcher-hidden"{
+                model.organizer.hidden=Set(model.apps.prefix(3).map(\.id))
+                model.setHiddenLauncher(true)
             }
             if scene.name=="launcher-folder"{
                 let title=L("Applications","Программы")
@@ -653,7 +713,7 @@ private final class WorkspacePanel:NSPanel {
     func renderLauncherFixture(to folder:URL){
         var report:[String:Any]=["schema":2,"scope":"actual_owned_panel_in_process_appkit_dispatch_and_rendered_geometry_synthetic_catalog"]
         var finished=false
-        var downs=0,ups=0,scrolls=0
+        var downs=0,ups=0,scrolls=0,drags=0
         var monitor:Any?
         func finish(_ outcome:String){
             guard !finished else{return};finished=true;report["outcome"]=outcome
@@ -671,13 +731,14 @@ private final class WorkspacePanel:NSPanel {
         guard Bundle.main.bundleIdentifier=="com.zel0th.AtlasPane.QALauncher" else{
             finish("inconclusive_fixture_identity");return
         }
-        monitor=NSEvent.addLocalMonitorForEvents(matching:[.leftMouseDown,.leftMouseUp,.scrollWheel]){[weak self] event in
+        monitor=NSEvent.addLocalMonitorForEvents(matching:[.leftMouseDown,.leftMouseUp,.leftMouseDragged,.scrollWheel]){[weak self] event in
             MainActor.assumeIsolated{
                 guard let self,let panel=self.panel,panel.isKeyWindow,
                       event.windowNumber==panel.windowNumber else{return event}
                 switch event.type {
                 case .leftMouseDown:downs+=1
                 case .leftMouseUp:ups+=1
+                case .leftMouseDragged:drags+=1
                 case .scrollWheel:scrolls+=1
                 default:break
                 }
@@ -777,6 +838,56 @@ private final class WorkspacePanel:NSPanel {
                 completion()
             }
         }
+        func dragProbe(_ source:String,_ target:String,targetX:CGFloat,label:String,_ completion:@escaping()->Void){
+            guard !finished,isShowing,model.page == .launcher,let panel,panel.isVisible,panel.isKeyWindow,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier,
+                  let view=panel.contentView,let root=model.qaLauncherRects["launcher.root"],
+                  abs(root.width-view.bounds.width)<3,abs(root.height-view.bounds.height)<3,
+                  let scroll=model.qaLauncherRects["launcher.scroll"],let from=model.qaLauncherRects[source],let to=model.qaLauncherRects[target],
+                  from.width>1,from.height>1,to.width>1,to.height>1,
+                  CGPreflightPostEventAccess(),let primary=NSScreen.screens.first else{
+                finish("inconclusive_owned_drag_preflight_"+label);return
+            }
+            let start=CGPoint(x:from.midX,y:from.midY),end=CGPoint(x:to.minX+targetX*to.width,y:to.midY)
+            guard scroll.contains(start),scroll.contains(end),root.contains(start),root.contains(end) else{
+                finish("inconclusive_owned_drag_target_"+label);return
+            }
+            func quartz(_ p:CGPoint)->CGPoint?{
+                let local=CGPoint(x:view.bounds.minX+p.x-root.minX,
+                    y:view.isFlipped ? view.bounds.minY+p.y-root.minY:view.bounds.maxY-(p.y-root.minY))
+                guard view.bounds.contains(local),view.hitTest(local) != nil else{return nil}
+                let screen=panel.convertPoint(toScreen:view.convert(local,to:nil))
+                return CGPoint(x:screen.x,y:primary.frame.maxY-screen.y)
+            }
+            guard let fromPoint=quartz(start),let toPoint=quartz(end),
+                  let down=CGEvent(mouseEventSource:nil,mouseType:.leftMouseDown,mouseCursorPosition:fromPoint,mouseButton:.left),
+                  let up=CGEvent(mouseEventSource:nil,mouseType:.leftMouseUp,mouseCursorPosition:toPoint,mouseButton:.left) else{
+                finish("inconclusive_owned_drag_events_"+label);return
+            }
+            let path=(1...12).compactMap{step->CGEvent? in
+                let t=CGFloat(step)/12,point=CGPoint(x:fromPoint.x+(toPoint.x-fromPoint.x)*t,y:fromPoint.y+(toPoint.y-fromPoint.y)*t)
+                return CGEvent(mouseEventSource:nil,mouseType:.leftMouseDragged,mouseCursorPosition:point,mouseButton:.left)
+            }
+            guard path.count==12 else{finish("inconclusive_owned_drag_path_"+label);return}
+            let pid=ProcessInfo.processInfo.processIdentifier,before=(downs,drags)
+            report[label]=["source":source,"target":target,"targetX":Double(targetX),"action":"targeted_native_pointer_drag","ownedKeyPanel":true]
+            // Post only to this disposable, identity-checked fixture PID. A
+            // global pointer injection could affect other windows and is not
+            // needed. Use a worker so the drag tracking loop can consume up.
+            DispatchQueue.global(qos:.userInitiated).async{
+                down.postToPid(pid);Thread.sleep(forTimeInterval:0.20)
+                for event in path{event.postToPid(pid);Thread.sleep(forTimeInterval:0.065)}
+                Thread.sleep(forTimeInterval:0.25);up.postToPid(pid)
+            }
+            DispatchQueue.main.asyncAfter(deadline:.now()+2.1){
+                settle{
+                    let delivered=downs>before.0 && drags>before.1
+                    if var evidence=report[label] as? [String:Any]{evidence["deliveredOwnedPanel"]=delivered;report[label]=evidence}
+                    guard delivered else{finish("inconclusive_targeted_drag_not_delivered_"+label);return}
+                    completion()
+                }
+            }
+        }
         func recreateLauncher(){
             hide(restorePrevious:false)
             show(.settings)
@@ -811,6 +922,99 @@ private final class WorkspacePanel:NSPanel {
                 }
             }
         }
+        func sortingAndDragGate(){
+            model.launcherFullscreen=true
+            model.launcherOrdering = .alphabetical
+            model.launcherFolderPlacement = .mixed
+            recreateLauncher()
+            settle{
+                dragProbe(tileID(82),tileID(83),targetX:0.5,label:"nativeCreateFolder"){
+                    guard let folder=self.model.organizer.folders[entries[82].id],
+                          self.model.organizer.folders[entries[83].id]==folder,
+                          self.model.launcherOrdering == .custom,
+                          self.model.launchItems.contains(where:{$0.folder==folder && $0.members.count==2}) else{
+                        finish("fail_native_create_folder");return
+                    }
+                    report["nativeFolderCreationAndAutoCustom"]=true
+                    let created="launcher.item.folder:"+folder
+                    dragProbe(tileID(86),created,targetX:0.5,label:"nativeJoinFolder"){
+                        guard self.model.organizer.folders[entries[86].id]==folder,
+                              self.model.launchItems.contains(where:{$0.folder==folder && $0.members.count==3}) else{
+                            finish("fail_native_join_folder");return
+                        }
+                        report["nativeFolderJoin"]=true
+                        dragProbe(tileID(85),tileID(84),targetX:0.12,label:"nativeEdgeReorder"){
+                            let ids=self.model.launchItems.map(\.id)
+                            guard let source=ids.firstIndex(of:"app:"+entries[85].id),let target=ids.firstIndex(of:"app:"+entries[84].id),
+                                  source+1==target else{finish("fail_native_edge_reorder");return}
+                            report["nativeEdgeReorderVerified"]=true
+                            let saved=self.model.organizer.rootOrder
+                            self.model.launcherOrdering = .alphabetical
+                            let alphabetic=self.model.launchItems.map(\.id)
+                            self.model.launcherOrdering = .usage
+                            let usage=self.model.launchItems.map(\.id)
+                            self.model.launcherOrdering = .custom
+                            let restored=self.model.launchItems.map(\.id)==ids && self.model.organizer.rootOrder==saved
+                            self.model.launcherFolderPlacement = .foldersFirst
+                            let first=self.model.launchItems
+                            let folderCount=first.filter{$0.folder != nil}.count
+                            let partition=first.prefix(folderCount).allSatisfy{$0.folder != nil} && first.dropFirst(folderCount).allSatisfy{$0.app != nil}
+                            self.model.launcherFolderPlacement = .mixed
+                            report["sortModeReturnsCustomOrder"]=restored
+                            report["zeroUsageAlphabeticalTie"]=usage==alphabetic
+                            report["folderPlacementRoundTrip"]=partition && self.model.launchItems.map(\.id)==ids
+                            guard restored,usage==alphabetic,partition,self.model.launchItems.map(\.id)==ids else{
+                                finish("fail_sort_mode_roundtrip");return
+                            }
+                            report["nativeDragOutcome"]="pass_pointer_create_join_and_edge_reorder"
+                            scrollGate()
+                        }
+                    }
+                }
+            }
+        }
+        func hiddenGate(){
+            model.launcherFullscreen=false
+            model.organizer.hidden=[entries[80].id,entries[81].id]
+            recreateLauncher()
+            settle{
+                guard let window=self.panel,let display=self.display,!self.model.launcherIsFullscreen,
+                      window.frame.width<display.frame.width else{finish("fail_hidden_start_window_mode");return}
+                probe("press","launcher.hidden.open","actualOpenHidden"){
+                    guard self.model.showHidden,self.model.launcherIsFullscreen,!self.model.launcherFullscreen,
+                          self.launcherCoverActive,let active=self.panel,let screen=self.display,
+                          abs(active.frame.maxY-screen.frame.maxY)<1,
+                          Set(self.model.launchItems.compactMap{$0.app?.id})==Set([entries[80].id,entries[81].id]),
+                          self.model.launchItems.count==2 else{finish("fail_hidden_only_fullscreen");return}
+                    report["hiddenOnlyFullscreen"]=true
+                    probe("press","launcher.hidden.restore:"+entries[80].id,"actualRestoreHidden"){
+                        guard !self.model.organizer.hidden.contains(entries[80].id),
+                              self.model.launchItems.map(\.id)==["app:"+entries[81].id] else{finish("fail_hidden_restore");return}
+                        probe("press","launcher.hidden.back","actualBackHidden"){
+                            guard !self.model.showHidden,!self.model.launcherIsFullscreen,!self.launcherCoverActive,
+                                  self.model.launchItems.contains(where:{$0.app?.id==entries[80].id}),
+                                  !self.model.launchItems.contains(where:{$0.app?.id==entries[81].id}) else{finish("fail_hidden_back");return}
+                            report["hiddenRestoreAndReturnToWindow"]=true
+                            probe("press","launcher.hidden.open","actualReopenHidden"){
+                                guard self.model.showHidden,let active=self.panel,active.isKeyWindow else{finish("fail_hidden_reopen");return}
+                                let now=ProcessInfo.processInfo.systemUptime
+                                guard let esc=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:now,
+                                    windowNumber:active.windowNumber,context:nil,characters:"\u{1B}",charactersIgnoringModifiers:"\u{1B}",isARepeat:false,keyCode:UInt16(kVK_Escape)) else{
+                                    finish("inconclusive_hidden_escape_event");return
+                                }
+                                NSApp.sendEvent(esc)
+                                settle{
+                                    guard !self.model.showHidden,!self.model.launcherIsFullscreen,self.isShowing else{finish("fail_hidden_escape");return}
+                                    report["hiddenEscapeReturnedToLauncher"]=true
+                                    report["hiddenOutcome"]="pass_hidden_only_restore_back_escape"
+                                    sortingAndDragGate()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         func resetGate(){
             model.launcherResumePolicy = .alwaysFirst
             recreateLauncher()
@@ -818,7 +1022,7 @@ private final class WorkspacePanel:NSPanel {
                 guard self.model.selectedFolder==nil,self.model.launcherPage==0 else{finish("fail_always_first");return}
                 probe("visible",folderID,"alwaysFirstRestoredRoot"){
                     report["pagedFolderOutcome"]="pass_folder_page_and_reset"
-                    scrollGate()
+                    hiddenGate()
                 }
             }
         }
@@ -921,7 +1125,7 @@ private final class WorkspacePanel:NSPanel {
                 }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline:.now()+45){finish("inconclusive_overall_watchdog")}
+        DispatchQueue.main.asyncAfter(deadline:.now()+85){finish("inconclusive_overall_watchdog")}
     }
 }
 #endif

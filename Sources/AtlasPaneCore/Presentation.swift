@@ -93,7 +93,10 @@ public struct LauncherItem:Identifiable,Equatable {
 }
 
 public enum LauncherOrdering:String,CaseIterable,Codable,Hashable {
-    case custom, alphabetical
+    case custom, alphabetical, usage
+}
+public enum LauncherFolderPlacement:String,CaseIterable,Codable,Hashable {
+    case mixed, foldersFirst
 }
 public enum LauncherDisplayArea:String,CaseIterable,Codable,Hashable {
     case workArea, includeDockArea
@@ -113,23 +116,177 @@ public enum LauncherDisplayArea:String,CaseIterable,Codable,Hashable {
 // when the source catalog or organizer changes, and releases it on panel close.
 public struct LauncherProjectionCache {
     private struct Key:Equatable {
-        let query:String, folder:String?, showHidden:Bool, searchHidden:Bool, customOrder:Bool
+        let query:String, folder:String?, showHidden:Bool, searchHidden:Bool
+        let ordering:LauncherOrdering, folderPlacement:LauncherFolderPlacement
     }
     private var cached:(key:Key,items:[LauncherItem])?
     public init(){}
     public mutating func invalidate(){cached=nil}
+
+    // Compatibility for the pure fixture and existing callers. showHidden now
+    // means the dedicated hidden-only screen, not 'mix both catalogs'.
     public static func project(apps:[AppEntry],organizer:Organizer,query:String,folder:String?,showHidden:Bool,searchHidden:Bool,customOrder:Bool=true)->[LauncherItem]{
-        let entries=organizer.entries(apps,query:query,folder:query.isEmpty ? folder:nil,showHidden:showHidden || (!query.isEmpty && searchHidden),customOrder:customOrder)
-        return LauncherItem.group(entries:entries,folderByID:organizer.folders,groupFolders:query.isEmpty && folder==nil)
+        project(apps:apps,organizer:organizer,query:query,folder:folder,showHidden:showHidden,searchHidden:searchHidden,
+                ordering:customOrder ? .custom:.alphabetical)
+    }
+    public static func project(apps:[AppEntry],organizer:Organizer,query:String,folder:String?,showHidden:Bool,searchHidden:Bool,
+                               ordering:LauncherOrdering,folderPlacement:LauncherFolderPlacement = .mixed,usage:[String:Int]=[:])->[LauncherItem]{
+        let source=showHidden ? apps.filter{organizer.hidden.contains($0.id)}:apps
+        let grouped=query.isEmpty && folder==nil && !showHidden
+        // Explicit hidden search is the only exception to visible-only root
+        // browsing, and never leaks visible items into the hidden screen.
+        let selected=query.isEmpty && !showHidden ? folder:nil
+        let includeHidden=showHidden || (!query.isEmpty && searchHidden)
+        let entries=ordering == .custom ? organizer.entries(source,query:query,folder:selected,showHidden:includeHidden):source.filter{app in
+            (includeHidden || !organizer.hidden.contains(app.id)) && (selected==nil || organizer.folders[app.id]==selected) &&
+            Search.matches(query,fields:[organizer.name(app),app.name,app.bundleID])
+        }
+        var items=LauncherItem.group(entries:entries,folderByID:organizer.folders,groupFolders:grouped)
+        let roots=grouped ? organizer.rootOrder ?? []:(folder != nil && query.isEmpty && !showHidden ? organizer.order.map{"app:"+$0}:[])
+        let folderFirst=grouped && folderPlacement == .foldersFirst
+        var rootRank:[String:Int]=[:]
+        if ordering == .custom {
+            for (i,id) in roots.enumerated() where rootRank[id]==nil {rootRank[id]=i}
+        }
+        // Compute usage once per tile, not inside the sort comparator. Folder
+        // usage is the sum of its currently visible members. Counts are bounded.
+        func label(_ item:LauncherItem)->String{item.app.map(organizer.name) ?? item.folder ?? ""}
+        func count(_ item:LauncherItem)->Int{
+            if let app=item.app{return min(1_000_000,max(0,usage[app.id] ?? 0))}
+            return item.members.reduce(0){min(1_000_000,$0+min(1_000_000,max(0,usage[$1.id] ?? 0)))}
+        }
+        if ordering != .custom || !rootRank.isEmpty || folderFirst{
+            let ranked=items.enumerated().map{(index:$0.offset,item:$0.element,
+                label:label($0.element),count:ordering == .usage ? count($0.element):0)}
+            items=ranked.sorted{a,b in
+                if folderFirst && (a.item.folder != nil) != (b.item.folder != nil){return a.item.folder != nil}
+                if ordering == .custom {
+                    let ra=rootRank[a.item.id] ?? Int.max,rb=rootRank[b.item.id] ?? Int.max
+                    return ra==rb ? a.index<b.index:ra<rb
+                }
+                if ordering == .usage && a.count != b.count{return a.count>b.count}
+                let cmp=a.label.localizedStandardCompare(b.label)
+                return cmp == .orderedSame ? a.item.id<b.item.id:cmp == .orderedAscending
+            }.map(\.item)
+        }
+        return items
     }
     public mutating func items(apps:[AppEntry],organizer:Organizer,query:String,folder:String?,showHidden:Bool,searchHidden:Bool,customOrder:Bool=true)->[LauncherItem]{
-        let key=Key(query:query,folder:folder,showHidden:showHidden,searchHidden:searchHidden,customOrder:customOrder)
+        items(apps:apps,organizer:organizer,query:query,folder:folder,showHidden:showHidden,searchHidden:searchHidden,
+              ordering:customOrder ? .custom:.alphabetical)
+    }
+    public mutating func items(apps:[AppEntry],organizer:Organizer,query:String,folder:String?,showHidden:Bool,searchHidden:Bool,
+                               ordering:LauncherOrdering,folderPlacement:LauncherFolderPlacement = .mixed,usage:[String:Int]=[:])->[LauncherItem]{
+        // Callers invalidate on catalog/layout/usage mutations. Keys are bounded;
+        // never hash the whole catalog or usage dictionary on every scroll read.
+        let key=Key(query:query,folder:folder,showHidden:showHidden,searchHidden:searchHidden,ordering:ordering,folderPlacement:folderPlacement)
         if let cached,cached.key==key{return cached.items}
-        let result=Self.project(apps:apps,organizer:organizer,query:query,folder:folder,showHidden:showHidden,searchHidden:searchHidden,customOrder:customOrder)
+        let result=Self.project(apps:apps,organizer:organizer,query:query,folder:folder,showHidden:showHidden,searchHidden:searchHidden,
+                                ordering:ordering,folderPlacement:folderPlacement,usage:usage)
         cached=(key,result);return result
     }
 }
 
+public enum LauncherUsageCounter{
+    // One bounded local count per app, not timestamps, history or telemetry.
+    public static func record(_ id:String,counts:[String:Int],valid:Set<String>)->[String:Int]?{
+        guard valid.contains(id),id.utf8.count<=4096 else{return nil}
+        var result=counts
+        if result[id]==nil && result.count>=1200 {
+            result=result.filter{valid.contains($0.key)}
+            if result.count>=1200 {
+                guard let oldest=result.keys.min(by:{a,b in
+                    let ra=result[a] ?? 0,rb=result[b] ?? 0
+                    return ra==rb ? a<b:ra<rb
+                }) else{return nil}
+                result.removeValue(forKey:oldest)
+            }
+        }
+        let count=min(999_999,max(0,result[id] ?? 0))
+        result[id]=count+1
+        return result==counts ? nil:result
+    }
+}
+
+public enum LauncherDropZone:Equatable{
+    case before, center, after
+    // Central icon area creates/joins a folder; the left/right edge and
+    // whitespace above/below the icon move the tile. Invalid points fail closed.
+    public static func at(location:CGPoint,size:CGSize)->Self?{
+        guard size.width.isFinite,size.height.isFinite,size.width>0,size.height>0,
+              location.x.isFinite,location.y.isFinite,location.x>=0,location.x<=size.width,
+              location.y>=0,location.y<=size.height else{return nil}
+        let x=location.x/size.width,y=location.y/size.height
+        if x>=0.26 && x<=0.74 && y>=0.13 && y<=0.87{return .center}
+        return x<0.5 ? .before:.after
+    }
+}
+
+public enum LauncherLayoutEdit {
+    private static func preserveOrder(_ visible:[String],old:[String])->[String]{
+        var seen=Set<String>()
+        return Array((visible+old).filter{seen.insert($0).inserted}.prefix(1200))
+    }
+    public static func uniqueFolderName(_ base:String,existing:[String])->String{
+        let name=String(base.prefix(54))
+        let used=Set(existing.map{$0.folding(options:[.caseInsensitive,.diacriticInsensitive],locale:.current)})
+        if !used.contains(name.folding(options:[.caseInsensitive,.diacriticInsensitive],locale:.current)){return name}
+        for suffix in 2...1201{
+            let candidate=name+" "+String(suffix)
+            if !used.contains(candidate.folding(options:[.caseInsensitive,.diacriticInsensitive],locale:.current)){return candidate}
+        }
+        return name+" "+String(UUID().uuidString.prefix(5))
+    }
+    // Operate on the exact rendered projection. A root folder is one tile;
+    // manual order never depends on which member happens to sort first.
+    public static func drop(source:String,target:String,zone:LauncherDropZone,items:[LauncherItem],
+                            organizer:Organizer,inFolder:Bool,folderPlacement:LauncherFolderPlacement,
+                            newFolderName:String,slots:[String:Int]?=nil)->Organizer?{
+        guard source != target,let a=items.first(where:{$0.id==source}),let b=items.first(where:{$0.id==target}) else{return nil}
+        var result=organizer,ids=items.map(\.id)
+        let center=zone == .center
+        if !inFolder,center,let app=a.app {
+            // Moving onto an existing folder or another app has no nesting.
+            let folder:String
+            if let existing=b.folder{
+                folder=existing
+            }else if let other=b.app {
+                folder=uniqueFolderName(newFolderName,existing:Array(organizer.folders.values))
+                result.folders[other.id]=folder
+            }else{return nil}
+            result.folders[app.id]=folder
+            let folderID="folder:"+folder
+            ids=ids.filter{$0 != source}
+            guard let index=ids.firstIndex(of:target) else{return nil}
+            ids[index]=folderID
+            let previous=(result.rootOrder ?? []).filter{$0 != source && $0 != target}
+            result.rootOrder=preserveOrder(ids,old:previous)
+            if var positions=slots ?? result.freeSlots{
+                let targetSlot=positions[target] ?? positions[source]
+                positions.removeValue(forKey:source);positions.removeValue(forKey:target)
+                if let targetSlot{positions[folderID]=targetSlot}
+                result.freeSlots=positions
+            }
+            return result
+        }
+        // A separate folders-first preference is an explicit partition, not
+        // an invitation to silently change that preference when dragging.
+        let sameKind=(a.folder != nil) == (b.folder != nil)
+        guard inFolder || folderPlacement == .mixed || sameKind else{return nil}
+        ids.removeAll{$0==source}
+        guard let targetIndex=ids.firstIndex(of:target) else{return nil}
+        ids.insert(source,at:targetIndex+(zone == .after ? 1:0))
+        guard ids != items.map(\.id) else{return nil}
+        if inFolder {
+            let byID=Dictionary(uniqueKeysWithValues:items.compactMap{item in item.app.map{(item.id,$0.id)}})
+            let paths=ids.compactMap{byID[$0]}
+            result.order=preserveOrder(paths,old:result.order)
+        }else{
+            result.rootOrder=preserveOrder(ids,old:result.rootOrder ?? [])
+        }
+        return result
+    }
+}
 public struct LauncherGridCell:Identifiable,Equatable {
     public let index:Int,item:LauncherItem?
     public var id:String{item?.id ?? "empty:"+String(index)}
@@ -179,6 +336,9 @@ public extension Organizer {
         let ids=Array(favorites)+Array(hidden)+Array(folders.keys)+Array(aliases.keys)+order
         guard ids.count<=7200,folders.count<=1200,aliases.count<=1200,order.count<=1200,
               favorites.count<=1200,hidden.count<=1200 else{return false}
+        if let rootOrder {
+            guard rootOrder.count<=1200,Set(rootOrder).count==rootOrder.count,rootOrder.allSatisfy({$0.utf8.count<=4103 && ($0.hasPrefix("app:") || $0.hasPrefix("folder:"))}) else{return false}
+        }
         if let freeSlots {
             guard freeSlots.count<=1200,freeSlots.keys.allSatisfy({$0.utf8.count<=4103 && ($0.hasPrefix("app:") || $0.hasPrefix("folder:"))}),
                   freeSlots.values.allSatisfy({$0>=0 && $0<LauncherFreeGrid.maxSlots}),Set(freeSlots.values).count==freeSlots.count else{return false}

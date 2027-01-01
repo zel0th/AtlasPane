@@ -18,5 +18,8 @@ iconutil -c icns dist/AtlasPane.iconset -o "$root/Resources/AppIcon.icns"
 plutil -lint "$root/Info.plist"
 codesign --force --sign - --timestamp=none dist/AtlasPane.app
 codesign --verify --deep --strict --verbose=2 dist/AtlasPane.app
-[[ "$(lipo -archs "$bin")" = arm64 ]]
-(cd dist && ditto -c -k --keepParent AtlasPane.app AtlasPane-0.1.2-macOS-arm64.zip && shasum -a 256 AtlasPane-0.1.2-macOS-arm64.zip > SHA256SUMS)
+[[ "$(lipo -archs "$root/MacOS/AtlasPane")" = arm64 ]]
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$root/Info.plist")" = 0.1.3 ]]
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$root/Info.plist")" = 4 ]]
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$root/Info.plist")" = com.zel0th.AtlasPane ]]
+(cd dist && ditto -c -k --keepParent AtlasPane.app AtlasPane-0.1.3-macOS-arm64.zip && unzip -tq AtlasPane-0.1.3-macOS-arm64.zip && shasum -a 256 AtlasPane-0.1.3-macOS-arm64.zip > SHA256SUMS && shasum -a 256 -c SHA256SUMS)

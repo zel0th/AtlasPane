@@ -1,7 +1,7 @@
 name: AtlasPane native presentation QA
 on:
   push:
-    branches: [codex/native-surfaces-qa]
+    branches: [codex/staged-0.1.3]
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,20 +24,16 @@ jobs:
           xcodebuild -version
           swift --version
       - name: Build and deterministic unit tests
+        id: unit
         run: swift test
       - name: Package and verify
         id: package
         run: bash scripts/package.sh
       - name: Synthetic AppKit/SwiftUI surface renders
+        id: synthetic
         run: bash scripts/qa.sh
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        with:
-          name: atlaspane-preview-0.1.2
-          path: |
-            dist/AtlasPane-0.1.2-macOS-arm64.zip
-            dist/SHA256SUMS
-          if-no-files-found: error
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: ${{ always() && !cancelled() && steps.package.outcome == 'success' && steps.synthetic.outcome != 'skipped' }}
         with:
           name: atlaspane-synthetic-screens
           path: dist/screenshots
@@ -65,6 +61,7 @@ jobs:
           path: dist/glass-report
           if-no-files-found: warn
       - name: Actual global Option-Tab, Command-Tab and exact thumbnail acceptance
+        id: switcher
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash scripts/switch-qa.sh
@@ -86,6 +83,7 @@ jobs:
           path: dist/idle-profile
           if-no-files-found: warn
       - name: Native launcher lifecycle, scroll restoration and synthetic 5K A/B
+        id: launcher
         if: ${{ always() && !cancelled() && steps.package.outcome == 'success' }}
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
@@ -96,3 +94,12 @@ jobs:
           name: atlaspane-disposable-launcher-report
           path: dist/launcher-report
           if-no-files-found: warn
+      - name: Upload verified release archive only after strict acceptance
+        if: ${{ success() && steps.unit.outcome == 'success' && steps.package.outcome == 'success' && steps.synthetic.outcome == 'success' && steps.switcher.outcome == 'success' && steps.launcher.outcome == 'success' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: atlaspane-preview-0.1.3
+          path: |
+            dist/AtlasPane-0.1.3-macOS-arm64.zip
+            dist/SHA256SUMS
+          if-no-files-found: error

@@ -127,6 +127,8 @@ public struct Organizer: Codable, Equatable {
     public var order: [String] = []
     // Optional for compatibility with earlier exported layouts.
     public var freeSlots: [String:Int]? = nil
+    // Explicit root tile order; nil migrates existing app-based layouts unchanged.
+    public var rootOrder: [String]? = nil
     public init() {}
     public func name(_ app: AppEntry) -> String { aliases[app.id] ?? app.name }
     public func entries(_ entries: [AppEntry], query: String, folder: String?, showHidden: Bool = false, customOrder: Bool = true) -> [AppEntry] {

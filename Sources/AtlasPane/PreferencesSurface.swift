@@ -96,12 +96,12 @@ struct PreferencesSurface:View {
     }
     @ViewBuilder private var generalSection:some View{
         Section(L("Permissions","Разрешения")){
-            permissionRow(L("Accessibility","Универсальный доступ"),detail:L("Required to list and focus windows.","Для списка окон и переключения."),granted:model.trusted,request:model.requestAX)
-            permissionRow(L("Window management","Управление окнами"),detail:L("Uses Accessibility; individual apps may deny access.","Использует универсальный доступ; отдельные приложения могут ограничить управление."),granted:model.trusted,request:model.requestAX)
-            permissionRow(L("Screen recording (optional)","Запись экрана (необязательно)"),detail:model.screenAccessDetail,granted:model.screenGranted,request:model.requestScreen)
+            permissionRow(L("Accessibility","Универсальный доступ"),detail:L("General access for listing and focusing windows.","Общий доступ для списка окон и переключения."),kind:.accessibility,granted:model.trusted,request:model.requestAX,settings:model.openAXSettings)
+            permissionRow(L("Window management","Управление окнами"),detail:L("Shares Accessibility; individual apps may still deny access.","Использует тот же универсальный доступ; отдельные приложения могут ограничить управление."),kind:.accessibility,granted:model.trusted,request:model.requestAX,settings:model.openAXSettings)
+            permissionRow(L("Screen recording (optional)","Запись экрана (необязательно)"),detail:model.screenAccessDetail,kind:.screenCapture,granted:model.screenGranted,request:model.requestScreen,settings:model.openScreenSettings)
             Toggle(L("Show window thumbnails","Показывать миниатюры окон"),isOn:$model.captureEnabled)
             if model.switcherShortcut == .command {
-                permissionRow(L("Input Monitoring (optional)","Мониторинг ввода (необязательно)"),detail:L("Only for optional Command-Tab.","Только для необязательного ⌘Tab."),granted:model.inputGranted,request:model.requestInput)
+                permissionRow(L("Input Monitoring (optional)","Мониторинг ввода (необязательно)"),detail:L("Only for optional Command-Tab.","Только для необязательного ⌘Tab."),kind:.inputMonitoring,granted:model.inputGranted,request:model.requestInput,settings:model.openInputSettings)
             }
             Button(L("Refresh permissions","Проверить разрешения")){model.checkPermissions()}
         }
@@ -121,20 +121,29 @@ struct PreferencesSurface:View {
                 .foregroundStyle(.secondary)
         }
     }
-    private func permissionRow(_ title:String,detail:String,granted:Bool,request:@escaping()->Void)->some View {
-        HStack(spacing:10){
-            Image(systemName:granted ? "checkmark.circle.fill":"lock.shield")
-                .foregroundStyle(granted ? Color.green:Color.secondary)
-                .frame(width:18).accessibilityHidden(true)
-            VStack(alignment:.leading,spacing:3){
-                Text(title)
-                Text(detail).font(.caption).foregroundStyle(.secondary)
+    private func permissionRow(_ title:String,detail:String,kind:PrivacyPermission,granted:Bool,request:@escaping()->Void,settings:@escaping()->Void)->some View {
+        VStack(alignment:.leading,spacing:4){
+            HStack(alignment:.top,spacing:10){
+                Image(systemName:granted ? "checkmark.circle.fill":"lock.shield")
+                    .foregroundStyle(granted ? Color.green:Color.secondary)
+                    .frame(width:18).accessibilityHidden(true)
+                VStack(alignment:.leading,spacing:3){
+                    Text(title)
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                }.fixedSize(horizontal:false,vertical:true)
+                Spacer(minLength:6)
+                Text(granted ? L("Granted","Разрешено"):L("Not confirmed","Не подтверждено"))
+                    .font(.caption).foregroundStyle(granted ? Color.green:Color.secondary)
             }
-            Spacer(minLength:6)
-            Text(granted ? L("Granted","Разрешено"):L("Not granted","Нет доступа"))
-                .font(.caption).foregroundStyle(granted ? Color.green:Color.secondary)
-            Button(granted ? L("Settings","Настройки"):L("Request","Запросить"),action:request)
-                .accessibilityLabel((granted ? L("Open settings: ","Открыть настройки: "):L("Request: ","Запросить: "))+title)
+            HStack{
+                Spacer(minLength:0)
+                if model.canRequest(kind){
+                    Button(L("Request","Запросить"),action:request)
+                        .accessibilityLabel(L("Request: ","Запросить: ")+title)
+                }
+                Button(L("Settings","Настройки"),action:settings)
+                    .accessibilityLabel(L("Open settings: ","Открыть настройки: ")+title)
+            }
         }
     }
     @ViewBuilder private var switcherSection:some View{
@@ -145,7 +154,8 @@ struct PreferencesSurface:View {
             Toggle(L("Capture thumbnails while the switcher is visible","Создавать миниатюры при открытом переключателе"),isOn:$model.captureEnabled)
             Text(L("Thumbnails require optional screen recording permission.","Для миниатюр требуется отдельное разрешение записи экрана.")).font(.caption).foregroundStyle(.secondary)
             if model.captureEnabled && !model.screenGranted {
-                Button(L("Open screen recording settings","Открыть разрешение записи экрана")){model.requestScreen()}
+                if model.canRequest(.screenCapture){Button(L("Request screen recording","Запросить запись экрана")){model.requestScreen()}}
+                Button(L("Open screen recording settings","Открыть настройки записи экрана")){model.openScreenSettings()}
                 Text(model.screenAccessDetail).font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -189,7 +199,10 @@ struct PreferencesSurface:View {
                 }
                 Button{model.loadWindows()}label:{Image(systemName:"arrow.clockwise")}.disabled(model.loadingWindows)
             }
-            if !model.trusted{Button(L("Request Accessibility","Разрешить управление окнами")){model.requestAX()}}
+            if !model.trusted{
+                if model.canRequest(.accessibility){Button(L("Request Accessibility","Запросить управление окнами")){model.requestAX()}}
+                Button(L("Open Accessibility settings","Открыть настройки управления окнами")){model.openAXSettings()}
+            }
             LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:8),count:4),spacing:8){
                 ForEach(Placement.grid){p in
                     Button{model.move(p)}label:{
@@ -249,11 +262,17 @@ struct PreferencesSurface:View {
             Text(L("The launcher covers the selected screen’s menu bar while open. System Dock settings are unchanged.","Меню приложений закрывает строку меню выбранного экрана только на время открытия. Системные настройки Dock не меняются.")).font(.caption).foregroundStyle(.secondary)
             Picker(L("Sort by","Сортировать по"),selection:$model.launcherOrdering){
                 Text(L("Custom","Пользовательский")).tag(LauncherOrdering.custom)
-                Text(L("Alphabetical","Алфавитный")).tag(LauncherOrdering.alphabetical)
+                Text(L("Alphabetical","По алфавиту")).tag(LauncherOrdering.alphabetical)
+                Text(L("Most used","По использованию")).tag(LauncherOrdering.usage)
             }
-            Text(L("Favorites stay first. Custom order is preserved when switching modes.","Избранное всегда в начале. Пользовательский порядок сохраняется при смене режима.")).font(.caption).foregroundStyle(.secondary)
-            Toggle(L("Free placement","Свободное размещение"),isOn:$model.launcherFreePlacement).disabled(model.launcherOrdering != .custom)
-            Text(L("Move apps and folders into empty cells on the main grid. Use app settings to assign a folder.","Перемещайте приложения и папки в свободные ячейки главного меню. Назначение папки доступно в меню приложения.")).font(.caption).foregroundStyle(.secondary)
+            Text(L("Dragging activates Custom automatically. Usage counts only successful opens from AtlasPane and stays on this Mac.","Перетаскивание автоматически включает пользовательский порядок. Учитываются успешные запуски из AtlasPane, только на этом Mac.")).font(.caption).foregroundStyle(.secondary)
+            Picker(L("Folders","Папки"),selection:$model.launcherFolderPlacement){
+                Text(L("Mixed with apps","Вместе с приложениями")).tag(LauncherFolderPlacement.mixed)
+                Text(L("Folders first","Сначала папки")).tag(LauncherFolderPlacement.foldersFirst)
+            }
+            Toggle(L("Free placement","Свободное размещение"),isOn:$model.launcherFreePlacement)
+                .disabled(model.launcherOrdering != .custom || model.launcherFolderPlacement == .foldersFirst)
+            Text(L("Drop an app in the center of another icon to create or join a folder; drop at an edge to reorder. Free cells are available in mixed custom mode.","Перетащите приложение в центр значка, чтобы создать папку или добавить в неё. Перетащите к краю, чтобы изменить порядок. Свободные ячейки доступны в смешанном пользовательском режиме.")).font(.caption).foregroundStyle(.secondary)
             Toggle(L("Paged instead of scrolling","Постраничный просмотр вместо прокрутки"),isOn:$model.launcherPaged)
             Stepper(L("Columns","Столбцы")+": \(model.columns)",value:$model.columns,in:4...10)
             Stepper(L("Rows","Строки")+": \(model.launcherRows)",value:$model.launcherRows,in:3...8)

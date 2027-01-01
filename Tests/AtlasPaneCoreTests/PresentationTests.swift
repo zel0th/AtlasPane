@@ -75,8 +75,16 @@ final class PresentationTests:XCTestCase {
                 for folder in [nil,"Work","Other"] as [String?] {
                     for hidden in [false,true]{
                         for searchHidden in [false,true] {
-                            let entries=organizer.entries(apps,query:q,folder:q.isEmpty ? folder:nil,showHidden:hidden || (!q.isEmpty && searchHidden))
-                            let expected=LauncherItem.group(entries:entries,folderByID:organizer.folders,groupFolders:q.isEmpty && folder==nil)
+                            let source=hidden ? apps.filter{organizer.hidden.contains($0.id)}:apps
+                            var entries=organizer.entries(source,query:q,folder:q.isEmpty && !hidden ? folder:nil,showHidden:hidden || (!q.isEmpty && searchHidden))
+                            if folder != nil && q.isEmpty && !hidden {
+                                let rank=Dictionary(uniqueKeysWithValues:organizer.order.enumerated().map{($0.element,$0.offset)})
+                                entries=entries.enumerated().sorted{a,b in
+                                    let ra=rank[a.element.id] ?? Int.max,rb=rank[b.element.id] ?? Int.max
+                                    return ra==rb ? a.offset<b.offset:ra<rb
+                                }.map(\.element)
+                            }
+                            let expected=LauncherItem.group(entries:entries,folderByID:organizer.folders,groupFolders:q.isEmpty && folder==nil && !hidden)
                             for _ in 0..<2{
                                 XCTAssertEqual(cache.items(apps:apps,organizer:organizer,query:q,folder:folder,showHidden:hidden,searchHidden:searchHidden),expected)
                             }
@@ -130,7 +138,7 @@ final class PresentationTests:XCTestCase {
             cache.items(apps:apps,organizer:organizer,query:"",folder:nil,showHidden:false,searchHidden:true,customOrder:custom).map(\.id)
         }
         XCTAssertEqual(ids(true),["app:z","app:b","app:a"])
-        XCTAssertEqual(ids(false),["app:z","app:a","app:b"])
+        XCTAssertEqual(ids(false),["app:a","app:b","app:z"])
         XCTAssertEqual(ids(true),["app:z","app:b","app:a"])
         XCTAssertEqual(organizer.order,["b","a","z"])
     }
@@ -247,4 +255,97 @@ final class PresentationTests:XCTestCase {
         XCTAssertFalse(LauncherResumePolicy.remember.resets(lastClosed:now.addingTimeInterval(-3600),now:now))
         XCTAssertTrue(LauncherResumePolicy.remember.resets(lastClosed:now.addingTimeInterval(1),now:now))
     }
+    func testHiddenOnlyIncludesNoVisibleOrFolderTilesEvenInSearch(){
+        let a=AppEntry(path:"a",name:"Foo visible",bundleID:"a"),b=AppEntry(path:"b",name:"Foo hidden",bundleID:"b")
+        var org=Organizer();org.folders=["a":"Shared","b":"Shared"];org.hidden=["b"]
+        for query in ["","Foo"] {
+            let hidden=LauncherProjectionCache.project(apps:[a,b],organizer:org,query:query,folder:"Shared",
+                showHidden:true,searchHidden:true,ordering:.alphabetical)
+            XCTAssertEqual(hidden.map(\.id),["app:b"])
+        }
+        let ordinary=LauncherProjectionCache.project(apps:[a,b],organizer:org,query:"Foo",folder:nil,
+            showHidden:false,searchHidden:false,ordering:.alphabetical)
+        XCTAssertEqual(ordinary.map(\.id),["app:a"])
+    }
+    func testUsageAndAlphabeticalSortFolderNamesAndStableTies(){
+        let apps=[AppEntry(path:"a",name:"Zulu",bundleID:"a"),AppEntry(path:"b",name:"Beta",bundleID:"b"),
+                  AppEntry(path:"c",name:"Alpha",bundleID:"c"),AppEntry(path:"d",name:"Alpha",bundleID:"d")]
+        var org=Organizer();org.folders=["a":"Work","b":"Work"];org.rootOrder=["app:d","folder:Work","app:c"]
+        var cache=LauncherProjectionCache()
+        func ids(_ mode:LauncherOrdering,_ folders:LauncherFolderPlacement,_ usage:[String:Int]=[:])->[String]{
+            cache.items(apps:apps,organizer:org,query:"",folder:nil,showHidden:false,searchHidden:false,
+                        ordering:mode,folderPlacement:folders,usage:usage).map(\.id)
+        }
+        XCTAssertEqual(ids(.custom,.mixed),["app:d","folder:Work","app:c"])
+        XCTAssertEqual(ids(.alphabetical,.mixed),["app:c","app:d","folder:Work"])
+        XCTAssertEqual(ids(.usage,.mixed,["a":3,"b":4,"c":6,"d":6]),["folder:Work","app:c","app:d"])
+        cache.invalidate()
+        XCTAssertEqual(ids(.usage,.mixed,["c":10,"d":1]),["app:c","app:d","folder:Work"])
+        XCTAssertEqual(ids(.alphabetical,.foldersFirst),["folder:Work","app:c","app:d"])
+        XCTAssertEqual(ids(.custom,.foldersFirst),["folder:Work","app:d","app:c"])
+        XCTAssertEqual(ids(.custom,.mixed),["app:d","folder:Work","app:c"])
+    }
+    func testRootDropCreatesJoinsAndReordersWithStableTileOrder() throws {
+        let apps=(0..<4).map{AppEntry(path:"a\($0)",name:"App \($0)",bundleID:"b\($0)")}
+        var org=Organizer();org.rootOrder=["app:hidden","app:a3","app:a0","app:a1","app:a2"]
+        org.folders["hidden"]="new folder" // ensure a case-insensitive name collision
+        func project(_ o:Organizer)->[LauncherItem]{
+            LauncherProjectionCache.project(apps:apps,organizer:o,query:"",folder:nil,showHidden:false,searchHidden:false,ordering:.custom)
+        }
+        let created=try XCTUnwrap(LauncherLayoutEdit.drop(source:"app:a0",target:"app:a1",zone:.center,items:project(org),organizer:org,inFolder:false,
+            folderPlacement:.mixed,newFolderName:"New Folder",slots:["app:a0":2,"app:a1":8,"app:a2":11,"app:a3":1]))
+        XCTAssertEqual(created.folders["a0"],"New Folder 2")
+        XCTAssertEqual(created.folders["a1"],"New Folder 2")
+        XCTAssertEqual(project(created).map(\.id),["app:a3","folder:New Folder 2","app:a2"])
+        XCTAssertEqual(created.freeSlots,["folder:New Folder 2":8,"app:a2":11,"app:a3":1])
+        let joined=try XCTUnwrap(LauncherLayoutEdit.drop(source:"app:a2",target:"folder:New Folder 2",zone:.center,items:project(created),organizer:created,inFolder:false,
+            folderPlacement:.mixed,newFolderName:"New Folder"))
+        XCTAssertEqual(project(joined).first(where:{$0.folder=="New Folder 2"})?.members.count,3)
+        let moved=try XCTUnwrap(LauncherLayoutEdit.drop(source:"folder:New Folder 2",target:"app:a3",zone:.before,items:project(joined),organizer:joined,inFolder:false,
+            folderPlacement:.mixed,newFolderName:"New Folder"))
+        XCTAssertEqual(project(moved).map(\.id),["folder:New Folder 2","app:a3"])
+        XCTAssertTrue(moved.rootOrder?.contains("app:hidden") == true)
+        XCTAssertTrue(moved.validForImport)
+        XCTAssertEqual(try JSONDecoder().decode(Organizer.self,from:JSONEncoder().encode(moved)),moved)
+        XCTAssertNil(LauncherLayoutEdit.drop(source:"missing",target:"app:a3",zone:.center,items:project(moved),organizer:moved,inFolder:false,folderPlacement:.mixed,newFolderName:"New Folder"))
+    }
+    func testFolderInteriorNeverCreatesNestedFolderAndOrdersFavorite(){
+        let a=AppEntry(path:"a",name:"Alpha",bundleID:"a"),b=AppEntry(path:"b",name:"Beta",bundleID:"b")
+        var org=Organizer();org.folders=["a":"Work","b":"Work"];org.favorites=["b"]
+        let items=LauncherProjectionCache.project(apps:[a,b],organizer:org,query:"",folder:"Work",showHidden:false,searchHidden:false,ordering:.custom)
+        XCTAssertEqual(items.map(\.id),["app:b","app:a"])
+        let result=LauncherLayoutEdit.drop(source:"app:a",target:"app:b",zone:.center,items:items,organizer:org,inFolder:true,folderPlacement:.mixed,newFolderName:"New")
+        XCTAssertEqual(result?.folders,org.folders)
+        let reordered=LauncherProjectionCache.project(apps:[a,b],organizer:result ?? org,query:"",folder:"Work",showHidden:false,searchHidden:false,ordering:.custom)
+        XCTAssertEqual(reordered.map(\.id),["app:a","app:b"])
+    }
+    func testDropZonesRejectExternalCoordinatesAndDistinguishEdges(){
+        let size=CGSize(width:120,height:100)
+        XCTAssertEqual(LauncherDropZone.at(location:CGPoint(x:60,y:50),size:size),.center)
+        XCTAssertEqual(LauncherDropZone.at(location:CGPoint(x:5,y:50),size:size),.before)
+        XCTAssertEqual(LauncherDropZone.at(location:CGPoint(x:113,y:50),size:size),.after)
+        XCTAssertNil(LauncherDropZone.at(location:CGPoint(x:-1,y:50),size:size))
+        XCTAssertNil(LauncherDropZone.at(location:CGPoint(x:60,y:CGFloat.infinity),size:size))
+    }
+    func testUsageCounterBoundedAndLocalPreferencesRoundTrip() throws{
+        let old=["a":999_999]
+        XCTAssertNil(LauncherUsageCounter.record("invalid",counts:old,valid:["a"]))
+        let counted=try XCTUnwrap(LauncherUsageCounter.record("a",counts:old,valid:["a"]))
+        XCTAssertEqual(counted,["a":1_000_000])
+        XCTAssertNil(LauncherUsageCounter.record("a",counts:counted,valid:["a"]))
+        let counts=Dictionary(uniqueKeysWithValues:(0..<1200).map{("app-"+String($0),1)})
+        let added=try XCTUnwrap(LauncherUsageCounter.record("new",counts:counts,valid:["new"]))
+        XCTAssertEqual(added,["new":1])
+        let suite="AtlasPane.QA.LauncherPreferences."+UUID().uuidString
+        let store=try XCTUnwrap(UserDefaults(suiteName:suite))
+        defer{store.removePersistentDomain(forName:suite)}
+        store.set(LauncherOrdering.usage.rawValue,forKey:"launcherOrdering")
+        store.set(LauncherFolderPlacement.foldersFirst.rawValue,forKey:"launcherFolderPlacement")
+        store.set(added,forKey:"launcherUsage")
+        let reopened=try XCTUnwrap(UserDefaults(suiteName:suite))
+        XCTAssertEqual(LauncherOrdering(rawValue:reopened.string(forKey:"launcherOrdering") ?? ""),.usage)
+        XCTAssertEqual(LauncherFolderPlacement(rawValue:reopened.string(forKey:"launcherFolderPlacement") ?? ""),.foldersFirst)
+        XCTAssertEqual(reopened.dictionary(forKey:"launcherUsage") as? [String:Int],added)
+    }
+
 }

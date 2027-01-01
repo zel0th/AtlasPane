@@ -56,11 +56,15 @@ extension Placement {
     @Published var layouts:[SavedLayout]=[]{didSet{persist(layouts,key:"layouts")}}
     @Published var query=""
     @Published var selectedFolder:String?=nil
-    @Published var showHidden=false
+    @Published private(set) var showHidden=false
+    // Hidden browsing is transient and always uses the same fullscreen surface.
+    var launcherIsFullscreen:Bool{launcherFullscreen || showHidden}
+    var launcherHiddenChanged:(()->Void)?
     @Published var trusted=false
     @Published var screenGranted=false
     @Published var inputGranted=false
     @Published var commandTabReady=false
+    @Published private(set) var permissionRequests=PermissionRequestGate()
     @Published var loadingWindows=false
     @Published var loadingApps=false
     @Published var message=""
@@ -75,7 +79,7 @@ extension Placement {
     @Published var captureEnabled=true{didSet{saveSettings();syncCapture()}}
     @Published var dragEnabled=false{didSet{saveSettings();if !fixture{drag.configure(enabled:dragEnabled)}}}
     @Published var keysEnabled=true{didSet{saveSettings();settingsChanged?()}}
-    @Published var switcherShortcut:SwitcherShortcut = .option{didSet{saveSettings();settingsChanged?()}}
+    @Published var switcherShortcut:SwitcherShortcut = .option{didSet{saveSettings();if !refreshPermissions(){settingsChanged?()}}}
     @Published var holdToSwitch=true{didSet{saveSettings()}}
     @Published var gap:Double=8{didSet{saveSettings();drag.gap=gap}}
     @Published var switcherStyle:SwitcherStyle = .thumbnails{didSet{saveSettings();syncCapture()}}
@@ -84,7 +88,9 @@ extension Placement {
     // covers the notch area while launcher controls stay within safe bounds.
     @Published var launcherTopInset:CGFloat=0
     @Published var launcherFreePlacement=false{didSet{saveSettings();freeGridCache=nil}}
-    @Published var launcherOrdering:LauncherOrdering = .custom{didSet{saveSettings()}}
+    @Published var launcherOrdering:LauncherOrdering = .custom{didSet{saveSettings();freeGridCache=nil}}
+    @Published var launcherFolderPlacement:LauncherFolderPlacement = .mixed{didSet{saveSettings();freeGridCache=nil}}
+    private var launcherUsage:[String:Int]=[:]
     @Published var launcherDisplayArea:LauncherDisplayArea = .workArea{didSet{saveSettings()}}
     @Published var launcherPaged=false{didSet{saveSettings()}}
     @Published var launcherResumePolicy:LauncherResumePolicy = .afterFiveMinutes{didSet{saveSettings()}}
@@ -132,6 +138,8 @@ extension Placement {
     @Published var customH:Double=0.8
     var navigate:((Page)->Void)?
     var settingsChanged:(()->Void)?
+    // One bounded, event-triggered recheck after explicit permission actions.
+    var permissionRefreshRequested:(()->Void)?
     var dismiss:(()->Void)?
     var dismissAfterActivation:(()->Void)?
     var windowReady:(()->Void)?
@@ -149,7 +157,7 @@ extension Placement {
     private var catalogRevision=0
     private var wallpaperRevision=0
     private var observer:NSObjectProtocol?
-    private var axPrompted=false,screenPrompted=false,inputPrompted=false
+    private var permissionMessageKind:PrivacyPermission?
     init(fixture:Bool=false){
         self.fixture=fixture
         self.engine=WindowEngine(observeWorkspace:!fixture)
@@ -193,6 +201,10 @@ extension Placement {
         launcherFullscreen=store.object(forKey:"launcherFullscreen") as? Bool ?? true
         launcherFreePlacement=store.bool(forKey:"launcherFreePlacement")
         launcherOrdering=LauncherOrdering(rawValue:store.string(forKey:"launcherOrdering") ?? "") ?? .custom
+        launcherFolderPlacement=LauncherFolderPlacement(rawValue:store.string(forKey:"launcherFolderPlacement") ?? "") ?? .mixed
+        if let counts=store.dictionary(forKey:"launcherUsage") as? [String:Int],counts.count<=1200 {
+            launcherUsage=counts.filter{!$0.key.isEmpty && $0.key.utf8.count<=4096 && (0...1_000_000).contains($0.value)}
+        }
         launcherDisplayArea=LauncherDisplayArea(rawValue:store.string(forKey:"launcherDisplayArea") ?? "") ?? .workArea
         launcherPaged=store.bool(forKey:"launcherPaged")
         launcherResumePolicy=LauncherResumePolicy.load(from:store)
@@ -213,8 +225,8 @@ extension Placement {
         showHiddenWindows=store.object(forKey:"showHiddenWindows") as? Bool ?? showMinimized
         showFullscreenWindows=store.object(forKey:"showFullscreenWindows") as? Bool ?? true
         switcherOrder=SwitcherOrder(rawValue:store.string(forKey:"switcherOrder") ?? "") ?? .recent
+        drag.gap=gap
         refreshPermissions()
-        drag.gap=gap; drag.configure(enabled:dragEnabled)
         observer=NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didLaunchApplicationNotification,object:nil,queue:.main){[weak self] _ in
             Task{@MainActor [weak self] in self?.lastCatalog = .distantPast}
         }
@@ -230,6 +242,7 @@ extension Placement {
         store.set(launcherFullscreen,forKey:"launcherFullscreen");store.set(launcherPaged,forKey:"launcherPaged")
         store.set(launcherFreePlacement,forKey:"launcherFreePlacement")
         store.set(launcherOrdering.rawValue,forKey:"launcherOrdering");store.set(launcherDisplayArea.rawValue,forKey:"launcherDisplayArea")
+        store.set(launcherFolderPlacement.rawValue,forKey:"launcherFolderPlacement")
         launcherResumePolicy.save(to:store)
         store.set(launcherRows,forKey:"launcherRows");store.set(launcherHideNames,forKey:"launcherHideNames")
         store.set(launcherBackdrop.rawValue,forKey:"launcherBackdrop");store.set(launcherBlur,forKey:"launcherBlur")
@@ -238,21 +251,39 @@ extension Placement {
         store.set(excluded,forKey:"excluded");store.set(compact,forKey:"compact");store.set(showMinimized,forKey:"showMinimized")
         store.set(showHiddenWindows,forKey:"showHiddenWindows");store.set(showFullscreenWindows,forKey:"showFullscreenWindows");store.set(switcherOrder.rawValue,forKey:"switcherOrder")
     }
-    // Pure preflight, event-driven. Do not constantly publish identical
-    // state, poll TCC, prompt on activation, or recreate idle monitors.
+    // Read the live process preflights, never persisted permission flags.
+    // Event-driven, and return true only if keyboard registration was refreshed;
+    // a screen-only change must not recreate unrelated global monitors.
     @discardableResult func refreshPermissions()->Bool {
         guard !fixture else{return false}
         let ax=WindowEngine.trusted, screen=CGPreflightScreenCaptureAccess()
         let input=switcherShortcut == .command ? CGPreflightListenEventAccess():false
+        return applyPermissionPreflights(ax:ax,screen:screen,input:input)
+    }
+    @discardableResult private func applyPermissionPreflights(ax:Bool,screen:Bool,input:Bool)->Bool {
         let changed=ax != trusted || input != inputGranted
-        if ax != trusted {trusted=ax;drag.configure(enabled:dragEnabled)}
-        if screen != screenGranted {
+        let screenChanged=screen != screenGranted
+        // Refresh an earlier permission message only while it is still the
+        // message on screen; do not overwrite unrelated errors or user actions.
+        let priorKind=(changed || screenChanged) ? permissionMessageKind:nil
+        let priorDetail=priorKind.map{permissionDetail($0)}
+        if ax != trusted {
+            trusted=ax
+            if !fixture{drag.configure(enabled:dragEnabled)}
+        }
+        if screenChanged {
             screenGranted=screen
-            if !screen{capture.stop();thumbnails.removeAll()}
-            else if visible,page == .windows {syncCapture()}
+            if !fixture {
+                if !screen{capture.stop();thumbnails.removeAll()}
+                else if visible,page == .windows{syncCapture()}
+            }
         }
         if input != inputGranted{inputGranted=input}
         if changed{settingsChanged?()}
+        if let priorKind,let priorDetail,message==priorDetail{
+            let updated=permissionDetail(priorKind)
+            if updated != message{message=updated}
+        }
         return changed
     }
     func checkPermissions(){
@@ -274,45 +305,111 @@ extension Placement {
         }
         message=L("Open System Settings → Privacy & Security → "+pane+".","Откройте Системные настройки → Конфиденциальность и безопасность → "+pane+".")
     }
-    var missingWindowAccessMessage:String {
-        L("Window control needs Accessibility. Open settings, add AtlasPane if missing, and allow only the apps you want to control.","Для управления окнами нужен Универсальный доступ. Откройте системные настройки, добавьте AtlasPane при необходимости и разрешите управление только нужными приложениями.")
+    private var axPrivacyPane:String {
+        ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+            ? L("System & App Protection Override / Accessibility","Защита системы и приложений / Универсальный доступ")
+            : L("Accessibility","Универсальный доступ")
     }
-    func requestAX(){
-        guard !fixture else{return}
-        refreshPermissions()
-        if !trusted,!axPrompted {axPrompted=true;WindowEngine.requestAccessibility()}
-        refreshPermissions()
-        message=trusted ? L("Accessibility verified. Individual apps may still deny access.","Универсальный доступ подтверждён. Отдельные приложения могут запрещать управление.") : missingWindowAccessMessage
-        openPrivacy("Privacy_Accessibility",L("Accessibility","Универсальный доступ"))
+    var missingWindowAccessMessage:String {
+        L("Global Accessibility for this process is not confirmed. Open Privacy & Security ("+axPrivacyPane+"), check the current AtlasPane app, and allow only the access you need. Per-app access may not enable all window features.","Общий универсальный доступ для текущего процесса не подтверждён. Проверьте текущий AtlasPane в разделе «Конфиденциальность и безопасность» ("+axPrivacyPane+"). Разрешайте только необходимый доступ: доступ к отдельным приложениям может не включать все функции окон.")
     }
     var screenAccessDetail:String {
         screenGranted ? L("Current AtlasPane process is authorized; images are only temporary previews.","Текущий процесс AtlasPane авторизован; изображения только для временных миниатюр.") :
-        L("If already allowed in System Settings, quit AtlasPane completely and reopen it. Updates may require allowing the current app again.","Если доступ уже разрешён, полностью выйди из AtlasPane и запусти снова. После обновления может понадобиться разрешить текущую версию.")
+        L("Access isn't confirmed for this process. If already allowed, verify the current installed app in System Settings and relaunch AtlasPane if requested. Updates may require allowing the current version again.","Доступ для текущего процесса не подтверждён. Если он уже разрешён, проверьте текущую установленную программу в Системных настройках и перезапустите AtlasPane, если потребуется. После обновления может понадобиться разрешить текущую версию.")
     }
+    private func permissionGranted(_ kind:PrivacyPermission)->Bool {
+        switch kind {
+        case .accessibility:return trusted
+        case .screenCapture:return screenGranted
+        case .inputMonitoring:return inputGranted
+        }
+    }
+    func canRequest(_ kind:PrivacyPermission)->Bool {
+        permissionRequests.canRequest(kind,granted:permissionGranted(kind))
+    }
+    private func permissionDetail(_ kind:PrivacyPermission)->String {
+        switch kind {
+        case .accessibility:return trusted ? L("Accessibility verified. Individual apps may still deny access.","Универсальный доступ подтверждён. Отдельные приложения могут запрещать управление.") : missingWindowAccessMessage
+        case .screenCapture:return screenAccessDetail
+        case .inputMonitoring:return inputGranted
+            ? L("Input Monitoring verified for this process.","Мониторинг ввода подтверждён для текущего процесса.")
+            : L("Input Monitoring is optional for Command-Tab. Check the current installed app in Privacy & Security if already allowed.","Мониторинг ввода нужен только для необязательного ⌘Tab. Если доступ уже разрешён, проверьте текущую установленную программу в разделе «Конфиденциальность и безопасность».")
+        }
+    }
+    private func routePermissionAction(_ kind:PrivacyPermission,_ intent:PermissionIntent)->PermissionRoute {
+        var gate=permissionRequests
+        let route=gate.route(kind,intent:intent,granted:permissionGranted(kind))
+        if gate != permissionRequests{permissionRequests=gate}
+        return route
+    }
+    private func showPermissionDetail(_ kind:PrivacyPermission){
+        permissionMessageKind=kind
+        message=permissionDetail(kind)
+    }
+    private func performPermissionAction(_ kind:PrivacyPermission,_ intent:PermissionIntent){
+        guard !fixture,kind != .inputMonitoring || switcherShortcut == .command else{return}
+        refreshPermissions()
+        switch routePermissionAction(kind,intent) {
+        case .nativeRequest:
+            // System dialogs can complete asynchronously. This branch never
+            // also launches Settings, even if the immediate check is false.
+            switch kind {
+            case .accessibility:WindowEngine.requestAccessibility()
+            case .screenCapture:
+                if !captureEnabled{captureEnabled=true}
+                _ = CGRequestScreenCaptureAccess()
+            case .inputMonitoring:_ = CGRequestListenEventAccess()
+            }
+            refreshPermissions()
+            showPermissionDetail(kind)
+            permissionRefreshRequested?()
+        case .settings:
+            // No prompt API or change to thumbnail preferences in this branch.
+            showPermissionDetail(kind)
+            switch kind {
+            case .accessibility:openPrivacy("Privacy_Accessibility",axPrivacyPane)
+            case .screenCapture:openPrivacy("Privacy_ScreenCapture",L("Screen & System Audio Recording","Запись экрана и системного звука"))
+            case .inputMonitoring:openPrivacy("Privacy_ListenEvent",L("Input Monitoring","Мониторинг ввода"))
+            }
+            permissionRefreshRequested?()
+        case .none:
+            showPermissionDetail(kind)
+        }
+    }
+    // Disposable native fixture only: exercise the exact model status reducer
+    // and request routing used by the real UI. No system probes/prompts/settings.
+    func verifyFixturePermissionState()->Bool {
+        guard fixture else{return false}
+        let saved=(trusted,screenGranted,inputGranted,permissionRequests)
+        defer{trusted=saved.0;screenGranted=saved.1;inputGranted=saved.2;permissionRequests=saved.3}
+        permissionRequests=PermissionRequestGate()
+        applyPermissionPreflights(ax:false,screen:false,input:false)
+        guard PrivacyPermission.allCases.allSatisfy({canRequest($0)}) else{return false}
+        applyPermissionPreflights(ax:true,screen:true,input:true)
+        guard trusted,screenGranted,inputGranted,
+              PrivacyPermission.allCases.allSatisfy({!canRequest($0)}),
+              routePermissionAction(.accessibility,.request) == .none,
+              routePermissionAction(.accessibility,.settings) == .settings else{return false}
+        applyPermissionPreflights(ax:false,screen:false,input:false)
+        guard !trusted,!screenGranted,!inputGranted,
+              routePermissionAction(.accessibility,.request) == .nativeRequest,
+              routePermissionAction(.accessibility,.request) == .none,
+              routePermissionAction(.accessibility,.settings) == .settings,
+              !canRequest(.accessibility),canRequest(.screenCapture),canRequest(.inputMonitoring) else{return false}
+        return true
+    }
+    func requestAX(){performPermissionAction(.accessibility,.request)}
+    func requestScreen(){performPermissionAction(.screenCapture,.request)}
+    func requestInput(){performPermissionAction(.inputMonitoring,.request)}
+    func openAXSettings(){performPermissionAction(.accessibility,.settings)}
+    func openScreenSettings(){performPermissionAction(.screenCapture,.settings)}
+    func openInputSettings(){performPermissionAction(.inputMonitoring,.settings)}
     func enablePreviews(){
         guard !fixture else{return}
         if switcherStyle != .thumbnails{switcherStyle = .thumbnails}
         if !captureEnabled{captureEnabled=true}
-        if !screenGranted{requestScreen()}
-    }
-    func requestScreen(){
-        guard !fixture else{return}
-        refreshPermissions()
-        if !screenGranted {
-            if !captureEnabled{captureEnabled=true}
-            if !screenPrompted{screenPrompted=true;_ = CGRequestScreenCaptureAccess()}
-            refreshPermissions()
-        }
-        message=screenAccessDetail
-        openPrivacy("Privacy_ScreenCapture",L("Screen & System Audio Recording","Запись экрана и системного звука"))
-    }
-    func requestInput(){
-        guard !fixture,switcherShortcut == .command else{return}
-        refreshPermissions()
-        if !inputGranted,!inputPrompted {inputPrompted=true;_ = CGRequestListenEventAccess()}
-        refreshPermissions()
-        message=L("Input Monitoring may be needed for optional Command-Tab.","Для необязательного ⌘Tab может понадобиться Мониторинг ввода.")
-        openPrivacy("Privacy_ListenEvent",L("Input Monitoring","Мониторинг ввода"))
+        if !screenGranted,canRequest(.screenCapture){requestScreen()}
+        else if !screenGranted{message=screenAccessDetail}
     }
     func refreshLoginItem(){
         guard !fixture else{return}
@@ -344,14 +441,30 @@ extension Placement {
             return cmp == .orderedSame ? a.offset<b.offset:cmp == .orderedAscending
         }.map(\.element)
     }
-    var appEntries:[AppEntry]{organizer.entries(apps,query:query,folder:selectedFolder,showHidden:showHidden)}
+    var appEntries:[AppEntry]{
+        let source=showHidden ? apps.filter{organizer.hidden.contains($0.id)}:apps
+        return organizer.entries(source,query:query,folder:showHidden ? nil:selectedFolder,showHidden:showHidden)
+    }
     var launchItems:[LauncherItem] {
         guard visible,page == .launcher else{
-            return LauncherProjectionCache.project(apps:apps,organizer:organizer,query:query,folder:selectedFolder,showHidden:showHidden,searchHidden:launcherSearchHidden,customOrder:launcherOrdering == .custom)
+            return LauncherProjectionCache.project(apps:apps,organizer:organizer,query:query,folder:selectedFolder,showHidden:showHidden,searchHidden:launcherSearchHidden,
+                ordering:launcherOrdering,folderPlacement:launcherFolderPlacement,usage:launcherUsage)
         }
-        return launcherProjection.items(apps:apps,organizer:organizer,query:query,folder:selectedFolder,showHidden:showHidden,searchHidden:launcherSearchHidden,customOrder:launcherOrdering == .custom)
+        return launcherProjection.items(apps:apps,organizer:organizer,query:query,folder:selectedFolder,showHidden:showHidden,searchHidden:launcherSearchHidden,
+            ordering:launcherOrdering,folderPlacement:launcherFolderPlacement,usage:launcherUsage)
     }
-    var freePlacementActive:Bool{launcherFreePlacement && launcherOrdering == .custom && selectedFolder==nil && query.isEmpty}
+    var launcherCanEdit:Bool{visible && page == .launcher && !showHidden && query.isEmpty}
+    func setHiddenLauncher(_ hidden:Bool){
+        guard showHidden != hidden,visible,page == .launcher else{return}
+        let wasFullscreen=launcherIsFullscreen
+        selectedFolder=nil;query="";resetLauncherPosition()
+        showHidden=hidden;freeGridCache=nil
+        if launcherIsFullscreen != wasFullscreen{launcherHiddenChanged?()}
+    }
+    var freePlacementActive:Bool{
+        launcherFreePlacement && launcherOrdering == .custom && launcherFolderPlacement == .mixed &&
+        !showHidden && selectedFolder==nil && query.isEmpty
+    }
     var freeGridCells:[LauncherGridCell]{
         guard freePlacementActive else{return []}
         let padding=min(10,max(4,columns))*(launcherPaged ? min(8,max(3,launcherRows)):1)
@@ -360,14 +473,46 @@ extension Placement {
         if visible && page == .launcher{freeGridCache=(padding,showHidden,cells)}
         return cells
     }
-    func moveFreeItem(_ id:String,to index:Int){
-        guard visible,page == .launcher,freePlacementActive,
-              let slots=LauncherFreeGrid.move(id,to:index,cells:freeGridCells) else{return}
-        organizer.freeSlots=slots
+    @discardableResult func moveFreeItem(_ id:String,to index:Int)->Bool{
+        guard launcherCanEdit,freePlacementActive,
+              let slots=LauncherFreeGrid.move(id,to:index,cells:freeGridCells) else{return false}
+        // Update the dense fallback as well, so turning off free placement
+        // does not undo the manual arrangement. Preserve unshown root IDs.
+        var next=organizer,seen=Set<String>()
+        let ordered=slots.sorted{$0.value<$1.value}.map(\.key)
+        next.rootOrder=Array((ordered+(next.rootOrder ?? [])).filter{seen.insert($0).inserted}.prefix(1200))
+        next.freeSlots=slots
+        organizer=next
+        return true
+    }
+    @discardableResult func dropLauncherItem(_ source:String,on target:String,zone:LauncherDropZone,freeIndex:Int?=nil)->Bool{
+        guard launcherCanEdit,source != target else{return false}
+        let items=launchItems
+        guard let a=items.first(where:{$0.id==source}),let b=items.first(where:{$0.id==target}) else{return false}
+        let creatingOrJoining=selectedFolder==nil && zone == .center && a.app != nil && (b.app != nil || b.folder != nil)
+        if freePlacementActive,!creatingOrJoining,let freeIndex{return moveFreeItem(source,to:freeIndex)}
+        var slots:[String:Int]?
+        if freePlacementActive{
+            slots=Dictionary(uniqueKeysWithValues:freeGridCells.compactMap{cell in cell.item.map{($0.id,cell.index)}})
+        }
+        guard var next=LauncherLayoutEdit.drop(source:source,target:target,zone:zone,items:items,organizer:organizer,
+                inFolder:selectedFolder != nil,folderPlacement:launcherFolderPlacement,
+                newFolderName:L("New Folder","Новая папка"),slots:slots) else{return false}
+        // Dragging from an automatic mode adopts its displayed order rather
+        // than unexpectedly jumping back to an older sparse layout.
+        if launcherOrdering != .custom,launcherFreePlacement,launcherFolderPlacement == .mixed,selectedFolder==nil{
+            let ordered=LauncherProjectionCache.project(apps:apps,organizer:next,query:"",folder:nil,
+                showHidden:false,searchHidden:false,ordering:.custom)
+            next.freeSlots=Dictionary(uniqueKeysWithValues:ordered.prefix(LauncherFreeGrid.maxSlots).enumerated().map{($0.element.id,$0.offset)})
+        }
+        organizer=next
+        if launcherOrdering != .custom{launcherOrdering = .custom}
+        return true
     }
     var folderNames:[String]{Array(Set(organizer.folders.values)).sorted()}
     func show(_ p:Page,hotkey:Bool=false,reverse:Bool=false){
         if p != .launcher && page == .launcher {
+            if showHidden{showHidden=false;selectedFolder=nil;resetLauncherPosition()}
             launcherProjection.invalidate();freeGridCache=nil
             if visible {launcherLastClosed=Date()}
             wallpaperRevision+=1;wallpaper=nil
@@ -413,6 +558,7 @@ extension Placement {
     func closePanel(){
         launcherProjection.invalidate();freeGridCache=nil
         if visible && page == .launcher {launcherLastClosed=Date()}
+        if showHidden{showHidden=false;selectedFolder=nil;resetLauncherPosition()}
         visible=false;generation+=1;capture.stop();wallpaperRevision+=1;wallpaper=nil
         if !fixture{thumbnails.removeAll();windows.removeAll();selected=nil;icons.clear()}
         query="";pendingSteps=0
@@ -625,17 +771,17 @@ extension Placement {
         let config=NSWorkspace.OpenConfiguration();config.activates=true
         NSWorkspace.shared.openApplication(at:URL(fileURLWithPath:app.path),configuration:config){[weak self] _,error in
             Task{@MainActor [weak self] in
-                if let error{self?.message=error.localizedDescription}else{self?.dismissAfterActivation?()}
+                if let error{self?.message=error.localizedDescription}else{self?.recordLauncherUse(app);self?.dismissAfterActivation?()}
             }
         }
     }
+    private func recordLauncherUse(_ app:AppEntry){
+        guard let counts=LauncherUsageCounter.record(app.id,counts:launcherUsage,valid:Set(apps.map(\.id))) else{return}
+        launcherUsage=counts;launcherProjection.invalidate()
+        if !fixture{store.set(counts,forKey:"launcherUsage")}
+    }
     func moveApp(_ source:String,before target:String){
-        guard launcherOrdering == .custom else{return}
-        guard apps.contains(where:{$0.id==source}),apps.contains(where:{$0.id==target}) else{return}
-        if organizer.order.isEmpty{
-            organizer.order=organizer.entries(apps,query:"",folder:nil,showHidden:true).map(\.id)
-        }
-        organizer.move(source,before:target,valid:Set(apps.map(\.id)))
+        _=dropLauncherItem("app:"+source,on:"app:"+target,zone:.before)
     }
     func favorite(_ app:AppEntry){if organizer.favorites.contains(app.id){organizer.favorites.remove(app.id)}else{organizer.favorites.insert(app.id)}}
     func hideApp(_ app:AppEntry){if organizer.hidden.contains(app.id){organizer.hidden.remove(app.id)}else{organizer.hidden.insert(app.id)}}

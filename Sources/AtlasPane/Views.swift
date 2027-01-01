@@ -92,8 +92,11 @@ struct Dashboard:View {
             Label(L("Allow window management","Разрешите управление окнами"),systemImage:"lock.shield").font(.headline)
             Text(L("AtlasPane uses macOS Accessibility to list, focus and resize other apps' windows. The app launcher works without this permission.","AtlasPane использует Универсальный доступ macOS для списка окон, фокуса и изменения размеров. Лаунчер работает без этого разрешения."))
                 .foregroundStyle(.secondary)
-            HStack{Button(L("Request access","Запросить доступ")){model.requestAX()}.buttonStyle(.borderedProminent)
-                Button(L("Check access","Проверить доступ")){model.refreshPermissions();model.loadWindows()}.buttonStyle(.bordered)}
+            HStack{
+                if model.canRequest(.accessibility){Button(L("Request access","Запросить доступ")){model.requestAX()}.buttonStyle(.borderedProminent)}
+                Button(L("Settings","Настройки")){model.openAXSettings()}.buttonStyle(.bordered)
+                Button(L("Check access","Проверить доступ")){model.checkPermissions()}.buttonStyle(.bordered)
+            }
         }.frame(maxWidth:440,alignment:.leading).padding(24).background(.thinMaterial,in:RoundedRectangle(cornerRadius:18))
     }
     private var windowPage:some View {
@@ -117,7 +120,10 @@ struct Dashboard:View {
                     Text(L("Open windows","Открытые окна")).font(.headline)
                     Text("\(model.filtered.count)").font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    if model.captureEnabled && !model.screenGranted{Button(L("Allow thumbnails","Разрешить миниатюры")){model.requestScreen();model.syncCapture()}}
+                    if model.captureEnabled && !model.screenGranted{
+                        if model.canRequest(.screenCapture){Button(L("Allow thumbnails","Разрешить миниатюры")){model.requestScreen()}}
+                        Button(L("Settings","Настройки")){model.openScreenSettings()}
+                    }
                 }
                 ScrollViewReader{proxy in
                     ScrollView{
@@ -243,7 +249,7 @@ struct Dashboard:View {
                 SearchBox(text:$model.query,placeholder:L("Find installed apps","Найти приложения")).frame(maxWidth:400)
                 Spacer()
                 Button{model.loadApps(force:true)}label:{Image(systemName:"arrow.clockwise")}.disabled(model.loadingApps)
-                Toggle(L("Show hidden","Показать скрытые"),isOn:$model.showHidden).toggleStyle(.switch)
+                Button(model.showHidden ? L("Back to applications","К списку приложений"):L("Show hidden","Показать скрытые")){model.setHiddenLauncher(!model.showHidden)}
             }
             ScrollView(.horizontal,showsIndicators:false){
                 HStack(spacing:8){
@@ -318,9 +324,19 @@ struct Dashboard:View {
                 Text(L("Preferences","Настройки")).font(.title2.weight(.semibold))
                 GroupBox(L("Permissions","Разрешения")){
                     VStack(alignment:.leading,spacing:9){
-                        HStack{Label(L("Accessibility — window control","Универсальный доступ — управление окнами"),systemImage:model.trusted ? "checkmark.seal.fill":"lock.shield");Spacer();Button(L("Request","Запросить")){model.requestAX()}}
+                        HStack{
+                            Label(L("Accessibility — window control","Универсальный доступ — управление окнами"),systemImage:model.trusted ? "checkmark.seal.fill":"lock.shield").foregroundStyle(model.trusted ? Color.green:Color.primary)
+                            Spacer()
+                            if model.canRequest(.accessibility){Button(L("Request","Запросить")){model.requestAX()}}
+                            Button(L("Settings","Настройки")){model.openAXSettings()}
+                        }
                         Toggle(L("Capture window thumbnails only while panel is visible","Миниатюры только при открытой панели"),isOn:$model.captureEnabled)
-                        HStack{Label(L("Screen Recording — optional","Запись экрана — необязательно"),systemImage:model.screenGranted ? "checkmark.seal.fill":"lock.shield");Spacer();Button(L("Request","Запросить")){model.requestScreen()}}
+                        HStack{
+                            Label(L("Screen Recording — optional","Запись экрана — необязательно"),systemImage:model.screenGranted ? "checkmark.seal.fill":"lock.shield").foregroundStyle(model.screenGranted ? Color.green:Color.primary)
+                            Spacer()
+                            if model.canRequest(.screenCapture){Button(L("Request","Запросить")){model.requestScreen()}}
+                            Button(L("Settings","Настройки")){model.openScreenSettings()}
+                        }
                         Button(L("Refresh permissions","Проверить разрешения")){model.checkPermissions()}
                     }.padding(6)
                 }
