@@ -368,19 +368,28 @@ final class PresentationTests:XCTestCase {
             let edited=try XCTUnwrap(LauncherLayoutEdit.drop(source:"app:b",target:"app:a",zone:.before,items:dense,
                 organizer:original,inFolder:false,folderPlacement:placement,newFolderName:"New Folder",
                 slots:before,mixedItems:mixed,sparseItems:oldMixed))
-            XCTAssertEqual(edited.freeSlots,["app:b":2,"folder:Work":5,"app:a":8,"app:u":12,"app:hidden":17])
+            // A partitioned edit rotates only app cells, keeping the folder
+            // in slot 5. Mixed mode permits a move across the folder: placing
+            // Beta immediately before Alpha moves the intervening folder to 8.
+            let expectedSlots = placement == .foldersFirst
+                ? ["app:b":2,"folder:Work":5,"app:a":8,"app:u":12,"app:hidden":17]
+                : ["app:b":2,"app:a":5,"folder:Work":8,"app:u":12,"app:hidden":17]
+            XCTAssertEqual(edited.freeSlots,expectedSlots)
             XCTAssertTrue(edited.validForImport)
             let reopened=try JSONDecoder().decode(Organizer.self,from:JSONEncoder().encode(edited))
             let returned=project(reopened,.custom,.mixed)
             let cells=LauncherFreeGrid.cells(items:returned,saved:reopened.freeSlots ?? [:],padding:7)
             XCTAssertEqual(cells[2].item?.id,"app:b")
-            XCTAssertEqual(cells[5].item?.id,"folder:Work")
-            XCTAssertEqual(cells[8].item?.id,"app:a")
+            XCTAssertEqual(cells[5].item?.id,placement == .foldersFirst ? "folder:Work":"app:a")
+            XCTAssertEqual(cells[8].item?.id,placement == .foldersFirst ? "app:a":"folder:Work")
             XCTAssertEqual(cells[12].item?.id,"app:u")
             for gap in [0,1,3,4,6,7,9,10,11]{XCTAssertNil(cells[gap].item)}
-            if order == .custom {
-                XCTAssertEqual(returned.map(\.id),["app:b","folder:Work","app:a","app:u"])
-            }
+            let expectedOrder = order == .custom
+                ? ["app:b","folder:Work","app:a","app:u"]
+                : ["app:b","app:a","folder:Work","app:u"]
+            XCTAssertEqual(returned.map(\.id),expectedOrder)
+            // Round-trip preserves the selected sparse slot representation.
+            XCTAssertEqual(reopened.freeSlots,expectedSlots)
             XCTAssertEqual(Set((reopened.freeSlots ?? [:]).values).count,(reopened.freeSlots ?? [:]).count)
         }
         XCTAssertEqual(original.freeSlots,["app:a":2,"folder:Work":5,"app:b":8,"app:u":12,"app:hidden":17])
