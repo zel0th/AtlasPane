@@ -15,7 +15,9 @@ cp "$bin" "$app/Contents/MacOS/AtlasPane"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.zel0th.AtlasPane.QALauncher" "$app/Contents/Info.plist"
 /usr/bin/codesign --force --sign - --timestamp=none "$app"
 mkdir -p dist/launcher-report
-ATLAS_QA_FIXTURE=1 ATLAS_LAUNCHER_QA=1 \
+# The sole HID route is compiled into and enabled for this temporary signed
+# fixture, after the hosted/arm64 check above. Never supplied to release builds.
+ATLAS_QA_FIXTURE=1 ATLAS_LAUNCHER_QA=1 ATLAS_LAUNCHER_HID_QA=1 ATLAS_LAUNCHER_FIXTURE_PATH="$app" \
  "$app/Contents/MacOS/AtlasPane" --qa-dir "$PWD/dist/launcher-report"
 test -s dist/launcher-report/report.json
 cat dist/launcher-report/report.json
@@ -32,6 +34,7 @@ import json,pathlib
 root=pathlib.Path("dist/launcher-report")
 launcher=json.loads((root/"report.json").read_text())
 perf=json.loads((root/"perf/report.json").read_text())
+assert launcher.get("hostedHIDPermitted") is True, launcher
 assert launcher.get("menuBarLifecycleOutcome")=="pass_owned_panel_geometry_and_dismissal_paths", launcher
 assert launcher.get("menuBarRetainedOnStaleResign") is True and launcher.get("menuBarRestoredOnOwnAppHide") is True, launcher
 assert launcher.get("menuBarAppInactiveAfterOwnHide") is True, launcher
@@ -45,6 +48,19 @@ assert launcher.get("nativeFolderCreationAndAutoCustom") is True and launcher.ge
 assert launcher.get("sortModeReturnsCustomOrder") is True and launcher.get("folderPlacementRoundTrip") is True and launcher.get("zeroUsageAlphabeticalTie") is True, launcher
 assert launcher.get("nativeSparseModeOutcome")=="pass_automatic_folders_first_drag_preserved_mixed_gaps", launcher
 assert launcher.get("nativeSparseCrossModeReorder") is True, launcher
+for key in ("nativeCreateFolder","nativeJoinFolder","nativeEdgeReorder","nativeSparseDenseReorder"):
+    e=launcher.get(key,{})
+    assert e.get("action")=="hosted_owned_hid_pointer_drag", (key,e)
+    assert e.get("ownedKeyPanel") is True and e.get("sourceAndTargetPanelTopmost") is True, (key,e)
+    assert e.get("initialPathOwned") is True and e.get("cursorVerified") is True, (key,e)
+    assert e.get("driveOutcome")=="posted_owned_hid_sequence" and e.get("cleanup")=="none", (key,e)
+    assert [e.get("postedMove"),e.get("postedDown"),e.get("postedDrag"),e.get("postedUp")]==[1,1,16,1], (key,e)
+    assert e.get("observedButtonReleased") is True and e.get("ownedPanelRetained") is True, (key,e)
+    assert e.get("localDown",0)>0 and (e.get("localDrag",0)>0 or e.get("taggedWitnessComplete") is True), (key,e)
+    assert e.get("localUp",0)>0 or e.get("taggedWitnessComplete") is True, (key,e)
+    if e.get("taggedWitnessComplete") is True:
+        assert all(e.get(k,0)>0 for k in ("taggedSessionDown","taggedSessionDrag","taggedSessionUp")), (key,e)
+    assert e.get("deliveredOwnedPanel") is True, (key,e)
 assert not launcher.get("outcome","fail_missing").startswith("fail_"), launcher
 assert perf.get("deterministicOutcome")=="pass_anchor_and_preblur", perf
 assert perf.get("iconCachePointerReused") is True and perf.get("iconConcrete256Pixels") is True, perf

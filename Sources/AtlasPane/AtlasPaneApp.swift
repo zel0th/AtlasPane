@@ -707,16 +707,192 @@ private final class WorkspacePanel:NSPanel {
 }
 
 #if ATLAS_LAUNCHER_QA
+// This code is compiled only into the disposable hosted launcher fixture.
+// Public Quartz session event observation is optional; it records only the
+// three tagged synthetic mouse event types and never unrelated input.
+private final class LauncherHIDWitness{
+    let tag:Int64
+    private(set) var down=0,drag=0,up=0
+    private(set) var disabled=false
+    private var port:CFMachPort?
+    private var source:CFRunLoopSource?
+    init(tag:Int64){self.tag=tag}
+    deinit{stop()}
+    func start()->Bool{
+        guard CGPreflightListenEventAccess() else{return false}
+        let types:[CGEventType]=[.leftMouseDown,.leftMouseDragged,.leftMouseUp]
+        let mask=types.reduce(CGEventMask(0)){$0 | (CGEventMask(1)<<$1.rawValue)}
+        guard let tap=CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,options:.listenOnly,
+            eventsOfInterest:mask,callback:{_,type,event,context in
+                guard let context else{return Unmanaged.passUnretained(event)}
+                let witness=Unmanaged<LauncherHIDWitness>.fromOpaque(context).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput{witness.disabled=true}
+                if event.getIntegerValueField(.eventSourceUserData)==witness.tag{
+                    switch type{
+                    case .leftMouseDown:witness.down+=1
+                    case .leftMouseDragged:witness.drag+=1
+                    case .leftMouseUp:witness.up+=1
+                    default:break
+                    }
+                }
+                return Unmanaged.passUnretained(event)
+            },userInfo:Unmanaged.passUnretained(self).toOpaque()) else{return false}
+        guard let runSource=CFMachPortCreateRunLoopSource(kCFAllocatorDefault,tap,0) else{CFMachPortInvalidate(tap);return false}
+        port=tap;source=runSource
+        CFRunLoopAddSource(CFRunLoopGetMain(),runSource,.commonModes)
+        CGEvent.tapEnable(tap:tap,enable:true)
+        if !CGEvent.tapIsEnabled(tap:tap){stop();return false}
+        return true
+    }
+    func stop(){
+        if let source{CFRunLoopRemoveSource(CFRunLoopGetMain(),source,.commonModes)}
+        if let port{CGEvent.tapEnable(tap:port,enable:false);CFMachPortInvalidate(port)}
+        source=nil;port=nil
+    }
+}
+
+private struct LauncherHIDDriveResult:Sendable{
+    var outcome="not_started",cleanup="none"
+    var initialPathOwned=false,cursorVerified=false,observedButtonDown=false,observedButtonReleased=false
+    var postedMove=0,postedDown=0,postedDrag=0,postedUp=0
+    var json:[String:Any]{[
+        "driveOutcome":outcome,"cleanup":cleanup,"initialPathOwned":initialPathOwned,
+        "cursorVerified":cursorVerified,"observedButtonDown":observedButtonDown,
+        "observedButtonReleased":observedButtonReleased,
+        "postedMove":postedMove,"postedDown":postedDown,"postedDrag":postedDrag,"postedUp":postedUp
+    ]}
+}
+private enum LauncherHostedHID{
+    static var permitted:Bool{
+#if arch(arm64)
+        let env=ProcessInfo.processInfo.environment
+        guard env["GITHUB_ACTIONS"]=="true",env["RUNNER_ENVIRONMENT"]=="github-hosted",
+              env["ATLAS_LAUNCHER_HID_QA"]=="1",env["ATLAS_QA_FIXTURE"]=="1",env["ATLAS_LAUNCHER_QA"]=="1",
+              Bundle.main.bundleIdentifier=="com.zel0th.AtlasPane.QALauncher",
+              Bundle.main.bundleURL.lastPathComponent=="AtlasPaneLauncher.app",
+              let exactPath=env["ATLAS_LAUNCHER_FIXTURE_PATH"] else{return false}
+        let bundle=Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let expected=URL(fileURLWithPath:exactPath).resolvingSymlinksInPath().standardizedFileURL.path
+        let temp=FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        return bundle==expected && bundle.hasPrefix(temp.hasSuffix("/") ? temp:temp+"/")
+#else
+        return false
+#endif
+    }
+    static func foreground(_ pid:pid_t)->Bool{
+        NSWorkspace.shared.frontmostApplication?.processIdentifier==pid
+    }
+    // The WindowServer result is front-to-back. Only bounds/owner/number and
+    // alpha are inspected, never other windows' names, images or contents.
+    static func owns(_ points:[CGPoint],pid:pid_t,window:Int,strict:Bool)->Bool{
+        guard foreground(pid),let rows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] else{return false}
+        func bounds(_ row:[String:Any])->CGRect?{
+            guard let raw=row[kCGWindowBounds as String] as? NSDictionary else{return nil}
+            return CGRect(dictionaryRepresentation:raw as CFDictionary)
+        }
+        guard let panel=rows.first(where:{
+            ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value==pid &&
+            ($0[kCGWindowNumber as String] as? NSNumber)?.intValue==window
+        }),let panelBounds=bounds(panel),points.allSatisfy({panelBounds.contains($0)}) else{return false}
+        return points.allSatisfy{point in
+            guard let top=rows.first(where:{row in
+                guard let rect=bounds(row),rect.contains(point),!rect.isEmpty else{return false}
+                return ((row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1)>0.01
+            }),let owner=top[kCGWindowOwnerPID as String] as? NSNumber,
+               let number=top[kCGWindowNumber as String] as? NSNumber else{return false}
+            // Before pressing, the exact panel must be topmost. While the
+            // drag is tracking, an overlay from the same fixture is allowed.
+            return owner.int32Value==pid && (!strict || number.intValue==window)
+        }
+    }
+    static func leftDown()->Bool{CGEventSource.buttonState(.combinedSessionState,button:.left)}
+    static func drive(from:CGPoint,to:CGPoint,pid:pid_t,window:Int,tag:Int64)->LauncherHIDDriveResult{
+        var result=LauncherHIDDriveResult()
+        let path=(1...16).map{step->CGPoint in
+            let t=CGFloat(step)/16
+            return CGPoint(x:from.x+(to.x-from.x)*t,y:from.y+(to.y-from.y)*t)
+        }
+        guard permitted,pid==ProcessInfo.processInfo.processIdentifier,CGPreflightPostEventAccess(),
+              !leftDown(),!CGEventSource.buttonState(.combinedSessionState,button:.right),
+              !CGEventSource.buttonState(.combinedSessionState,button:.center),
+              owns([from]+path,pid:pid,window:window,strict:true),
+              let eventSource=CGEventSource(stateID:.combinedSessionState) else{
+            result.outcome="host_or_initial_ownership_preflight";return result
+        }
+        result.initialPathOwned=true
+        eventSource.userData=tag
+        let deadline=ProcessInfo.processInfo.systemUptime+12
+        func event(_ kind:CGEventType,_ point:CGPoint)->CGEvent?{
+            guard let event=CGEvent(mouseEventSource:eventSource,mouseType:kind,mouseCursorPosition:point,mouseButton:.left) else{return nil}
+            event.setIntegerValueField(.eventSourceUserData,value:tag)
+            event.setIntegerValueField(.mouseEventClickState,value:kind == .mouseMoved ? 0:1)
+            event.setDoubleValueField(.mouseEventPressure,value:(kind == .leftMouseDown || kind == .leftMouseDragged) ? 1:0)
+            return event
+        }
+        guard let move=event(.mouseMoved,from),let down=event(.leftMouseDown,from),
+              let up=event(.leftMouseUp,to) else{result.outcome="event_creation";return result}
+        let tracked=path.compactMap{event(.leftMouseDragged,$0)}
+        guard tracked.count==path.count else{result.outcome="path_creation";return result}
+        // Move the cursor first so WindowServer establishes real mouse focus.
+        // No mouse-down is allowed until it is observed at the intended point
+        // and the complete route is independently proven to remain owned.
+        move.post(tap:.cghidEventTap);result.postedMove=1
+        Thread.sleep(forTimeInterval:0.22)
+        guard ProcessInfo.processInfo.systemUptime<deadline,let pointer=CGEvent(source:nil)?.location,
+              abs(pointer.x-from.x)<=3,abs(pointer.y-from.y)<=3,
+              !leftDown(),owns([from]+path,pid:pid,window:window,strict:true) else{
+            result.outcome="cursor_or_prepress_ownership";return result
+        }
+        result.cursorVerified=true
+        var last=from
+        down.post(tap:.cghidEventTap);result.postedDown=1
+        Thread.sleep(forTimeInterval:0.23)
+        result.observedButtonDown=leftDown()
+        // Abort cleanup is only a release, not another click or gesture.
+        // Route it through the session only at a still-owned point. If
+        // foreground/safety has been lost, release only to this fixture PID.
+        func abort(_ why:String)->LauncherHIDDriveResult{
+            let release=event(.leftMouseUp,last) ?? up
+            release.location=last
+            if owns([last],pid:pid,window:window,strict:false){
+                release.post(tap:.cghidEventTap);result.cleanup="owned_session_release"
+            }else{release.postToPid(pid);result.cleanup="targeted_fixture_release"}
+            Thread.sleep(forTimeInterval:0.12)
+            result.observedButtonReleased = !leftDown()
+            result.outcome=why;return result
+        }
+        for (index,point) in path.enumerated(){
+            guard ProcessInfo.processInfo.systemUptime<deadline,
+                  owns([point,to],pid:pid,window:window,strict:false) else{return abort("ownership_or_deadline_lost_during_drag")}
+            tracked[index].post(tap:.cghidEventTap);last=point;result.postedDrag+=1
+            Thread.sleep(forTimeInterval:0.065)
+        }
+        Thread.sleep(forTimeInterval:0.28)
+        guard ProcessInfo.processInfo.systemUptime<deadline,
+              owns([to],pid:pid,window:window,strict:false) else{return abort("ownership_or_deadline_lost_before_release")}
+        up.post(tap:.cghidEventTap);result.postedUp=1
+        Thread.sleep(forTimeInterval:0.30)
+        result.observedButtonReleased = !leftDown()
+        result.outcome=result.observedButtonReleased ? "posted_owned_hid_sequence":"button_release_not_observed"
+        return result
+    }
+}
+
 // Hosted-only test. Real SwiftUI/AppKit panels, bounded in-process input,
+// and explicitly authorized HID injection on the disposable hosted fixture.
 // synthetic catalog only. No own-device input, permission requests or apps launched.
 @MainActor private extension AtlasController {
     func renderLauncherFixture(to folder:URL){
-        var report:[String:Any]=["schema":2,"scope":"actual_owned_panel_in_process_appkit_dispatch_and_rendered_geometry_synthetic_catalog"]
-        var finished=false
+        var report:[String:Any]=["schema":2,"scope":"actual_owned_panel_appkit_dispatch_hosted_hid_and_rendered_geometry_synthetic_catalog"]
+        var finished=false,hostedDragActive=false
+        var deferredFinish:String?
         var downs=0,ups=0,scrolls=0,drags=0
         var monitor:Any?
         func finish(_ outcome:String){
-            guard !finished else{return};finished=true;report["outcome"]=outcome
+            guard !finished else{return}
+            // Never exit while the worker may have a pressed mouse button.
+            if hostedDragActive{deferredFinish=outcome;return}
+            finished=true;report["outcome"]=outcome
             report["launcherLifecycleTrace"]=qaLauncherTrace
             if let monitor{NSEvent.removeMonitor(monitor)}
             hide(restorePrevious:false)
@@ -728,8 +904,9 @@ private final class WorkspacePanel:NSPanel {
             }catch{exit(3)}
             exit(0)
         }
-        guard Bundle.main.bundleIdentifier=="com.zel0th.AtlasPane.QALauncher" else{
-            finish("inconclusive_fixture_identity");return
+        report["hostedHIDPermitted"]=LauncherHostedHID.permitted
+        guard LauncherHostedHID.permitted,Bundle.main.bundleIdentifier=="com.zel0th.AtlasPane.QALauncher" else{
+            finish("inconclusive_fixture_identity_or_isolated_host");return
         }
         monitor=NSEvent.addLocalMonitorForEvents(matching:[.leftMouseDown,.leftMouseUp,.leftMouseDragged,.scrollWheel]){[weak self] event in
             MainActor.assumeIsolated{
@@ -839,7 +1016,7 @@ private final class WorkspacePanel:NSPanel {
             }
         }
         func dragProbe(_ source:String,_ target:String,targetX:CGFloat,label:String,_ completion:@escaping()->Void){
-            guard !finished,isShowing,model.page == .launcher,let panel,panel.isVisible,panel.isKeyWindow,
+            guard LauncherHostedHID.permitted,!finished,isShowing,model.page == .launcher,let panel,panel.isVisible,panel.isKeyWindow,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier,
                   let view=panel.contentView,let root=model.qaLauncherRects["launcher.root"],
                   abs(root.width-view.bounds.width)<3,abs(root.height-view.bounds.height)<3,
@@ -859,32 +1036,57 @@ private final class WorkspacePanel:NSPanel {
                 let screen=panel.convertPoint(toScreen:view.convert(local,to:nil))
                 return CGPoint(x:screen.x,y:primary.frame.maxY-screen.y)
             }
-            guard let fromPoint=quartz(start),let toPoint=quartz(end),
-                  let down=CGEvent(mouseEventSource:nil,mouseType:.leftMouseDown,mouseCursorPosition:fromPoint,mouseButton:.left),
-                  let up=CGEvent(mouseEventSource:nil,mouseType:.leftMouseUp,mouseCursorPosition:toPoint,mouseButton:.left) else{
+            guard let fromPoint=quartz(start),let toPoint=quartz(end) else{
                 finish("inconclusive_owned_drag_events_"+label);return
             }
-            let path=(1...12).compactMap{step->CGEvent? in
-                let t=CGFloat(step)/12,point=CGPoint(x:fromPoint.x+(toPoint.x-fromPoint.x)*t,y:fromPoint.y+(toPoint.y-fromPoint.y)*t)
-                return CGEvent(mouseEventSource:nil,mouseType:.leftMouseDragged,mouseCursorPosition:point,mouseButton:.left)
+            let pid=ProcessInfo.processInfo.processIdentifier,number=panel.windowNumber,before=(downs,drags,ups)
+            let topmost=LauncherHostedHID.owns([fromPoint,toPoint],pid:pid,window:number,strict:true)
+            report[label]=["source":source,"target":target,"targetX":Double(targetX),
+                           "action":"hosted_owned_hid_pointer_drag","ownedKeyPanel":true,
+                           "sourceAndTargetPanelTopmost":topmost]
+            guard topmost else{finish("inconclusive_owned_drag_topmost_"+label);return}
+            let tag=Int64.random(in:100_000...(Int64.max-1))
+            let witness=LauncherHIDWitness(tag:tag),witnessActive=witness.start()
+            if var evidence=report[label] as? [String:Any]{
+                evidence["taggedWitnessAvailable"]=witnessActive;report[label]=evidence
             }
-            guard path.count==12 else{finish("inconclusive_owned_drag_path_"+label);return}
-            let pid=ProcessInfo.processInfo.processIdentifier,before=(downs,drags)
-            report[label]=["source":source,"target":target,"targetX":Double(targetX),"action":"targeted_native_pointer_drag","ownedKeyPanel":true]
-            // Post only to this disposable, identity-checked fixture PID. A
-            // global pointer injection could affect other windows and is not
-            // needed. Use a worker so the drag tracking loop can consume up.
+            // Make all CGEvents on the worker, not by moving AppKit or
+            // non-Sendable CGEvents across actor boundaries. The native drag
+            // tracking loop runs normally on the main thread.
+            hostedDragActive=true
             DispatchQueue.global(qos:.userInitiated).async{
-                down.postToPid(pid);Thread.sleep(forTimeInterval:0.20)
-                for event in path{event.postToPid(pid);Thread.sleep(forTimeInterval:0.065)}
-                Thread.sleep(forTimeInterval:0.25);up.postToPid(pid)
-            }
-            DispatchQueue.main.asyncAfter(deadline:.now()+2.1){
-                settle{
-                    let delivered=downs>before.0 && drags>before.1
-                    if var evidence=report[label] as? [String:Any]{evidence["deliveredOwnedPanel"]=delivered;report[label]=evidence}
-                    guard delivered else{finish("inconclusive_targeted_drag_not_delivered_"+label);return}
-                    completion()
+                let result=LauncherHostedHID.drive(from:fromPoint,to:toPoint,pid:pid,window:number,tag:tag)
+                DispatchQueue.main.async{
+                    hostedDragActive=false
+                    if let deferredFinish{witness.stop();finish(deferredFinish);return}
+                    settle{
+                        let localDown=downs-before.0,localDrag=drags-before.1,localUp=ups-before.2
+                        let sessionDown=witness.down,sessionDrag=witness.drag,sessionUp=witness.up
+                        let witnessComplete=witnessActive && !witness.disabled && sessionDown>0 && sessionDrag>0 && sessionUp>0
+                        witness.stop()
+                        // AppKit may consume the drag/up while tracking the
+                        // native drag session. Require the exact owned panel
+                        // to receive the down and prove drag/up either by its
+                        // local monitor or the complete tagged session stream.
+                        // The caller independently asserts actual UI mutation.
+                        let panelRetained=self.panel===panel && panel.isKeyWindow && panel.isVisible &&
+                            LauncherHostedHID.foreground(pid)
+                        let delivered=result.outcome=="posted_owned_hid_sequence" && result.cursorVerified &&
+                            result.initialPathOwned && result.observedButtonReleased && panelRetained &&
+                            localDown>0 && (localDrag>0 || witnessComplete) && (localUp>0 || witnessComplete)
+                        if var evidence=report[label] as? [String:Any]{
+                            evidence.merge(result.json,uniquingKeysWith:{_,new in new})
+                            evidence["localDown"]=localDown;evidence["localDrag"]=localDrag;evidence["localUp"]=localUp
+                            evidence["taggedSessionDown"]=sessionDown;evidence["taggedSessionDrag"]=sessionDrag;evidence["taggedSessionUp"]=sessionUp
+                            evidence["taggedWitnessComplete"]=witnessComplete
+                            evidence["ownedPanelRetained"]=panelRetained;evidence["deliveredOwnedPanel"]=delivered
+                            report[label]=evidence
+                        }
+                        guard delivered else{
+                            finish("inconclusive_hosted_hid_drag_delivery_"+label);return
+                        }
+                        completion()
+                    }
                 }
             }
         }
