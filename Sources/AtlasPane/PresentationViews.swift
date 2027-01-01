@@ -167,6 +167,35 @@ struct WindowSwitchSurface:View {
 }
 
 #if ATLAS_LAUNCHER_QA
+// Per-cell state avoids invalidating the launcher grid when one icon arrives.
+private struct LauncherArtwork:View{
+    let cache:IconCache
+    let path:String?
+    let symbol:String
+    let pixels:Int
+    let size:CGFloat
+    private struct Request:Hashable,Sendable{let path:String?;let symbol:String;let pixels:Int}
+    @State private var loaded:NSImage?
+    @State private var loadedRequest:Request?
+    init(cache:IconCache,path:String?,symbol:String,pixels:Int,size:CGFloat){
+        self.cache=cache;self.path=path;self.symbol=symbol;self.pixels=pixels;self.size=size
+    }
+    private var request:Request{Request(path:path,symbol:symbol,pixels:pixels)}
+    var body:some View{
+        let key=request
+        Group{
+            if loadedRequest==key,let loaded{Image(nsImage:loaded).resizable().scaledToFit()}
+            else{Image(systemName:symbol).resizable().scaledToFit().padding(size*0.15).foregroundStyle(.secondary)}
+        }
+        .frame(width:size,height:size)
+        .task(id:key){@MainActor in
+            guard let image=await cache.launcherIcon(path:key.path,symbol:key.symbol,pixels:key.pixels),
+                  !Task.isCancelled else{return}
+            loaded=image;loadedRequest=key
+        }
+    }
+}
+
 private struct LauncherFixtureRectsKey:PreferenceKey {
     static var defaultValue:[String:CGRect]{[:]}
     static func reduce(value:inout [String:CGRect],nextValue:()->[String:CGRect]){
@@ -529,7 +558,9 @@ struct AppLaunchSurface:View {
     }
     private func icon(_ app:AppEntry,size:CGFloat)->some View{
         let path=model.fixture ? model.icons.fixturePath(bundleID:app.bundleID):app.path
-        return Image(nsImage:model.icons.icon(path:path,fixtureSymbol:model.icons.fixtureSymbol(bundleID:app.bundleID),pixelSize:Int(ceil(size*displayScale)))).resizable().scaledToFit().frame(width:size,height:size)
+        let requested=Int(ceil(size*displayScale))
+        let pixels=requested<=64 ? 64 : requested<=128 ? 128 : 256
+        return LauncherArtwork(cache:model.icons,path:path,symbol:model.icons.fixtureSymbol(bundleID:app.bundleID),pixels:pixels,size:size)
     }
     private func name(_ value:String,inFolder:Bool=false)->some View{
         Text(value).font(.system(size:13,weight:.medium)).lineLimit(2).multilineTextAlignment(.center)

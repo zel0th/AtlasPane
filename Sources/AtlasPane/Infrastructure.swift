@@ -221,6 +221,112 @@ enum AppCatalog {
     private(set) var qaModeIconHits=0,qaModeIconMisses=0
     private(set) var qaModeDistinctFiles=Set<String>()
 #endif
+    // Launcher cells never synchronously resolve file icons on the UI thread.
+    // Only two worker jobs can run at once; duplicate requests share one job.
+    private struct PendingLauncherIcon {
+        let job:BlockOperation
+        let token:UUID
+        var waiters:[UUID:CheckedContinuation<NSImage?,Never>]
+    }
+    private let launcherWorkers:OperationQueue = {
+        let queue=OperationQueue()
+        queue.name="AtlasPane.launcher-icons"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount=2
+        return queue
+    }()
+    private var launcherPending:[String:PendingLauncherIcon]=[:]
+    private var launcherEnabled=false
+#if ATLAS_MODE_QA
+    private(set) var qaModeLauncherIconCompleted=0
+    var qaModeLauncherPendingCount:Int{launcherPending.count}
+#endif
+    func setLauncherIconWork(_ enabled:Bool){
+        launcherEnabled=enabled
+        if !enabled{cancelLauncherIconWork()}
+    }
+    private func cancelLauncherIconWork(){
+        let old=launcherPending
+        launcherPending.removeAll()
+        launcherWorkers.cancelAllOperations()
+        for request in old.values{
+            for waiter in request.waiters.values{waiter.resume(returning:nil)}
+        }
+    }
+    private func launcherIconKey(path:String,pixels:Int)->String{"file:"+path+":"+String(pixels)}
+    func launcherIcon(path:String?,symbol:String,pixels:Int) async -> NSImage?{
+        guard launcherEnabled,!Task.isCancelled else{return nil}
+        guard let path else{return icon(path:nil,fixtureSymbol:symbol,pixelSize:pixels)}
+        let key=launcherIconKey(path:path,pixels:pixels)
+        if let cached=cache.object(forKey:key as NSString){
+#if ATLAS_MODE_QA
+            qaModeIconHits+=1
+#endif
+            return cached
+        }
+        let waiter=UUID()
+        return await withTaskCancellationHandler(operation:{
+            await withCheckedContinuation{(continuation:CheckedContinuation<NSImage?,Never>) in
+                guard launcherEnabled,!Task.isCancelled else{continuation.resume(returning:nil);return}
+                // Recheck after the suspension boundary before enqueueing.
+                if let cached=cache.object(forKey:key as NSString){
+                    continuation.resume(returning:cached);return
+                }
+                if var request=launcherPending[key]{
+                    request.waiters[waiter]=continuation;launcherPending[key]=request;return
+                }
+#if ATLAS_MODE_QA
+                qaModeIconMisses+=1
+                if path.contains("/ModeApps/"){qaModeDistinctFiles.insert(path)}
+#endif
+                let token=UUID()
+                let job=BlockOperation{[weak self] in
+                    // File icon lookup is documented thread-safe. Each job
+                    // draws its own copied image in its own bitmap context.
+                    let raster=autoreleasepool{Self.launcherRaster(path:path,pixels:pixels)}
+                    DispatchQueue.main.async{[weak self] in
+                        self?.finishLauncherIcon(key:key,token:token,pixels:pixels,raster:raster)
+                    }
+                }
+                launcherPending[key]=PendingLauncherIcon(job:job,token:token,waiters:[waiter:continuation])
+                launcherWorkers.addOperation(job)
+            }
+        },onCancel:{[weak self] in
+            Task{@MainActor in self?.cancelLauncherWaiter(key:key,id:waiter)}
+        })
+    }
+    private func cancelLauncherWaiter(key:String,id:UUID){
+        guard var request=launcherPending[key],let waiter=request.waiters.removeValue(forKey:id) else{return}
+        if request.waiters.isEmpty{
+            launcherPending.removeValue(forKey:key);request.job.cancel()
+        }else{launcherPending[key]=request}
+        waiter.resume(returning:nil)
+    }
+    private func finishLauncherIcon(key:String,token:UUID,pixels:Int,raster:CGImage?){
+        guard let request=launcherPending[key],request.token==token else{return}
+        launcherPending.removeValue(forKey:key)
+        let image=raster.map{NSImage(cgImage:$0,size:NSSize(width:CGFloat(pixels)/2,height:CGFloat(pixels)/2))}
+        if let image,let raster{
+            cache.setObject(image,forKey:key as NSString,cost:raster.bytesPerRow*raster.height)
+#if ATLAS_MODE_QA
+            qaModeLauncherIconCompleted+=1
+#endif
+        }
+        for waiter in request.waiters.values{waiter.resume(returning:image)}
+    }
+    nonisolated private static func launcherRaster(path:String,pixels:Int)->CGImage?{
+        guard let source=NSWorkspace.shared.icon(forFile:path).copy() as? NSImage,
+              let rep=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:pixels,pixelsHigh:pixels,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0),
+              let context=NSGraphicsContext(bitmapImageRep:rep) else{return nil}
+        NSGraphicsContext.saveGraphicsState()
+        defer{NSGraphicsContext.restoreGraphicsState()}
+        NSGraphicsContext.current=context
+        context.imageInterpolation = .high
+        let rect=CGRect(x:0,y:0,width:CGFloat(pixels),height:CGFloat(pixels))
+        context.cgContext.clear(rect)
+        source.draw(in:rect,from:.zero,operation:.sourceOver,fraction:1)
+        return rep.cgImage
+    }
     init(){cache.countLimit=192;cache.totalCostLimit=48*1024*1024}
     func icon(path:String?,bundleID:String?=nil,fixtureSymbol:String="app.fill",pixelSize:Int=128)->NSImage {
         let pixels=pixelSize<=64 ? 64 : pixelSize<=128 ? 128 : 256
@@ -281,5 +387,5 @@ enum AppCatalog {
         default:return "app.fill"
         }
     }
-    func clear(){cache.removeAllObjects()}
+    func clear(){cancelLauncherIconWork();cache.removeAllObjects()}
 }

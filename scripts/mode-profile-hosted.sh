@@ -47,6 +47,7 @@ names={"idle_before","switcher_thumbnails","switcher_icons","switcher_titles","l
 assert set(r["modes"])==names,r["modes"].keys()
 assert r["distinctSyntheticBundlePaths"]>10
 assert r["iconCacheMisses"]>0 and r["iconCacheHits"]>0
+assert r["launcherIconCompleted"]>10
 for name,m in r["modes"].items():
     assert m["samples"]>=9 and m["elapsed_s"]>0,name
     for key in ("cpu_seconds","cpu_percent_one_core","elapsed_s"):
@@ -64,6 +65,7 @@ for name,m in r["modes"].items():
         assert c["fullscreen_scope_verified"] is True,name
     if name.startswith(("idle_","close_")):
         assert not c["visible_panel_at_end"] and c["content_released"],name
+        assert c["launcher_pending_after_close"]==0,name
     else:
         assert c["visible_panel_at_start"] and c["visible_panel_at_end"],name
     if name.startswith("close_cycle_"):

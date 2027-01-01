@@ -664,6 +664,7 @@ extension Placement {
         }
         if p != .windows && page == .windows {capture.stop();thumbnails.removeAll()}
         visible=true
+        icons.setLauncherIconWork(p == .launcher)
         generation+=1
         page=p;query="";message="";refreshPermissions()
         if fixture{
@@ -688,6 +689,7 @@ extension Placement {
         }
     }
     func pageChanged(){
+        icons.setLauncherIconWork(visible && page == .launcher)
         query="";message=""
         if fixture{return}
         switch page{
@@ -700,7 +702,7 @@ extension Placement {
         launcherProjection.invalidate();freeGridCache=nil
         if visible && page == .launcher {launcherLastClosed=Date()}
         if showHidden{showHidden=false;selectedFolder=nil;resetLauncherPosition()}
-        visible=false;generation+=1;capture.stop();wallpaperRevision+=1;wallpaper=nil
+        visible=false;icons.setLauncherIconWork(false);generation+=1;capture.stop();wallpaperRevision+=1;wallpaper=nil
 #if ATLAS_MODE_QA
         if !fixture || qaModeCleanup{releaseTransientPanelContent()}
 #else

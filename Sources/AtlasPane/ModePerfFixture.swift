@@ -93,7 +93,8 @@ struct ModeResourceSample {
                            "physical peak sampled per phase; lifetime peak is cumulative; repeat cycles are not leak proof","retained vs released panel cycles run in fixed order in one process; allocation reuse may affect comparison"],
             "appCount":entries.count,"windowCount":seedWindows.count,"modes":records,"failureState":failureState,
             "distinctSyntheticBundlePaths":model.icons.qaModeDistinctFiles.count,
-            "iconCacheHits":model.icons.qaModeIconHits,"iconCacheMisses":model.icons.qaModeIconMisses]
+            "iconCacheHits":model.icons.qaModeIconHits,"iconCacheMisses":model.icons.qaModeIconMisses,
+            "launcherIconCompleted":model.icons.qaModeLauncherIconCompleted]
         do{try FileManager.default.createDirectory(at:output,withIntermediateDirectories:true)
             let data=try JSONSerialization.data(withJSONObject:report,options:[.sortedKeys,.prettyPrinted])
             try data.write(to:output.appendingPathComponent("report.json"),options:.atomic)
@@ -182,7 +183,7 @@ struct ModeResourceSample {
     private func next(_ i:Int){
         guard !finished else{return}
         if i==names.count{
-            guard model.icons.qaModeDistinctFiles.count>10 else{fail("distinct_icon_paths");return}
+            guard model.icons.qaModeDistinctFiles.count>10,model.icons.qaModeLauncherIconCompleted>10 else{fail("distinct_icon_paths_or_completed_async_icons");return}
             finish("measured_all_modes");return
         }
         let name=names[i]
@@ -230,6 +231,8 @@ struct ModeResourceSample {
             if name=="launcher_hidden"{self.checks["hidden_only"]=self.model.showHidden && self.model.launchItems.allSatisfy{item in item.app.map{self.model.organizer.hidden.contains($0.id)} ?? false}}
             if name=="launcher_folder_scroll"{self.checks["folder_items"]=self.model.launchItems.count}
             if closed{
+                self.checks["launcher_pending_after_close"]=self.model.icons.qaModeLauncherPendingCount
+                guard self.model.icons.qaModeLauncherPendingCount==0 else{self.fail("launcher_async_pending_"+name);return}
                 self.checks["content_released"]=self.model.windows.isEmpty && self.model.thumbnails.isEmpty && self.model.wallpaper==nil
                 self.checks["controller_released_panel"]=self.panel()==nil
                 if name.hasPrefix("close_release_cycle_"),self.panel() != nil{self.fail("panel_retained_"+name);return}
