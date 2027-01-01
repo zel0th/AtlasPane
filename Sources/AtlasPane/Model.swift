@@ -60,7 +60,14 @@ extension Placement {
     // Hidden browsing is transient and always uses the same fullscreen surface.
     var launcherIsFullscreen:Bool{launcherFullscreen || showHidden}
     var launcherHiddenChanged:(()->Void)?
-    @Published var trusted=false
+    @Published private(set) var windowAccessScope:WindowAccessScope = .unconfirmed
+    // The setter exists only for synthetic native fixtures. Real state comes
+    // exclusively from the live AX preflight, never the persisted layout.
+    var trusted:Bool {
+        get{windowAccessScope.permitsWindowActions}
+        set{if fixture{windowAccessScope=newValue ? .allApplications:.unconfirmed}}
+    }
+    @Published private(set) var commandInterceptionGranted=false
     @Published var screenGranted=false
     @Published var inputGranted=false
     @Published var commandTabReady=false
@@ -148,6 +155,17 @@ extension Placement {
     var qaFocus:((WindowEntry)->Void)?
     var qaCaptureTargetPID:pid_t?
 #endif
+#if ATLAS_MODE_QA
+    var qaModeCleanup=false
+    func qaModeInstallThumbnails(){
+        guard fixture,qaModeCleanup else{return}
+        thumbnails=Dictionary(uniqueKeysWithValues:windows.enumerated().map{ i,w in (w.id,Self.examplePreview(index:i,title:w.title)) })
+    }
+    func qaReleaseModeContent(){
+        guard fixture,qaModeCleanup else{return}
+        releaseTransientPanelContent()
+    }
+#endif
     private var visible=false
     private var generation=0
     private var pendingSteps=0
@@ -159,6 +177,7 @@ extension Placement {
     private var wallpaperRevision=0
     private var observer:NSObjectProtocol?
     private var permissionMessageKind:PrivacyPermission?
+    private var lastTargetRequest:(bundleID:String,time:TimeInterval)?
     init(fixture:Bool=false){
         self.fixture=fixture
         self.engine=WindowEngine(observeWorkspace:!fixture)
@@ -257,20 +276,30 @@ extension Placement {
     // a screen-only change must not recreate unrelated global monitors.
     @discardableResult func refreshPermissions()->Bool {
         guard !fixture else{return false}
-        let ax=WindowEngine.trusted, screen=CGPreflightScreenCaptureAccess()
-        let input=switcherShortcut == .command ? CGPreflightListenEventAccess():false
-        return applyPermissionPreflights(ax:ax,screen:screen,input:input)
+        let ax=PlatformWindowAccess.scope(), screen=CGPreflightScreenCaptureAccess()
+        let wantsCommand=switcherShortcut == .command
+        let input=wantsCommand ? CGPreflightListenEventAccess():false
+        let command=wantsCommand && ax.permitsGlobalEventMonitor &&
+            (!PlatformWindowAccess.isGranular || CGPreflightPostEventAccess())
+        return applyPermissionPreflights(ax:ax,screen:screen,input:input,command:command)
     }
-    @discardableResult private func applyPermissionPreflights(ax:Bool,screen:Bool,input:Bool)->Bool {
-        let changed=ax != trusted || input != inputGranted
+    @discardableResult private func applyPermissionPreflights(ax:WindowAccessScope,screen:Bool,input:Bool,command:Bool)->Bool {
+        let scopeChanged=ax != windowAccessScope
+        let changed=scopeChanged || input != inputGranted || command != commandInterceptionGranted
         let screenChanged=screen != screenGranted
         // Refresh an earlier permission message only while it is still the
         // message on screen; do not overwrite unrelated errors or user actions.
         let priorKind=(changed || screenChanged) ? permissionMessageKind:nil
         let priorDetail=priorKind.map{permissionDetail($0)}
-        if ax != trusted {
-            trusted=ax
-            if !fixture{drag.configure(enabled:dragEnabled)}
+        if scopeChanged {
+            windowAccessScope=ax
+            if !fixture{
+                // A different scope can invalidate in-flight window results,
+                // selected windows, and thumbnails; never retain them on a
+                // permission downgrade or when target scope is uncertain.
+                if ax != .allApplications{invalidateWindowAccessCatalog()}
+                drag.configure(enabled:dragEnabled)
+            }
         }
         if screenChanged {
             screenGranted=screen
@@ -280,6 +309,7 @@ extension Placement {
             }
         }
         if input != inputGranted{inputGranted=input}
+        if command != commandInterceptionGranted{commandInterceptionGranted=command}
         if changed{settingsChanged?()}
         if let priorKind,let priorDetail,message==priorDetail{
             let updated=permissionDetail(priorKind)
@@ -287,13 +317,28 @@ extension Placement {
         }
         return changed
     }
+    private func invalidateWindowAccessCatalog(){
+        generation+=1
+        capture.stop()
+        if !thumbnails.isEmpty{thumbnails.removeAll()}
+        if !windows.isEmpty{windows.removeAll()}
+        if selected != nil{selected=nil}
+    }
+    // A change from one allowed target to another may leave the same
+    // selected-app scope. Explicit permission refresh and return from
+    // Settings must still invalidate/requery the visible window catalog.
+    func reloadWindowsAfterPermissionReturn(){
+        guard !fixture,visible,(page == .windows || (page == .settings && preferenceSection == .layouts)) else{return}
+        if windowAccessScope != .allApplications{invalidateWindowAccessCatalog()}
+        loadWindows()
+    }
     func checkPermissions(){
         let changed=refreshPermissions()
-        if !changed,switcherShortcut == .command,!commandTabReady {settingsChanged?()}
-        if trusted,visible,(page == .windows || (page == .settings && preferenceSection == .layouts)){loadWindows()}
+        if !changed,switcherShortcut == .command,!commandTabReady,commandInterceptionGranted,inputGranted {settingsChanged?()}
+        reloadWindowsAfterPermissionReturn()
         if !fixture {
-            let axMessage=trusted ? L("Accessibility verified. Individual apps may still deny access.","Универсальный доступ подтверждён. Отдельные приложения могут запрещать управление.") : missingWindowAccessMessage
-            message=axMessage+" "+screenAccessDetail
+            permissionMessageKind = .accessibility
+            message=windowAccessDetail
         }
     }
     private func openPrivacy(_ anchor:String,_ pane:String){
@@ -306,13 +351,48 @@ extension Placement {
         }
         message=L("Open System Settings → Privacy & Security → "+pane+".","Откройте Системные настройки → Конфиденциальность и безопасность → "+pane+".")
     }
+    var usesGranularAX:Bool{PlatformWindowAccess.isGranular}
     private var axPrivacyPane:String {
-        ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
-            ? L("System & App Protection Override / Accessibility","Защита системы и приложений / Универсальный доступ")
+        usesGranularAX
+            ? L("System & App Protection Override","Обход защиты системы и приложений")
             : L("Accessibility","Универсальный доступ")
     }
-    var missingWindowAccessMessage:String {
-        L("Global Accessibility for this process is not confirmed. Open Privacy & Security ("+axPrivacyPane+"), check the current AtlasPane app, and allow only the access you need. Per-app access may not enable all window features.","Общий универсальный доступ для текущего процесса не подтверждён. Проверьте текущий AtlasPane в разделе «Конфиденциальность и безопасность» ("+axPrivacyPane+"). Разрешайте только необходимый доступ: доступ к отдельным приложениям может не включать все функции окон.")
+    var windowAccessTitle:String{
+        usesGranularAX ? L("Access to applications","Доступ к приложениям"):L("Accessibility","Универсальный доступ")
+    }
+    var windowAccessStatus:String {
+        switch windowAccessScope{
+        case .allApplications:return usesGranularAX ? L("All apps","Все приложения"):L("Granted","Разрешено")
+        case .selectedApplications:return L("Selected apps","Выбранные приложения")
+        case .scopeUnverified:return L("Scope unverified","Область не подтверждена")
+        case .unconfirmed:return L("Not confirmed","Не подтверждено")
+        }
+    }
+    var windowAccessShortDetail:String{
+        if windowAccessScope == .scopeUnverified{
+            return L("Access scope cannot be verified. The launcher still works.","Область доступа не подтверждена. Меню приложений работает.")
+        }
+        if usesGranularAX{
+            return L("Choose apps in System Settings (ⓘ next to AtlasPane). A listed app isn't necessarily authorized.","Выберите приложения в Системных настройках (ⓘ рядом с AtlasPane). Запись в списке ещё не означает разрешение.")
+        }
+        return L("Allow the installed AtlasPane app in Accessibility settings.","Разрешите установленный AtlasPane в настройках универсального доступа.")
+    }
+    var windowAccessDetail:String{
+        switch windowAccessScope{
+        case .allApplications:
+            return L("All-app window access verified. Individual windows can still refuse an action.","Доступ к окнам всех приложений подтверждён. Отдельные окна всё ещё могут ограничивать действия.")
+        case .selectedApplications:
+            return L("Only currently authorized apps are listed and controlled. Choose apps using ⓘ beside AtlasPane in \"System & App Protection Override\". The system can decline individual requests.","Список и управление ограничены разрешёнными сейчас приложениями. Выберите нужные через ⓘ рядом с AtlasPane в «Обход защиты системы и приложений». Система может отклонять отдельные запросы.")
+        case .scopeUnverified:
+            return L("macOS reports some access, but AtlasPane could not verify its scope. Window control is off until the scope can be checked.","macOS сообщает о доступе, но AtlasPane не смог подтвердить его область. Управление окнами недоступно до проверки.")
+        case .unconfirmed:return missingWindowAccessMessage
+        }
+    }
+    var missingWindowAccessMessage:String{
+        if usesGranularAX{
+            return L("In Privacy & Security → System & App Protection Override, click ⓘ next to AtlasPane, choose the apps whose windows you want to manage, and confirm their access. For automatic listing, choose At Any Time only for those apps if desired; Ask First does not authorize a silent scan; use the explicit request for the named app in the window switcher. If AtlasPane is missing, add the installed app from Applications. If access isn't confirmed after an update, quit AtlasPane and verify its current entry. No bypass of system protections is required for selected apps.","В разделе «Конфиденциальность и безопасность» → «Обход защиты системы и приложений» нажмите ⓘ рядом с AtlasPane, выберите приложения для управления окнами и подтвердите разрешения. Для автоматического списка окон при желании выберите «В любое время» только у нужных приложений; режим «Сначала спрашивать» не даёт права на тихий поиск; используйте явный запрос для указанного приложения в переключателе окон. Если AtlasPane отсутствует, добавьте установленную программу из «Программ». Если после обновления доступ не подтверждён, закройте AtlasPane и проверьте запись текущей версии. Для выбранных приложений не требуется обход защиты системы.")
+        }
+        return L("Accessibility for the current AtlasPane process isn't confirmed. Check the installed app in Privacy & Security → Accessibility; quit and reopen after granting if required.","Универсальный доступ для текущего AtlasPane не подтверждён. Проверьте установленную программу в «Конфиденциальность и безопасность» → «Универсальный доступ», при необходимости закройте и откройте после разрешения.")
     }
     var screenAccessDetail:String {
         screenGranted ? L("Current AtlasPane process is authorized; images are only temporary previews.","Текущий процесс AtlasPane авторизован; изображения только для временных миниатюр.") :
@@ -326,20 +406,20 @@ extension Placement {
         }
     }
     func canRequest(_ kind:PrivacyPermission)->Bool {
-        permissionRequests.canRequest(kind,granted:permissionGranted(kind))
+        permissionRequests.canRequest(kind,granted:permissionGranted(kind),granularAX:usesGranularAX)
     }
     private func permissionDetail(_ kind:PrivacyPermission)->String {
         switch kind {
-        case .accessibility:return trusted ? L("Accessibility verified. Individual apps may still deny access.","Универсальный доступ подтверждён. Отдельные приложения могут запрещать управление.") : missingWindowAccessMessage
+        case .accessibility:return windowAccessDetail
         case .screenCapture:return screenAccessDetail
         case .inputMonitoring:return inputGranted
             ? L("Input Monitoring verified for this process.","Мониторинг ввода подтверждён для текущего процесса.")
             : L("Input Monitoring is optional for Command-Tab. Check the current installed app in Privacy & Security if already allowed.","Мониторинг ввода нужен только для необязательного ⌘Tab. Если доступ уже разрешён, проверьте текущую установленную программу в разделе «Конфиденциальность и безопасность».")
         }
     }
-    private func routePermissionAction(_ kind:PrivacyPermission,_ intent:PermissionIntent)->PermissionRoute {
+    private func routePermissionAction(_ kind:PrivacyPermission,_ intent:PermissionIntent,granularAX:Bool?=nil)->PermissionRoute {
         var gate=permissionRequests
-        let route=gate.route(kind,intent:intent,granted:permissionGranted(kind))
+        let route=gate.route(kind,intent:intent,granted:permissionGranted(kind),granularAX:granularAX ?? usesGranularAX)
         if gate != permissionRequests{permissionRequests=gate}
         return route
     }
@@ -381,23 +461,51 @@ extension Placement {
     // and request routing used by the real UI. No system probes/prompts/settings.
     func verifyFixturePermissionState()->Bool {
         guard fixture else{return false}
-        let saved=(trusted,screenGranted,inputGranted,permissionRequests)
-        defer{trusted=saved.0;screenGranted=saved.1;inputGranted=saved.2;permissionRequests=saved.3}
+        let saved=(windowAccessScope,screenGranted,inputGranted,commandInterceptionGranted,permissionRequests)
+        defer{windowAccessScope=saved.0;screenGranted=saved.1;inputGranted=saved.2;commandInterceptionGranted=saved.3;permissionRequests=saved.4}
         permissionRequests=PermissionRequestGate()
-        applyPermissionPreflights(ax:false,screen:false,input:false)
-        guard PrivacyPermission.allCases.allSatisfy({canRequest($0)}) else{return false}
-        applyPermissionPreflights(ax:true,screen:true,input:true)
-        guard trusted,screenGranted,inputGranted,
+        applyPermissionPreflights(ax:.unconfirmed,screen:false,input:false,command:false)
+        guard PrivacyPermission.allCases.allSatisfy({permissionRequests.canRequest($0,granted:false)}) else{return false}
+        applyPermissionPreflights(ax:.allApplications,screen:true,input:true,command:true)
+        guard trusted,windowAccessScope == .allApplications,screenGranted,inputGranted,commandInterceptionGranted,
               PrivacyPermission.allCases.allSatisfy({!canRequest($0)}),
-              routePermissionAction(.accessibility,.request) == .none,
-              routePermissionAction(.accessibility,.settings) == .settings else{return false}
-        applyPermissionPreflights(ax:false,screen:false,input:false)
+              routePermissionAction(.accessibility,.request,granularAX:false) == .none,
+              routePermissionAction(.accessibility,.settings,granularAX:false) == .settings else{return false}
+        applyPermissionPreflights(ax:.selectedApplications,screen:true,input:true,command:false)
+        guard trusted,windowAccessScope == .selectedApplications,!commandInterceptionGranted,screenGranted,
+              windowAccessStatus==L("Selected apps","Выбранные приложения"),
+              routePermissionAction(.accessibility,.request,granularAX:true) == .none,
+              routePermissionAction(.accessibility,.settings,granularAX:true) == .settings else{return false}
+        applyPermissionPreflights(ax:.scopeUnverified,screen:true,input:true,command:false)
+        guard !trusted,screenGranted,inputGranted,windowAccessStatus==L("Scope unverified","Область не подтверждена"),
+              routePermissionAction(.accessibility,.request,granularAX:true) == .none else{return false}
+        applyPermissionPreflights(ax:.unconfirmed,screen:false,input:false,command:false)
         guard !trusted,!screenGranted,!inputGranted,
-              routePermissionAction(.accessibility,.request) == .nativeRequest,
-              routePermissionAction(.accessibility,.request) == .none,
-              routePermissionAction(.accessibility,.settings) == .settings,
+              routePermissionAction(.accessibility,.request,granularAX:true) == .none,
+              routePermissionAction(.accessibility,.settings,granularAX:true) == .settings,
+              routePermissionAction(.accessibility,.request,granularAX:false) == .nativeRequest,
+              routePermissionAction(.accessibility,.request,granularAX:false) == .none,
+              routePermissionAction(.accessibility,.settings,granularAX:false) == .settings,
               !canRequest(.accessibility),canRequest(.screenCapture),canRequest(.inputMonitoring) else{return false}
         return true
+    }
+    var permissionTarget:WindowAccessTarget?{
+        guard !fixture,usesGranularAX else{return nil}
+        return engine.permissionTarget()
+    }
+    func requestTargetAX(_ target:WindowAccessTarget){
+        guard !fixture,usesGranularAX else{return}
+        let now=ProcessInfo.processInfo.systemUptime
+        if let last=lastTargetRequest,last.bundleID==target.bundleID,now-last.time<1{return}
+        lastTargetRequest=(target.bundleID,now)
+        guard engine.requestTarget(target) else{
+            message=windowAccessShortDetail
+            return
+        }
+        // Public target-specific prompt only; no simultaneous Settings
+        // launch and no presumed grant from the asynchronous request.
+        checkPermissions()
+        permissionRefreshRequested?()
     }
     func requestAX(){performPermissionAction(.accessibility,.request)}
     func requestScreen(){performPermissionAction(.screenCapture,.request)}
@@ -507,11 +615,39 @@ extension Placement {
         }
         guard let next=LauncherLayoutEdit.drop(source:source,target:target,zone:zone,items:items,organizer:organizer,
                 inFolder:selectedFolder != nil,folderPlacement:launcherFolderPlacement,
-                newFolderName:L("New Folder","Новая папка"),slots:slots,mixedItems:mixed,sparseItems:sparse) else{return false}
+                newFolderName:a.app.flatMap{first in b.app.flatMap{second in
+                    LauncherFolderCategory.suggestedName(first,second,russian:L("en","ru")=="ru")
+                }} ?? L("New Folder","Новая папка"),slots:slots,mixedItems:mixed,sparseItems:sparse) else{return false}
         // Reconciliation happens only after a real accepted root edit; merely
         // selecting an automatic or folders-first view leaves saved gaps intact.
         organizer=next
         if launcherOrdering != .custom{launcherOrdering = .custom}
+        return true
+    }
+    @discardableResult func renameLauncherFolder(_ old:String,to proposed:String)->Bool{
+        guard launcherCanEdit,
+              let next=LauncherLayoutEdit.renameFolder(old,to:proposed,organizer:organizer),
+              let name=LauncherLayoutEdit.normalizedFolderName(proposed) else{return false}
+        organizer=next
+        if selectedFolder==old{selectedFolder=name}
+        return true
+    }
+    @discardableResult func moveLauncherMemberOut(_ source:String)->Bool{
+        guard launcherCanEdit,let folder=selectedFolder,
+              launchItems.contains(where:{$0.id==source && $0.app != nil}) else{return false}
+        let mixed=LauncherProjectionCache.project(apps:apps,organizer:organizer,query:"",folder:nil,
+            showHidden:false,searchHidden:false,ordering:launcherOrdering,folderPlacement:.mixed,usage:launcherUsage)
+        var before=organizer
+        if launcherFreePlacement && before.freeSlots==nil{before.freeSlots=[:]}
+        let sparse=before.freeSlots.map{_ in
+            organizer.freeSlots==nil ? mixed:LauncherProjectionCache.project(apps:apps,organizer:organizer,query:"",folder:nil,
+                showHidden:false,searchHidden:false,ordering:.custom,folderPlacement:.mixed)
+        }
+        guard let next=LauncherLayoutEdit.moveOut(source,folder:folder,organizer:before,
+                  mixedItems:mixed,sparseItems:sparse) else{return false}
+        organizer=next
+        if launcherOrdering != .custom{launcherOrdering = .custom}
+        selectedFolder=nil;query="";resetLauncherPosition()
         return true
     }
     var folderNames:[String]{Array(Set(organizer.folders.values)).sorted()}
@@ -565,8 +701,15 @@ extension Placement {
         if visible && page == .launcher {launcherLastClosed=Date()}
         if showHidden{showHidden=false;selectedFolder=nil;resetLauncherPosition()}
         visible=false;generation+=1;capture.stop();wallpaperRevision+=1;wallpaper=nil
-        if !fixture{thumbnails.removeAll();windows.removeAll();selected=nil;icons.clear()}
+#if ATLAS_MODE_QA
+        if !fixture || qaModeCleanup{releaseTransientPanelContent()}
+#else
+        if !fixture{releaseTransientPanelContent()}
+#endif
         query="";pendingSteps=0
+    }
+    private func releaseTransientPanelContent(){
+        thumbnails.removeAll();windows.removeAll();selected=nil;icons.clear()
     }
     func loadWindows(){
         guard !fixture,visible else{return}

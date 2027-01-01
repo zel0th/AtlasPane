@@ -239,18 +239,126 @@ public struct LauncherPointerHit:Equatable {
     }
 }
 
+// Broad local categories rather than heuristics on localized app names.
+// No filesystem/network access; both applications must agree.
+public enum LauncherFolderCategory {
+    public static func suggestedName(_ a:AppEntry,_ b:AppEntry,russian:Bool)->String?{
+        func bucket(_ category:String?)->String?{
+            guard let category,category.hasPrefix("public.app-category.") else{return nil}
+            let key=String(category.dropFirst("public.app-category.".count))
+            switch key{
+            case "productivity","business","finance","reference":return "office"
+            case "music","video","photography","graphics-design","entertainment":return "media"
+            case "utilities","developer-tools":return "utilities"
+            case "social-networking":return "social"
+            case "education":return "education"
+            case "lifestyle","healthcare-fitness","medical":return "lifestyle"
+            case "news","weather":return "information"
+            case "travel","navigation":return "travel"
+            case "books":return "books"
+            case "sports":return "sports"
+            case "games":return "games"
+            default:return key.hasSuffix("-games") ? "games":nil
+            }
+        }
+        guard let key=bucket(a.category),bucket(b.category)==key else{return nil}
+        let labels:[String:(String,String)]=[
+            "office":("Office","Офис"),"media":("Media","Медиа"),"utilities":("Utilities","Утилиты"),
+            "social":("Social","Общение"),"education":("Education","Образование"),
+            "lifestyle":("Lifestyle","Образ жизни"),"information":("Information","Информация"),
+            "travel":("Travel","Путешествия"),"books":("Books","Книги"),"sports":("Sports","Спорт"),
+            "games":("Games","Игры")]
+        guard let label=labels[key] else{return nil}
+        return russian ? label.1:label.0
+    }
+}
+
 public enum LauncherLayoutEdit {
     private static func preserveOrder(_ visible:[String],old:[String])->[String]{
         var seen=Set<String>()
         return Array((visible+old).filter{seen.insert($0).inserted}.prefix(1200))
     }
+    // A folder is keyed by its name in every persisted structure. Rename all
+    // references together, including unavailable/hidden members and sparse cells.
+    public static func normalizedFolderName(_ proposed:String)->String?{
+        let name=proposed.trimmingCharacters(in:.whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        guard !name.isEmpty,name.count<=60,!name.unicodeScalars.contains(where:{
+            CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+        }) else{return nil}
+        return name
+    }
+    private static func folderKey(_ name:String)->String{
+        name.folding(options:[.caseInsensitive,.diacriticInsensitive],locale:Locale(identifier:"en_US_POSIX"))
+    }
+    private static func storedFolderNames(_ organizer:Organizer)->[String]{
+        let ids=(organizer.rootOrder ?? [])+Array((organizer.freeSlots ?? [:]).keys)
+        return Array(organizer.folders.values)+ids.filter{$0.hasPrefix("folder:")}.map{String($0.dropFirst(7))}
+    }
+    public static func renameFolder(_ old:String,to proposed:String,organizer:Organizer)->Organizer?{
+        guard let name=normalizedFolderName(proposed),name != old,organizer.folders.values.contains(old),
+              !organizer.folders.values.contains(where:{$0 != old && folderKey($0)==folderKey(name)}) else{return nil}
+        let oldID="folder:"+old,newID="folder:"+name
+        var result=organizer
+        for (id,folder) in organizer.folders where folder==old{result.folders[id]=name}
+        if let previous=organizer.rootOrder {
+            // Any newID without live members is a stale imported key; retain
+            // the old folder's position, not the stale position.
+            result.rootOrder=previous.filter{$0 != newID}.map{$0==oldID ? newID:$0}
+        }
+        if var previous=organizer.freeSlots{
+            let position=previous.removeValue(forKey:oldID)
+            previous.removeValue(forKey:newID)
+            if let position{previous[newID]=position}
+            result.freeSlots=previous
+        }
+        return result.validForImport ? result:nil
+    }
+    // Release a member into the root without rebuilding unrelated root positions.
+    // The last assigned member inherits the former folder slot; otherwise use
+    // a free slot after the folder, without shifting other tiles or holes.
+    public static func moveOut(_ source:String,folder:String,organizer:Organizer,
+                               mixedItems:[LauncherItem],sparseItems:[LauncherItem]?=nil)->Organizer?{
+        guard source.hasPrefix("app:") else{return nil}
+        let path=String(source.dropFirst(4)),folderID="folder:"+folder
+        guard organizer.folders[path]==folder,!organizer.hidden.contains(path),
+              Set(mixedItems.map(\.id)).count==mixedItems.count,
+              let tile=mixedItems.first(where:{$0.id==folderID}),
+              tile.members.contains(where:{$0.id==path}),!mixedItems.contains(where:{$0.id==source}) else{return nil}
+        var result=organizer
+        result.folders.removeValue(forKey:path)
+        let keepFolder=result.folders.values.contains(folder)
+        var ids=mixedItems.map(\.id)
+        guard let index=ids.firstIndex(of:folderID) else{return nil}
+        if keepFolder{ids.insert(source,at:index+1)}
+        else{ids[index]=source}
+        let previous=(organizer.rootOrder ?? []).filter{$0 != source && (keepFolder || $0 != folderID)}
+        result.rootOrder=preserveOrder(ids,old:previous)
+        if let saved=organizer.freeSlots{
+            guard let sparseItems,Set(sparseItems.map(\.id))==Set(mixedItems.map(\.id)),
+                  var positions=LauncherFreeGrid.snapshot(items:sparseItems,saved:saved),
+                  let folderSlot=positions[folderID] else{return nil}
+            var excluded:Set<String>=[source]
+            if !keepFolder{
+                positions.removeValue(forKey:folderID);excluded.insert(folderID);positions[source]=folderSlot
+            }else{
+                let unavailable=Set(positions.values).union(saved.filter{$0.key != source}.values)
+                let forward=(folderSlot+1)..<LauncherFreeGrid.maxSlots
+                guard let available=forward.first(where:{!unavailable.contains($0)}) ??
+                    (0..<folderSlot).first(where:{!unavailable.contains($0)}) else{return nil}
+                positions[source]=available
+            }
+            guard let reconciled=LauncherFreeGrid.preservingInactive(active:positions,saved:saved,excluding:excluded) else{return nil}
+            result.freeSlots=reconciled
+        }
+        return result.validForImport ? result:nil
+    }
     public static func uniqueFolderName(_ base:String,existing:[String])->String{
-        let name=String(base.prefix(54))
-        let used=Set(existing.map{$0.folding(options:[.caseInsensitive,.diacriticInsensitive],locale:.current)})
-        if !used.contains(name.folding(options:[.caseInsensitive,.diacriticInsensitive],locale:.current)){return name}
-        for suffix in 2...1201{
+        let name=String((normalizedFolderName(base) ?? "New Folder").prefix(54))
+        let used=Set(existing.map(folderKey))
+        if !used.contains(folderKey(name)){return name}
+        for suffix in 2...3601{
             let candidate=name+" "+String(suffix)
-            if !used.contains(candidate.folding(options:[.caseInsensitive,.diacriticInsensitive],locale:.current)){return candidate}
+            if !used.contains(folderKey(candidate)){return candidate}
         }
         return name+" "+String(UUID().uuidString.prefix(5))
     }
@@ -281,7 +389,7 @@ public enum LauncherLayoutEdit {
             if let existing=b.folder{
                 folder=existing
             }else if let other=b.app {
-                folder=uniqueFolderName(newFolderName,existing:Array(organizer.folders.values))
+                folder=uniqueFolderName(newFolderName,existing:storedFolderNames(organizer))
                 result.folders[other.id]=folder
             }else{return nil}
             result.folders[app.id]=folder

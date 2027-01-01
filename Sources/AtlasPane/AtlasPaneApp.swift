@@ -39,6 +39,7 @@ private final class WorkspacePanel:NSPanel {
     private var commandTab:CommandTabMonitor?
     private var permissionSessionObserver:NSObjectProtocol?
     private var permissionRefreshGeneration:UInt64=0
+    private var awaitingPermissionReturn=false
     private var heldMode:SwitcherShortcut = .option
     private var local:Any?
     private var globalFlags:Any?
@@ -55,12 +56,17 @@ private final class WorkspacePanel:NSPanel {
     private var launcherGeometryCheckPending=false
     private var launcherOpenStableFrame:(display:NSRect,target:NSRect)?
     private let fixture:Bool
+#if ATLAS_MODE_QA
+    // Hosted A/B only; released app always tears down closed panel content.
+    private var qaRetainClosedPanel=false
+#endif
 #if ATLAS_LAUNCHER_QA
     private var qaLauncherTrace:[[String:Any]]=[]
 #endif
 #if ATLAS_SWITCH_QA
     private var interactiveFixture=false
     private var switchReport:[String:Any]=[:]
+    private var switchPerfSamples:[ModeResourceSample]=[]
     private var switchTarget:NSRunningApplication?
     private var switchModifierDown=false
     private var switchMode:SwitcherShortcut = .option
@@ -80,6 +86,19 @@ private final class WorkspacePanel:NSPanel {
             NSApp.setActivationPolicy(.regular)
             guard let qaPath else{NSApp.terminate(nil);return}
             model.navigate={[weak self] page in self?.show(page)}
+#if ATLAS_MODE_QA
+            if ProcessInfo.processInfo.environment["ATLAS_MODE_QA"]=="1"{
+                ModePerfFixture(model:model,output:URL(fileURLWithPath:qaPath,isDirectory:true),
+                    show:{[weak self] page in self?.show(page)},hide:{[weak self] in self?.hide(restorePrevious:false)},
+                    panel:{[weak self] in self?.panel},
+                    retainClosedPanel:{[weak self] keep in
+                        guard let self else{return}
+                        self.qaRetainClosedPanel=keep
+                        if !keep,!self.isShowing{self.releaseClosedPanel()}
+                    }).start()
+                return
+            }
+#endif
 #if ATLAS_SWITCH_QA
             if ProcessInfo.processInfo.environment["ATLAS_SWITCH_QA"]=="1" {
                 renderSwitchFixture(to:URL(fileURLWithPath:qaPath,isDirectory:true));return
@@ -113,10 +132,13 @@ private final class WorkspacePanel:NSPanel {
         status?.menu=makeStatusMenu()
         model.navigate={[weak self] page in self?.show(page)}
         model.settingsChanged={[weak self] in self?.registerKeys()}
-        model.permissionRefreshRequested={[weak self] in self?.schedulePermissionRefresh()}
+        model.permissionRefreshRequested={[weak self] in
+            self?.awaitingPermissionReturn=true
+            self?.schedulePermissionRefresh()
+        }
         permissionSessionObserver=NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.sessionDidBecomeActiveNotification,object:nil,queue:.main){[weak self] _ in
             Task{@MainActor [weak self] in
-                self?.refreshPermissionState()
+                self?.refreshPermissionState(reloadScoped:true)
                 self?.schedulePermissionRefresh()
             }
         }
@@ -222,12 +244,15 @@ private final class WorkspacePanel:NSPanel {
     func menuWillOpen(_ menu:NSMenu){
         if !fixture{model.engine.rememberFrontmost();refreshPermissionState()}
     }
-    private func refreshPermissionState(){
+    private func refreshPermissionState(reloadScoped:Bool=false){
         guard !fixture else{return}
-        let hadAccess=model.trusted
+        let previous=model.windowAccessScope
         model.refreshPermissions()
-        if isShowing,hadAccess != model.trusted,
-           model.page == .windows || (model.page == .settings && model.preferenceSection == .layouts){model.loadWindows()}
+        if isShowing,previous != model.windowAccessScope || (reloadScoped && model.windowAccessScope == .selectedApplications),
+           model.page == .windows || (model.page == .settings && model.preferenceSection == .layouts){
+            model.reloadWindowsAfterPermissionReturn()
+            if model.page == .windows{resizePanel()}
+        }
     }
     private func schedulePermissionRefresh(){
         guard !fixture else{return}
@@ -237,7 +262,7 @@ private final class WorkspacePanel:NSPanel {
         // No periodic TCC probes or background capture.
         DispatchQueue.main.asyncAfter(deadline:.now()+0.35){[weak self] in
             guard let self,self.permissionRefreshGeneration==generation else{return}
-            self.refreshPermissionState()
+            self.refreshPermissionState(reloadScoped:self.awaitingPermissionReturn)
         }
     }
     private func performQuickPlacement(_ placement:Placement){
@@ -432,7 +457,14 @@ private final class WorkspacePanel:NSPanel {
         resetLauncherCover(panel)
         let size:NSSize
         if model.page == .windows {
-            size=SwitcherGrid.panelSize(count:model.filtered.count,available:visible.size,style:model.switcherStyle,searchable:!model.holdToSwitch)
+            let normal=SwitcherGrid.panelSize(count:model.filtered.count,available:visible.size,style:model.switcherStyle,searchable:!model.holdToSwitch)
+            if !model.trusted || (model.windowAccessScope == .selectedApplications && model.filtered.isEmpty){
+                // Enough room for the permission explanation/actions even
+                // when the compact title/icon layout would be very short.
+                size=NSSize(width:min(max(1,visible.width-48),max(420,normal.width)),height:min(max(1,visible.height-48),max(220,normal.height)))
+            }else if model.windowAccessScope == .selectedApplications{
+                size=NSSize(width:normal.width,height:min(max(1,visible.height-48),normal.height+26))
+            }else{size=normal}
         } else if model.page == .launcher {
             size=NSSize(width:min(1100,visible.width-32),height:min(740,visible.height-32))
         } else {
@@ -555,9 +587,24 @@ private final class WorkspacePanel:NSPanel {
         traceLauncher("hide")
         isShowing=false;heldSwitch=false;commitPending=false;removeMonitors();model.closePanel()
         resetLauncherCover(panel);panel?.orderOut(nil)
+#if ATLAS_MODE_QA
+        if !qaRetainClosedPanel{releaseClosedPanel()}
+#else
+        releaseClosedPanel()
+#endif
         // If no focus request preceded dismissal, don't leave an accessory app
         // holding activation. Previous front app is not raised by the normal close.
         if restorePrevious,let previous=model.engine.lastFront,NSWorkspace.shared.frontmostApplication?.processIdentifier==ProcessInfo.processInfo.processIdentifier,!previous.isTerminated{previous.activate(options:[])}
+    }
+    private func releaseClosedPanel(){
+        // The model owns persisted preferences, folder/page/anchor and pending
+        // catalogue generation. A closed NSHostingController need not retain
+        // its layer tree and previously visible icon/image surfaces.
+        let old=panel
+        panel=nil;surface=nil;old?.delegate=nil
+        // Let an action originating inside the hosted view return before
+        // detaching it. No later opener can target this retired panel.
+        if let old{DispatchQueue.main.async{old.contentViewController=nil}}
     }
     func windowWillClose(_ notification:Notification){hide()}
     func windowDidBecomeKey(_ notification:Notification){
@@ -614,7 +661,11 @@ private final class WorkspacePanel:NSPanel {
         traceLauncher("application_became_active")
         scheduleLauncherOpening()
         guard !fixture else{return}
-        refreshPermissionState()
+        let returned=awaitingPermissionReturn
+        awaitingPermissionReturn=false
+        // A normal switcher open is already fetching a fresh list; do not
+        // redundantly scan it when its accessory panel becomes active.
+        refreshPermissionState(reloadScoped:returned || (model.page == .settings && model.preferenceSection == .layouts))
         if isShowing,model.page == .settings,model.preferenceSection == .general {
             model.refreshLoginItem()
             schedulePermissionRefresh()
@@ -925,7 +976,8 @@ private enum LauncherHostedHID{
         guard monitor != nil else{finish("inconclusive_event_monitor");return}
         let folderName="QA Folder"
         let entries=(0..<220).map{i in
-            AppEntry(path:String(format:"fixture:%03d",i),name:String(format:"QA %03d",i),bundleID:"demo.atlas")
+            AppEntry(path:String(format:"fixture:%03d",i),name:String(format:"QA %03d",i),bundleID:"demo.atlas",
+                     category:i==82 ? "public.app-category.productivity":i==83 ? "public.app-category.business":nil)
         }
         model.apps=entries
         var organizer=Organizer()
@@ -1026,7 +1078,8 @@ private enum LauncherHostedHID{
                 finish("inconclusive_owned_drag_preflight_"+label);return
             }
             let start=CGPoint(x:from.midX,y:from.midY),end=CGPoint(x:to.minX+targetX*to.width,y:to.midY)
-            guard scroll.contains(start),scroll.contains(end),root.contains(start),root.contains(end) else{
+            let folderExit=target=="launcher.folder.move-out"
+            guard scroll.contains(start),(folderExit ? !scroll.contains(end):scroll.contains(end)),root.contains(start),root.contains(end) else{
                 finish("inconclusive_owned_drag_target_"+label);return
             }
             func quartz(_ p:CGPoint)->CGPoint?{
@@ -1090,7 +1143,7 @@ private enum LauncherHostedHID{
                         let localDrop=self.model.qaLauncherPointerDrop
                         guard localDrop["gestureSource"] as? String == String(source.dropFirst("launcher.item.".count)),
                               localDrop["source"] as? String == String(source.dropFirst("launcher.item.".count)),
-                              localDrop["target"] as? String == String(target.dropFirst("launcher.item.".count)),
+                              localDrop["target"] as? String == (folderExit ? "folder.move-out":String(target.dropFirst("launcher.item.".count))),
                               localDrop["accepted"] as? Bool == true else{
                             finish("fail_local_pointer_drop_"+label);return
                         }
@@ -1164,6 +1217,55 @@ private enum LauncherHostedHID{
                             probe("visible","launcher.item."+folderKey,"nativeSparseUnaffectedFolder"){
                                 probe("visible",tileID(84),"nativeSparseRestoredTarget"){
                                     report["nativeSparseModeOutcome"]="pass_automatic_folders_first_drag_preserved_mixed_gaps"
+                                    renameAndExtractGate(folder)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        func renameAndExtractGate(_ folder:String){
+            let renamed="QA Renamed Folder",oldID="folder:"+folder,newID="folder:"+renamed
+            probe("press","launcher.item."+oldID,"nativeOpenForRename"){
+                guard self.model.selectedFolder==folder else{finish("fail_open_for_rename");return}
+                probe("press","launcher.folder.rename","nativeRenameBegin"){
+                    probe("press","launcher.folder.rename.field","nativeRenameField"){
+                        guard let panel=self.panel,panel.isKeyWindow,
+                              self.model.selectedFolder==folder,
+                              let editor=panel.firstResponder as? NSTextView,editor.isFieldEditor,
+                              editor.string==folder else{finish("inconclusive_folder_editor");return}
+                        // Type via the actual owned AppKit field editor of the
+                        // SwiftUI TextField. Never assign the model or test draft.
+                        editor.selectAll(nil);editor.insertText(renamed,replacementRange:editor.selectedRange())
+                        report["nativeFolderRenameFieldInput"]=editor.string==renamed
+                        guard editor.string==renamed else{finish("fail_folder_editor_input");return}
+                        probe("press","launcher.folder.rename.save","nativeRenameSave"){
+                            guard self.model.selectedFolder==renamed,
+                                  self.model.organizer.folders[entries[82].id]==renamed,
+                                  self.model.organizer.folders[entries[83].id]==renamed,
+                                  self.model.organizer.folders[entries[86].id]==renamed,
+                                  self.model.organizer.rootOrder?.contains(oldID)==false,
+                                  self.model.organizer.rootOrder?.contains(newID)==true,
+                                  self.model.organizer.freeSlots?[oldID]==nil,
+                                  self.model.organizer.freeSlots?[newID]==5 else{
+                                finish("fail_native_folder_rename");return
+                            }
+                            report["nativeFolderRenamePreservedSparse"]=true
+                            dragProbe(tileID(86),"launcher.folder.move-out",targetX:0.5,label:"nativeExtractFolderMember"){
+                                guard self.model.selectedFolder==nil,self.model.freePlacementActive,
+                                      self.model.organizer.folders[entries[86].id]==nil,
+                                      self.model.organizer.folders[entries[82].id]==renamed,
+                                      self.model.organizer.folders[entries[83].id]==renamed,
+                                      self.model.organizer.freeSlots?[newID]==5,
+                                      self.model.organizer.freeSlots?["app:"+entries[86].id]==6,
+                                      self.model.freeGridCells.count>6,
+                                      self.model.freeGridCells[5].item?.id==newID,
+                                      self.model.freeGridCells[6].item?.app?.id==entries[86].id else{
+                                    finish("fail_native_folder_extract");return
+                                }
+                                probe("visible",tileID(86),"nativeExtractedAppVisible"){
+                                    report["nativeFolderExtractPreservedSparse"]=true
                                     self.model.launcherFreePlacement=false
                                     scrollGate()
                                 }
@@ -1181,12 +1283,14 @@ private enum LauncherHostedHID{
             settle{
                 dragProbe(tileID(82),tileID(83),targetX:0.5,label:"nativeCreateFolder"){
                     guard let folder=self.model.organizer.folders[entries[82].id],
+                          folder==L("Office","Офис"),
                           self.model.organizer.folders[entries[83].id]==folder,
                           self.model.launcherOrdering == .custom,
                           self.model.launchItems.contains(where:{$0.folder==folder && $0.members.count==2}) else{
                         finish("fail_native_create_folder");return
                     }
                     report["nativeFolderCreationAndAutoCustom"]=true
+                    report["nativeFolderAutomaticName"]=folder
                     let created="launcher.item.folder:"+folder
                     dragProbe(tileID(86),created,targetX:0.5,label:"nativeJoinFolder"){
                         guard self.model.organizer.folders[entries[86].id]==folder,
@@ -1330,11 +1434,13 @@ private enum LauncherHostedHID{
                 if let esc=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:now,windowNumber:active.windowNumber,context:nil,characters:"\u{1B}",charactersIgnoringModifiers:"\u{1B}",isARepeat:false,keyCode:UInt16(kVK_Escape)){
                     NSApp.sendEvent(esc)
                 }
+                report["menuBarReleasedControllerOnEscape"]=self.panel==nil && self.surface==nil
                 report["menuBarRestoredOnEscape"]=(!active.isVisible && active.level == .floating && active.launcherFrameScope==nil && !self.isShowing && NSApp.presentationOptions==originalPresentation)
                 self.show(.launcher)
                 settle{
                     guard let activated=self.panel,activated.isVisible,activated.isKeyWindow else{finish("inconclusive_launch_callback_panel");return}
                     self.model.dismissAfterActivation?()
+                    report["menuBarReleasedControllerOnActivation"]=self.panel==nil && self.surface==nil
                     report["menuBarRestoredOnLaunchCallback"]=(!activated.isVisible && activated.level == .floating && activated.launcherFrameScope==nil && NSApp.presentationOptions==originalPresentation)
                     self.show(.launcher)
                     settle{
@@ -1346,6 +1452,7 @@ private enum LauncherHostedHID{
                         // runner, not an unrelated application's windows.
                         NSApp.hide(nil)
                         settle{
+                            report["menuBarReleasedControllerOnHide"]=self.panel==nil && self.surface==nil
                             report["menuBarRestoredOnOwnAppHide"]=(!resigned.isVisible && resigned.level == .floating && resigned.launcherFrameScope==nil && !self.isShowing && NSApp.isHidden && NSApp.presentationOptions==originalPresentation)
                             report["menuBarAppInactiveAfterOwnHide"]=(!NSApp.isActive)
                             let lifecycle=["menuBarRestoredOnSettings","menuBarRestoredOnEscape","menuBarRestoredOnLaunchCallback","menuBarRetainedOnStaleResign","menuBarRestoredOnOwnAppHide"].allSatisfy{report[$0] as? Bool == true}
@@ -1419,6 +1526,8 @@ private enum LauncherHostedHID{
         if switchModifierDown{_ = postSwitchKey(switchModifierKey,down:false,flags:[],modifier:true);switchModifierDown=false}
         keys?.stop();commandTab?.stop();removeMonitors();model.capture.stop()
         if let target=switchTarget,!target.isTerminated{_ = target.terminate()}
+        if let end=ModeResourceSample.read(){switchPerfSamples.append(end)}
+        if let metrics=ModeResourceSample.interval(switchPerfSamples){switchReport["modeResources"]=metrics}
         switchReport["outcome"]=outcome
         switchReport["globalShortcutPresses"]=switchPresses
         if switchMode == .option{switchReport["carbonPresses"]=switchPresses}
@@ -1538,6 +1647,7 @@ private enum LauncherHostedHID{
             }
             self.switchReport["shortcutConflicts"]=conflicts
             guard conflicts==0,self.switchFixtureFront(proc) else{self.finishSwitchFixture("inconclusive_shortcut_registration",to:folder);return}
+            if let start=ModeResourceSample.read(){self.switchPerfSamples=[start]}
             guard self.postSwitchKey(self.switchModifierKey,down:true,flags:self.switchModifierFlags,modifier:true) else{self.finishSwitchFixture("inconclusive_post",to:folder);return}
             self.switchModifierDown=true
             self.switchWait(1,condition:{self.switchMode.held(NSEvent.modifierFlags)}){held in
@@ -1547,6 +1657,7 @@ private enum LauncherHostedHID{
                     self.finishSwitchFixture("inconclusive_post_tab",to:folder);return
                 }
                 self.switchWait(3,condition:{self.switchPresses==1 && self.isShowing && self.panel?.isKeyWindow==true && self.switchFixtureOwnFront() && self.model.selected==eb.id}){opened in
+                    if let sample=ModeResourceSample.read(){self.switchPerfSamples.append(sample)}
                     self.switchReport["panelKeyAndBSelectedBeforeRelease"]=opened
                     // Independent component outcomes: distinguish activation, rendering and selection.
                     self.switchReport["panelShowing"]=self.isShowing
@@ -1569,6 +1680,7 @@ private enum LauncherHostedHID{
                     }
                     if self.switchMode == .option {
                         self.switchWait(3,condition:{self.model.thumbnails[eb.id] != nil || self.model.thumbnailOutcome != nil}){_ in
+                            if let sample=ModeResourceSample.read(){self.switchPerfSamples.append(sample)}
                             self.switchReport["thumbnailCaptureStatus"]=String(describing:self.model.thumbnailOutcome)
                             self.switchReport["thumbnailDiagnostics"]=self.model.capture.diagnostics
                             self.switchReport["thumbnailCount"]=self.model.thumbnails.count

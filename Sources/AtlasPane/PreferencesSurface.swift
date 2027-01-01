@@ -96,8 +96,8 @@ struct PreferencesSurface:View {
     }
     @ViewBuilder private var generalSection:some View{
         Section(L("Permissions","Разрешения")){
-            permissionRow(L("Accessibility","Универсальный доступ"),detail:L("General access for listing and focusing windows.","Общий доступ для списка окон и переключения."),kind:.accessibility,granted:model.trusted,request:model.requestAX,settings:model.openAXSettings)
-            permissionRow(L("Window management","Управление окнами"),detail:L("Shares Accessibility; individual apps may still deny access.","Использует тот же универсальный доступ; отдельные приложения могут ограничить управление."),kind:.accessibility,granted:model.trusted,request:model.requestAX,settings:model.openAXSettings)
+            permissionRow(model.windowAccessTitle,detail:model.windowAccessDetail,kind:.accessibility,granted:model.trusted,request:model.requestAX,settings:model.openAXSettings)
+            permissionRow(L("Window management","Управление окнами"),detail:L("Uses the same access; only authorized apps can be controlled.","Использует тот же доступ; управление только разрешёнными приложениями."),kind:.accessibility,granted:model.trusted,request:model.requestAX,settings:model.openAXSettings)
             permissionRow(L("Screen recording (optional)","Запись экрана (необязательно)"),detail:model.screenAccessDetail,kind:.screenCapture,granted:model.screenGranted,request:model.requestScreen,settings:model.openScreenSettings)
             Toggle(L("Show window thumbnails","Показывать миниатюры окон"),isOn:$model.captureEnabled)
             if model.switcherShortcut == .command {
@@ -122,18 +122,21 @@ struct PreferencesSurface:View {
         }
     }
     private func permissionRow(_ title:String,detail:String,kind:PrivacyPermission,granted:Bool,request:@escaping()->Void,settings:@escaping()->Void)->some View {
-        VStack(alignment:.leading,spacing:4){
+        let allGranted=kind == .accessibility ? model.windowAccessScope == .allApplications:granted
+        let partial=kind == .accessibility && model.windowAccessScope == .selectedApplications
+        let status=kind == .accessibility ? model.windowAccessStatus:(granted ? L("Granted","Разрешено"):L("Not confirmed","Не подтверждено"))
+        return VStack(alignment:.leading,spacing:4){
             HStack(alignment:.top,spacing:10){
-                Image(systemName:granted ? "checkmark.circle.fill":"lock.shield")
-                    .foregroundStyle(granted ? Color.green:Color.secondary)
+                Image(systemName:allGranted ? "checkmark.circle.fill":(partial ? "exclamationmark.circle":"lock.shield"))
+                    .foregroundStyle(allGranted ? Color.green:(partial ? Color.orange:Color.secondary))
                     .frame(width:18).accessibilityHidden(true)
                 VStack(alignment:.leading,spacing:3){
                     Text(title)
                     Text(detail).font(.caption).foregroundStyle(.secondary)
                 }.fixedSize(horizontal:false,vertical:true)
                 Spacer(minLength:6)
-                Text(granted ? L("Granted","Разрешено"):L("Not confirmed","Не подтверждено"))
-                    .font(.caption).foregroundStyle(granted ? Color.green:Color.secondary)
+                Text(status)
+                    .font(.caption).foregroundStyle(allGranted ? Color.green:(partial ? Color.orange:Color.secondary))
             }
             HStack{
                 Spacer(minLength:0)
@@ -141,7 +144,7 @@ struct PreferencesSurface:View {
                     Button(L("Request","Запросить"),action:request)
                         .accessibilityLabel(L("Request: ","Запросить: ")+title)
                 }
-                Button(L("Settings","Настройки"),action:settings)
+                Button(kind == .accessibility && model.usesGranularAX ? L("Choose apps in Settings","Выбрать приложения в настройках"):L("Settings","Настройки"),action:settings)
                     .accessibilityLabel(L("Open settings: ","Открыть настройки: ")+title)
             }
         }
@@ -166,7 +169,7 @@ struct PreferencesSurface:View {
             if model.switcherShortcut == .command {
                 Text(L("Command-Tab replaces the macOS switcher only while AtlasPane is running and authorized. Protected input or system restrictions may keep the macOS switcher active.","⌘Tab заменяет переключатель macOS только при запущенном AtlasPane с разрешениями. При защищённом вводе или ограничениях системы может работать системный переключатель.")).font(.caption).foregroundStyle(.secondary)
                 if !model.commandTabReady {
-                    Label(L("Command-Tab unavailable. Check permissions or choose another shortcut.","⌘Tab недоступен. Проверь разрешения или выбери другое сочетание."),systemImage:"exclamationmark.triangle").foregroundStyle(.orange).font(.caption)
+                    Label(model.usesGranularAX && model.windowAccessScope != .allApplications ? L("AtlasPane leaves Command-Tab to macOS while access is limited. Choose Option-Tab.","При ограниченном доступе AtlasPane оставляет ⌘Tab системе. Выбери ⌥Tab."):L("Command-Tab unavailable. Check permissions or choose another shortcut.","⌘Tab недоступен. Проверь разрешения или выбери другое сочетание."),systemImage:"exclamationmark.triangle").foregroundStyle(.orange).font(.caption)
                     Button(L("Open permissions","Открыть разрешения")){model.preferenceSection = .general}
                 }
             }
@@ -199,9 +202,11 @@ struct PreferencesSurface:View {
                 }
                 Button{model.loadWindows()}label:{Image(systemName:"arrow.clockwise")}.disabled(model.loadingWindows)
             }
-            if !model.trusted{
+            if model.windowAccessScope != .allApplications{
+                Text(model.trusted ? L("Only authorized apps are shown.","Показаны только разрешённые приложения."):model.windowAccessShortDetail)
+                    .font(.caption).foregroundStyle(.secondary)
                 if model.canRequest(.accessibility){Button(L("Request Accessibility","Запросить управление окнами")){model.requestAX()}}
-                Button(L("Open Accessibility settings","Открыть настройки управления окнами")){model.openAXSettings()}
+                Button(model.usesGranularAX ? L("Choose apps in Settings","Выбрать приложения в настройках"):L("Open Accessibility settings","Открыть настройки управления окнами")){model.openAXSettings()}
             }
             LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:8),count:4),spacing:8){
                 ForEach(Placement.grid){p in
@@ -238,6 +243,10 @@ struct PreferencesSurface:View {
     @ViewBuilder private var snapSection:some View{
         Section(L("Snap areas","Области привязки")){
             Toggle(L("Snap windows by dragging title bars","Привязка окон за заголовок"),isOn:$model.dragEnabled)
+            if model.usesGranularAX && model.windowAccessScope != .allApplications{
+                Text(L("AtlasPane does not monitor global drags while access is limited; window layouts still work for authorized apps.","При ограниченном доступе AtlasPane не отслеживает глобальное перетаскивание; раскладки работают для разрешённых приложений."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             HStack{Text(L("Gap between windows","Отступы между окнами"));Slider(value:$model.gap,in:0...40,step:1);Text("\(Int(model.gap)) pt").monospacedDigit()}
         }
         Section(L("Quick commands","Быстрые команды")){

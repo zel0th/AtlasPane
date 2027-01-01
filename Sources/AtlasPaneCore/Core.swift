@@ -114,9 +114,12 @@ public enum Search {
 }
 public struct AppEntry: Codable, Hashable, Identifiable {
     public let path: String, name: String, bundleID: String
+    // Optional for decoding existing fixtures/catalog records. Read once during discovery.
+    public let category:String?
     public var id: String { path }
-    public init(path: String, name: String, bundleID: String) {
+    public init(path: String, name: String, bundleID: String, category:String?=nil) {
         self.path = path; self.name = name; self.bundleID = bundleID
+        self.category=category.map{String($0.prefix(128))}
     }
 }
 public struct Organizer: Codable, Equatable {

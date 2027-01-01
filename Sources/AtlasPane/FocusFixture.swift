@@ -151,6 +151,12 @@ import AtlasPaneCore
     // remain unchanged. Never calculate the expected half via production
     // FractionFrame, which would hide a shared geometry error.
     private func checkPlacement(_ entry:WindowEntry){
+        var perfSamples:[ModeResourceSample]=[]
+        if let start=ModeResourceSample.read(){perfSamples.append(start)}
+        defer{
+            if let end=ModeResourceSample.read(){perfSamples.append(end)}
+            if let metrics=ModeResourceSample.interval(perfSamples){report["layoutModeResources"]=metrics}
+        }
         report["layoutOutcome"]="inconclusive_layout_preflight"
         report["screenRecordingPreflight"]=CGPreflightScreenCaptureAccess()
         guard let a,let b,let target,let app=entry.app,target.isRunning,
@@ -170,6 +176,7 @@ import AtlasPaneCore
             return rows.contains{CFEqual($0,a)} && rows.contains{CFEqual($0,b)}
         }
         func observe(_ label:String,_ accepted:Bool,_ expected:CGRect)->Bool {
+            if let sample=ModeResourceSample.read(){perfSamples.append(sample)}
             let bFrame=AX.frame(b),aFrame=AX.frame(a)
             let actualOK=near(bFrame,expected),controlOK=near(aFrame,control)
             func rect(_ frame:CGRect)->[Double] {

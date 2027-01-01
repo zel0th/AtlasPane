@@ -99,7 +99,7 @@ final class CommandTabMonitor {
         stop()
         // Do not attempt a potentially prompting tap unless the explicit
         // access preflights are already positive.
-        guard AXIsProcessTrusted(),CGPreflightListenEventAccess() else{return false}
+        guard PlatformWindowAccess.permitsConsumingTap(),CGPreflightListenEventAccess() else{return false}
         let mask=CGEventMask(1)<<CGEventType.keyDown.rawValue
         guard let tap=CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,options:.defaultTap,
             eventsOfInterest:mask,callback:{_,type,event,context in
@@ -114,8 +114,12 @@ final class CommandTabMonitor {
                     return Unmanaged.passUnretained(event)
                 }
                 let flags=event.flags
-                guard SwitcherShortcut.command.matches(command:flags.contains(.maskCommand),option:flags.contains(.maskAlternate),control:flags.contains(.maskControl)),
-                      AXIsProcessTrusted() else{return Unmanaged.passUnretained(event)}
+                guard SwitcherShortcut.command.matches(command:flags.contains(.maskCommand),option:flags.contains(.maskAlternate),control:flags.contains(.maskControl)) else{return Unmanaged.passUnretained(event)}
+                guard PlatformWindowAccess.permitsConsumingTap(),CGPreflightListenEventAccess() else{
+                    // No longer authorized: leave the OS shortcut untouched.
+                    DispatchQueue.main.async{[weak owner] in owner?.onUnavailable()}
+                    return Unmanaged.passUnretained(event)
+                }
                 let command:Command=flags.contains(.maskShift) ? .windowsBack:.windows
                 DispatchQueue.main.async{[weak owner] in owner?.onPress(command)}
                 return nil
@@ -142,7 +146,7 @@ final class CommandTabMonitor {
     init(engine:WindowEngine){self.engine=engine}
     func configure(enabled:Bool) {
         stop()
-        guard enabled,WindowEngine.trusted else{return}
+        guard enabled,PlatformWindowAccess.permitsGlobalEventMonitor() else{return}
         monitor=NSEvent.addGlobalMonitorForEvents(matching:[.leftMouseDown,.leftMouseDragged,.leftMouseUp]) { [weak self] event in
             // AppKit delivers event monitor callbacks on the main thread.
             MainActor.assumeIsolated {self?.handle(event)}
@@ -152,7 +156,9 @@ final class CommandTabMonitor {
     private func handle(_ event:NSEvent) {
         let pointer=WindowEngine.pointer()
         switch event.type {
-        case .leftMouseDown:down=pointer;candidate=nil
+        case .leftMouseDown:
+            guard PlatformWindowAccess.permitsGlobalEventMonitor() else{stop();return}
+            down=pointer;candidate=nil
         case .leftMouseDragged:
             guard candidate==nil,let start=down,hypot(pointer.x-start.x,pointer.y-start.y)>10 else{return}
             guard let e=engine.focused(),let w=e.element,let frame=AX.frame(w),!e.fullscreen,!e.minimized,
@@ -164,9 +170,9 @@ final class CommandTabMonitor {
             candidate=(e,frame)
         case .leftMouseUp:
             defer{down=nil;candidate=nil}
-            guard let (e,before)=candidate,let w=e.element,let after=AX.frame(w),
+            guard let (e,before)=candidate,let w=e.element,
                   let current=engine.focused(),let live=current.element,CFEqual(w,live),
-                  current.app?.processIdentifier==e.app?.processIdentifier,
+                  current.app?.processIdentifier==e.app?.processIdentifier,let after=AX.frame(live),
                   hypot(after.minX-before.minX,after.minY-before.minY)>4,
                   abs(after.width-before.width)<6,abs(after.height-before.height)<6 else{return}
             let displays=WindowEngine.displayFrames
@@ -195,7 +201,8 @@ enum AppCatalog {
                     let localized=bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String
                     let name=localized ?? bundle.object(forInfoDictionaryKey:"CFBundleDisplayName") as? String ??
                         bundle.object(forInfoDictionaryKey:"CFBundleName") as? String ?? u.deletingPathExtension().lastPathComponent
-                    result.append(AppEntry(path:canonical,name:name,bundleID:bundle.bundleIdentifier ?? ""))
+                    let category=bundle.object(forInfoDictionaryKey:"LSApplicationCategoryType") as? String
+                    result.append(AppEntry(path:canonical,name:name,bundleID:bundle.bundleIdentifier ?? "",category:category))
                 } else if depth<2,u.pathExtension.isEmpty,
                           let values=try? u.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey]),
                           values.isDirectory==true,values.isSymbolicLink != true {
@@ -210,11 +217,24 @@ enum AppCatalog {
 
 @MainActor final class IconCache {
     private let cache=NSCache<NSString,NSImage>()
+#if ATLAS_MODE_QA
+    private(set) var qaModeIconHits=0,qaModeIconMisses=0
+    private(set) var qaModeDistinctFiles=Set<String>()
+#endif
     init(){cache.countLimit=192;cache.totalCostLimit=48*1024*1024}
     func icon(path:String?,bundleID:String?=nil,fixtureSymbol:String="app.fill",pixelSize:Int=128)->NSImage {
         let pixels=pixelSize<=64 ? 64 : pixelSize<=128 ? 128 : 256
         let key=(path.map{"file:"+$0} ?? "symbol:"+fixtureSymbol)+":"+String(pixels)
-        if let existing=cache.object(forKey:key as NSString){return existing}
+        if let existing=cache.object(forKey:key as NSString){
+#if ATLAS_MODE_QA
+            qaModeIconHits+=1
+#endif
+            return existing
+        }
+#if ATLAS_MODE_QA
+        qaModeIconMisses+=1
+        if let path,path.contains("/ModeApps/"){qaModeDistinctFiles.insert(path)}
+#endif
         let source=path.map{NSWorkspace.shared.icon(forFile:$0)} ?? NSImage(systemSymbolName:fixtureSymbol,accessibilityDescription:nil) ?? NSImage(size:NSSize(width:48,height:48))
         // Synthetic symbols remain vector; real file icons get one concrete
         // HiDPI raster instead of an NSImage drawing closure on every draw.
@@ -234,6 +254,13 @@ enum AppCatalog {
     // Only the explicit synthetic fixture resolves a fixed set of system bundle IDs.
     // No application inventory or user content is read by the fixture.
     func fixturePath(bundleID:String)->String?{
+#if ATLAS_MODE_QA
+        if ProcessInfo.processInfo.environment["ATLAS_MODE_QA"]=="1",
+           Bundle.main.bundleIdentifier=="com.zel0th.AtlasPane.QAMode",
+           bundleID.hasPrefix("demo.atlas.mode."),let n=Int(bundleID.dropFirst("demo.atlas.mode.".count)),(0..<128).contains(n){
+            return Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("ModeApps").appendingPathComponent(String(format:"Fixture%03d.app",n)).path
+        }
+#endif
         guard bundleID.hasPrefix("com.apple.") else{return nil}
         return NSWorkspace.shared.urlForApplication(withBundleIdentifier:bundleID)?.path
     }

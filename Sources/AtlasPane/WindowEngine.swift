@@ -62,6 +62,9 @@ enum AX {
     }
 }
 
+struct WindowAccessTarget {
+    let bundleID:String,name:String,pid:pid_t,launchDate:Date
+}
 @MainActor final class WindowEngine {
     // Keep only a bounded list of windows we've explicitly moved. Match using
     // the live AX identity, exact process instance, and launch date, never a recycled PID.
@@ -82,8 +85,9 @@ enum AX {
         }
     }
     deinit { if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) } }
-    static var trusted: Bool { AXIsProcessTrusted() }
+    static var trusted: Bool { PlatformWindowAccess.scope().permitsWindowActions }
     static func requestAccessibility() {
+        guard !PlatformWindowAccess.isGranular else{return}
         let prompt=kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         _ = AXIsProcessTrustedWithOptions([prompt:true] as CFDictionary)
     }
@@ -102,6 +106,19 @@ enum AX {
         }
     }
     func rememberFrontmost(){remember(NSWorkspace.shared.frontmostApplication)}
+    // The accessory panel itself does not replace lastFront. A button
+    // explicitly identifies this application before prompting for only it.
+    func permissionTarget()->WindowAccessTarget?{
+        guard PlatformWindowAccess.isGranular,let app=eligibleFront(lastFront),
+              let id=app.bundleIdentifier,!id.isEmpty,let launched=app.launchDate else{return nil}
+        return .init(bundleID:id,name:app.localizedName ?? id,pid:app.processIdentifier,launchDate:launched)
+    }
+    func requestTarget(_ target:WindowAccessTarget)->Bool{
+        guard let live=NSRunningApplication(processIdentifier:target.pid),!live.isTerminated,
+              live.bundleIdentifier==target.bundleID,live.launchDate==target.launchDate else{return false}
+        guard !PlatformWindowAccess.allows(bundleID:target.bundleID) else{return true}
+        return PlatformWindowAccess.requestTarget(bundleID:target.bundleID)
+    }
 
     static func quartz(_ rect:CGRect)->CGRect {
         // NSScreen.first is the screen with the menu bar (Quartz global origin), not
@@ -122,11 +139,11 @@ enum AX {
     private struct CGInfo {
         let id: CGWindowID, pid: pid_t, frame: CGRect, title: String, rank: Int
     }
-    nonisolated private static func onScreenInfo()->[CGInfo] {
+    nonisolated private static func onScreenInfo(allowedPIDs:Set<pid_t>)->[CGInfo] {
         guard let values=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] else {return []}
         return values.enumerated().compactMap { i,d in
             guard (d[kCGWindowLayer as String] as? NSNumber)?.intValue==0,
-                  let pid=(d[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let pid=(d[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,allowedPIDs.contains(pid),
                   let id=(d[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                   let b=d[kCGWindowBounds as String] as? NSDictionary,
                   let f=CGRect(dictionaryRepresentation:b as CFDictionary),f.width>0,f.height>0 else {return nil}
@@ -166,21 +183,31 @@ enum AX {
         }
     }
     nonisolated private static func collect(apps:[NSRunningApplication],recent:[pid_t])->[WindowEntry] {
-        let cg=onScreenInfo()
+        // Budget includes non-prompting per-target preflights. On modern
+        // macOS, an authorization for one app never authorizes a different
+        // app's AX queries or window-title processing.
+        let deadline=ProcessInfo.processInfo.systemUptime+1.5
+        let granular=PlatformWindowAccess.isGranular
+        var allowedApps:[NSRunningApplication]=[]
+        for app in apps {
+            if ProcessInfo.processInfo.systemUptime>deadline{break}
+            guard !app.isTerminated,!granular || PlatformWindowAccess.allows(bundleID:app.bundleIdentifier) else{continue}
+            allowedApps.append(app)
+        }
+        let cg=onScreenInfo(allowedPIDs:Set(allowedApps.map(\.processIdentifier)))
         let candidates=cg.map{CaptureCandidate(id:$0.id,pid:$0.pid,frame:$0.frame,title:$0.title)}
         var result:[WindowEntry]=[]
-        // A slow/unresponsive application may time out: cap total elapsed
-        // catalogue work in addition to the individual AX timeout.
-        let deadline=ProcessInfo.processInfo.systemUptime+1.5
         let pidRanks=Dictionary(cg.map{($0.pid,$0.rank)},uniquingKeysWith:min)
         let mru=Dictionary(recent.enumerated().map{($0.element,$0.offset)},uniquingKeysWith:min)
-        let ordered=apps.sorted{a,b in
+        let ordered=allowedApps.sorted{a,b in
             let ap=pidRanks[a.processIdentifier] ?? Int.max,bp=pidRanks[b.processIdentifier] ?? Int.max
             if ap != bp{return ap<bp}
             return (mru[a.processIdentifier] ?? Int.max)<(mru[b.processIdentifier] ?? Int.max)
         }
         for app in ordered {
             if ProcessInfo.processInfo.systemUptime>deadline {break}
+            // Grants can change after the snapshot above.
+            guard !app.isTerminated,!granular || PlatformWindowAccess.allows(bundleID:app.bundleIdentifier) else{continue}
             let ax=AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(ax,0.12)
             guard let windows=AX.get(ax,kAXWindowsAttribute) as? [AXUIElement] else {continue}
@@ -207,25 +234,31 @@ enum AX {
         }
     }
     func focused()->WindowEntry? {
-        guard Self.trusted else {return nil}
         // The menu bar or our accessory panel can be frontmost. Retain the
         // previous regular application, but do not fall back from an actual
         // regular app with no focused window to an unrelated application.
         let front=eligibleFront(NSWorkspace.shared.frontmostApplication)
-        guard let app=front ?? eligibleFront(lastFront) else{return nil}
+        guard let app=front ?? eligibleFront(lastFront), PlatformWindowAccess.allows(bundleID:app.bundleIdentifier) else{return nil}
         let ax=AXUIElementCreateApplication(app.processIdentifier); AXUIElementSetMessagingTimeout(ax,0.15)
         guard let window=AX.element(ax,kAXFocusedWindowAttribute) else { return nil }
         AXUIElementSetMessagingTimeout(window,0.12)
         guard AX.string(window,kAXRoleAttribute)==kAXWindowRole else{return nil}
         return Self.info(app,window,[])
     }
+    // Reject stale process identity and revoked target grants before any
+    // AX action or app hide/unhide. This is advisory; the OS enforces each
+    // actual AX operation even if the result changes between checks.
+    private func permits(_ entry:WindowEntry)->Bool{
+        guard let app=entry.app,!app.isTerminated,
+              let live=NSRunningApplication(processIdentifier:app.processIdentifier),
+              !live.isTerminated,live.isEqual(app),live.launchDate==app.launchDate else{return false}
+        return PlatformWindowAccess.allows(bundleID:live.bundleIdentifier)
+    }
     func activate(_ entry:WindowEntry)->Bool {
         // The catalog is only a snapshot. A process can remain alive after
         // its selected window closes; activating the process alone would
         // bring a different window forward and falsely report success.
-        guard Self.trusted,let app=entry.app,!app.isTerminated,let w=entry.element,
-              let liveApp=NSRunningApplication(processIdentifier:app.processIdentifier),
-              !liveApp.isTerminated,liveApp.isEqual(app),liveApp.launchDate==app.launchDate else{return false}
+        guard permits(entry),let app=entry.app,let w=entry.element else{return false}
         let ax=AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(ax,0.12)
         AXUIElementSetMessagingTimeout(w,0.12)
@@ -252,25 +285,25 @@ enum AX {
         return (activated || app.isActive) && (raised || madeMain)
     }
     func minimize(_ entry:WindowEntry)->Bool {
-        guard Self.trusted,let w=entry.element else{return false}
+        guard permits(entry),let w=entry.element else{return false}
         return AX.set(w,kAXMinimizedAttribute,AX.bool(w,kAXMinimizedAttribute) ? kCFBooleanFalse:kCFBooleanTrue)
     }
     func fullscreen(_ entry:WindowEntry)->Bool {
-        guard Self.trusted,let w=entry.element else{return false}
+        guard permits(entry),let w=entry.element else{return false}
         return AX.set(w,"AXFullScreen",AX.bool(w,"AXFullScreen") ? kCFBooleanFalse:kCFBooleanTrue)
     }
     func close(_ entry:WindowEntry)->Bool {
-        guard Self.trusted,let w=entry.element,let button=AX.element(w,kAXCloseButtonAttribute) else{return false}
+        guard permits(entry),let w=entry.element,let button=AX.element(w,kAXCloseButtonAttribute) else{return false}
         AXUIElementSetMessagingTimeout(button,0.12)
         return AX.action(button,kAXPressAction)
     }
-    func hide(_ entry:WindowEntry) { if Self.trusted { entry.app?.hide() } }
+    func hide(_ entry:WindowEntry) { if permits(entry) { entry.app?.hide() } }
     private func same(_ u:Undo,_ e:WindowEntry)->Bool {
         guard let app=e.app,!app.isTerminated,let element=e.element else{return false}
         return u.pid==app.processIdentifier && u.launched==app.launchDate && CFEqual(u.element,element)
     }
     func resize(_ e:WindowEntry,to target:CGRect,remember:Bool=true)->Bool {
-        guard Self.trusted,let w=e.element,let app=e.app,!app.isTerminated,
+        guard permits(e),let w=e.element,let app=e.app,!app.isTerminated,
               !AX.bool(w,"AXFullScreen"),!AX.bool(w,kAXMinimizedAttribute),
               let original=AX.frame(w),AX.settable(w,kAXPositionAttribute),AX.settable(w,kAXSizeAttribute),
               target.width>0,target.height>0,[target.minX,target.minY,target.width,target.height].allSatisfy(\.isFinite) else{return false}
@@ -290,7 +323,7 @@ enum AX {
               abs(actual.width-target.width)<6 && abs(actual.height-target.height)<6
     }
     func place(_ e:WindowEntry, _ command:Placement,gap:CGFloat,displayIndex:Int?=nil)->Bool {
-        guard let w=e.element,let f=AX.frame(w) else{return false}
+        guard permits(e),let w=e.element,let f=AX.frame(w) else{return false}
         let areas=Self.workAreas
         guard let index=Geometry.screenIndex(for:f,areas:areas) else{return false}
         if command == .restore {
@@ -310,14 +343,14 @@ enum AX {
         return resize(e,to:target)
     }
     func custom(_ e:WindowEntry,_ fraction:FractionFrame,gap:CGFloat)->Bool {
-        guard let w=e.element,let f=AX.frame(w),let i=Geometry.screenIndex(for:f,areas:Self.workAreas),
+        guard permits(e),let w=e.element,let f=AX.frame(w),let i=Geometry.screenIndex(for:f,areas:Self.workAreas),
               let target=fraction.frame(in:Self.workAreas[i],gap:gap) else{return false}
         return resize(e,to:target)
     }
     func saveLayout(name:String,windows:[WindowEntry])->SavedLayout {
         let areas=Self.workAreas, ids=Self.displayIDs
         let slots=windows.compactMap {w -> LayoutSlot? in
-            guard !w.bundleID.isEmpty,!w.title.isEmpty,!w.minimized,!w.fullscreen,let f=w.element.flatMap(AX.frame),
+            guard permits(w),!w.bundleID.isEmpty,!w.title.isEmpty,!w.minimized,!w.fullscreen,let f=w.element.flatMap(AX.frame),
                   let i=Geometry.screenIndex(for:f,areas:areas), let r=FractionFrame.from(f,in:areas[i]) else{return nil}
             guard ids.indices.contains(i),let id=ids[i] else{return nil}
             return LayoutSlot(bundleID:w.bundleID,title:w.title,displayIndex:i,fraction:r,displayID:id)
@@ -362,15 +395,21 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
         stop()
         diagnostics=["inputEntries":entries.count]
         guard CGPreflightScreenCaptureAccess() else{finish(.noPermission);return}
-        let targets=Array(entries.compactMap {e -> Target? in
-            guard let app=e.app else{diagnostics["missingApp",default:0]+=1;return nil}
-            guard !app.isTerminated else{diagnostics["terminatedApp",default:0]+=1;return nil}
-            guard let launched=app.launchDate else{diagnostics["missingLaunchDate",default:0]+=1;return nil}
-            guard let id=e.captureID else{diagnostics["missingCaptureID",default:0]+=1;return nil}
-            guard let frame=e.frame else{diagnostics["missingFrame",default:0]+=1;return nil}
+        // Preserve order and the first 16 eligible targets, without probing
+        // every remaining app after the capture limit has already been reached.
+        var targets:[Target]=[]
+        targets.reserveCapacity(min(16,entries.count))
+        for e in entries {
+            if targets.count==16{break}
+            guard let app=e.app else{diagnostics["missingApp",default:0]+=1;continue}
+            guard !app.isTerminated else{diagnostics["terminatedApp",default:0]+=1;continue}
+            guard let launched=app.launchDate else{diagnostics["missingLaunchDate",default:0]+=1;continue}
+            guard let id=e.captureID else{diagnostics["missingCaptureID",default:0]+=1;continue}
+            guard let frame=e.frame else{diagnostics["missingFrame",default:0]+=1;continue}
+            guard !PlatformWindowAccess.isGranular || PlatformWindowAccess.allows(bundleID:app.bundleIdentifier) else{diagnostics["unauthorizedApp",default:0]+=1;continue}
             diagnostics["eligibleTargets",default:0]+=1
-            return Target(id:e.id,identity:CaptureIdentity(windowID:id,pid:app.processIdentifier,launchDate:launched,frame:frame,title:e.title),app:app)
-        }.prefix(16))
+            targets.append(Target(id:e.id,identity:CaptureIdentity(windowID:id,pid:app.processIdentifier,launchDate:launched,frame:frame,title:e.title),app:app))
+        }
         diagnostics["targets"]=targets.count
         guard !targets.isEmpty else{finish(.noTargets);return}
         requests.enqueue(Request(targets:targets,deliver:deliver,finish:finish))
@@ -387,7 +426,8 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
     private func sameLiveApp(_ target:Target)->Bool {
         let identity=target.identity
         guard let app=NSRunningApplication(processIdentifier:identity.pid),!app.isTerminated,
-              !target.app.isTerminated,app.isEqual(target.app),app.launchDate==identity.launchDate else{return false}
+              !target.app.isTerminated,app.isEqual(target.app),app.launchDate==identity.launchDate,
+              !PlatformWindowAccess.isGranular || PlatformWindowAccess.allows(bundleID:app.bundleIdentifier) else{return false}
         return true
     }
     // .optionIncludingWindow alone is not a documented one-window query:

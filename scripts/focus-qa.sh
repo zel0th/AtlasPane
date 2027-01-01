@@ -22,3 +22,16 @@ ATLAS_FOCUS_QA=1 "$scratch/AtlasPaneFocusDriver.app/Contents/MacOS/AtlasPane" \
   --qa-focus-output "$PWD/dist/focus-report/report.json"
 test -s dist/focus-report/report.json
 cat dist/focus-report/report.json
+
+python3 - <<'PY'
+import json,math,pathlib
+r=json.loads(pathlib.Path("dist/focus-report/report.json").read_text())
+if r.get("layoutOutcome")=="pass_left_right_restore_save_apply_exact_B":
+    m=r.get("layoutModeResources",{})
+    assert m.get("samples",0)>2 and m.get("elapsed_s",0)>0,m
+    assert math.isfinite(m["cpu_seconds"]) and m["cpu_seconds"]>=0,m
+    assert m["footprint_sampled_peak_bytes"]>=max(m["footprint_start_bytes"],m["footprint_end_bytes"])>0,m
+    assert m["lifetime_physical_peak_bytes"]>0,m
+else:
+    print("Layout resource measurement did not reach the exact positive-control operations:",r.get("layoutOutcome"))
+PY

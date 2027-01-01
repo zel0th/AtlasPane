@@ -36,6 +36,8 @@ launcher=json.loads((root/"report.json").read_text())
 perf=json.loads((root/"perf/report.json").read_text())
 assert launcher.get("hostedHIDPermitted") is True, launcher
 assert launcher.get("menuBarLifecycleOutcome")=="pass_owned_panel_geometry_and_dismissal_paths", launcher
+for key in ("menuBarReleasedControllerOnEscape","menuBarReleasedControllerOnActivation","menuBarReleasedControllerOnHide"):
+    assert launcher.get(key) is True,(key,launcher)
 assert launcher.get("menuBarRetainedOnStaleResign") is True and launcher.get("menuBarRestoredOnOwnAppHide") is True, launcher
 assert launcher.get("menuBarAppInactiveAfterOwnHide") is True, launcher
 assert launcher.get("menuBarScopedAboveMenuLevel") is True and launcher.get("presentationOptionsUnchanged") is True, launcher
@@ -48,6 +50,23 @@ assert launcher.get("nativeFolderCreationAndAutoCustom") is True and launcher.ge
 assert launcher.get("sortModeReturnsCustomOrder") is True and launcher.get("folderPlacementRoundTrip") is True and launcher.get("zeroUsageAlphabeticalTie") is True, launcher
 assert launcher.get("nativeSparseModeOutcome")=="pass_automatic_folders_first_drag_preserved_mixed_gaps", launcher
 assert launcher.get("nativeSparseCrossModeReorder") is True, launcher
+assert launcher.get("nativeFolderAutomaticName") in ("Office","Офис"), launcher
+assert launcher.get("nativeFolderRenameFieldInput") is True and launcher.get("nativeFolderRenamePreservedSparse") is True, launcher
+assert launcher.get("nativeFolderExtractPreservedSparse") is True, launcher
+for key in ("nativeOpenForRename","nativeRenameBegin","nativeRenameField","nativeRenameSave","nativeExtractedAppVisible"):
+    assert launcher.get(key,{}).get("deliveredOwnedPanel") is True, (key,launcher)
+e=launcher.get("nativeExtractFolderMember",{})
+assert e.get("action")=="hosted_owned_hid_pointer_drag" and e.get("ownedKeyPanel") is True and e.get("sourceAndTargetPanelTopmost") is True, e
+assert e.get("initialPathOwned") is True and e.get("cursorVerified") is True and e.get("driveOutcome")=="posted_owned_hid_sequence" and e.get("cleanup")=="none", e
+assert [e.get("postedMove"),e.get("postedDown"),e.get("postedDrag"),e.get("postedUp")]==[1,1,16,1], e
+assert e.get("observedButtonReleased") is True and e.get("ownedPanelRetained") is True and e.get("deliveredOwnedPanel") is True, e
+assert e.get("localDown",0)>0 and (e.get("localDrag",0)>0 or e.get("taggedWitnessComplete") is True) and (e.get("localUp",0)>0 or e.get("taggedWitnessComplete") is True), e
+if e.get("taggedWitnessComplete") is True:
+    assert all(e.get(k,0)>0 for k in ("taggedSessionDown","taggedSessionDrag","taggedSessionUp")), e
+drop=e.get("localPointerDrop",{})
+assert drop.get("accepted") is True and drop.get("insideRootExit") is True and drop.get("insideViewport") is False, drop
+assert drop.get("gestureSource")==drop.get("source") and "launcher.item."+drop.get("source","")==e.get("source"), drop
+assert drop.get("target")=="folder.move-out" and e.get("target")=="launcher.folder.move-out", e
 for key in ("nativeCreateFolder","nativeJoinFolder","nativeEdgeReorder","nativeSparseDenseReorder"):
     e=launcher.get(key,{})
     assert e.get("action")=="hosted_owned_hid_pointer_drag", (key,e)

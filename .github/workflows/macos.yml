@@ -1,7 +1,7 @@
 name: AtlasPane native presentation QA
 on:
   push:
-    branches: [codex/staged-0.1.3]
+    branches: [codex/staged-0.1.4]
   workflow_dispatch:
 permissions:
   contents: read
@@ -94,12 +94,24 @@ jobs:
           name: atlaspane-disposable-launcher-report
           path: dist/launcher-report
           if-no-files-found: warn
+      - name: Measure native modes and closed-panel release cycles
+        id: mode_profile
+        if: ${{ always() && !cancelled() && steps.package.outcome == 'success' }}
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/mode-profile-hosted.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: atlaspane-native-mode-profile
+          path: dist/mode-profile
+          if-no-files-found: warn
       - name: Upload verified release archive only after strict acceptance
-        if: ${{ success() && steps.unit.outcome == 'success' && steps.package.outcome == 'success' && steps.synthetic.outcome == 'success' && steps.switcher.outcome == 'success' && steps.launcher.outcome == 'success' }}
+        if: ${{ success() && steps.unit.outcome == 'success' && steps.package.outcome == 'success' && steps.synthetic.outcome == 'success' && steps.switcher.outcome == 'success' && steps.launcher.outcome == 'success' && steps.mode_profile.outcome == 'success' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: atlaspane-preview-0.1.3
+          name: atlaspane-preview-0.1.4
           path: |
-            dist/AtlasPane-0.1.3-macOS-arm64.zip
+            dist/AtlasPane-0.1.4-macOS-arm64.zip
             dist/SHA256SUMS
           if-no-files-found: error

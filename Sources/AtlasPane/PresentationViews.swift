@@ -48,16 +48,42 @@ struct WindowSwitchSurface:View {
                 if !model.trusted{
                     VStack(spacing:10){
                         Label(L("Allow window management","Разрешите управление окнами"),systemImage:"lock.shield").font(.headline)
+                        Text(model.windowAccessShortDetail).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            .fixedSize(horizontal:false,vertical:true)
                         if model.canRequest(.accessibility){Button(L("Request access","Запросить доступ")){model.requestAX()}}
-                        Button(L("Open Accessibility settings","Открыть настройки доступа")){model.openAXSettings()}
+                        if let target=model.permissionTarget{
+                            Button{model.requestTargetAX(target)}label:{
+                                Text(L("Request: ","Запросить: ")+target.name).lineLimit(1)
+                            }.help(L("Ask only for this application's windows","Запросить доступ только к окнам этого приложения"))
+                        }
+                        Button(model.usesGranularAX ? L("Choose apps in Settings","Выбрать приложения в настройках"):L("Open Accessibility settings","Открыть настройки доступа")){model.openAXSettings()}
                         Button(L("Check access","Проверить доступ")){model.checkPermissions()}
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 }else if rows.isEmpty{
                     VStack(spacing:8){
                         if model.loadingWindows{ProgressView().controlSize(.small)}
                         Text(model.loadingWindows ? L("Looking for windows…","Поиск окон…"):(model.query.isEmpty ? L("No windows","Нет окон"):L("No matching windows","Нет подходящих окон")))
+                        if !model.loadingWindows && model.windowAccessScope == .selectedApplications{
+                            Text(L("Only authorized apps are listed.","Показаны только разрешённые приложения.")).font(.caption).foregroundStyle(.secondary)
+                            Button(L("Choose apps in Settings","Выбрать приложения в настройках")){model.openAXSettings()}
+                            if let target=model.permissionTarget{
+                                Button{model.requestTargetAX(target)}label:{Text(L("Request: ","Запросить: ")+target.name).lineLimit(1)}
+                            }
+                        }
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 }else{
+                    if model.windowAccessScope == .selectedApplications{
+                        HStack{
+                            Label(L("Selected apps only","Только выбранные приложения"),systemImage:"lock.shield").font(.caption).foregroundStyle(.secondary)
+                            Spacer(minLength:4)
+                            if let target=model.permissionTarget{
+                                Button{model.requestTargetAX(target)}label:{
+                                    Text(L("Request: ","Запросить: ")+target.name).lineLimit(1)
+                                }.controlSize(.small)
+                            }
+                            Button(L("Settings","Настройки")){model.openAXSettings()}.controlSize(.small)
+                        }
+                    }
                     ScrollViewReader{proxy in
                         ScrollView {
                             let cols=SwitcherGrid.columns(count:rows.count,width:g.size.width,style:model.switcherStyle)
@@ -183,6 +209,7 @@ private final class LauncherDragGeometry {
     private(set) var tiles:[String:CGRect]=[:]
     private var tokens:[String:UUID]=[:]
     var viewport:CGRect = .null
+    var folderExit:CGRect = .null
     private var suppressedID:String?
     private var suppressedUntil:TimeInterval=0
     func record(_ id:String,token:UUID,rect:CGRect){
@@ -248,6 +275,10 @@ struct AppLaunchSurface:View {
     @State private var editApp:AppEntry?
     @State private var editFolder=false
     @State private var editText=""
+    @State private var renamingFolder:String?
+    @State private var folderTitleDraft=""
+    @State private var folderTitleError=false
+    @FocusState private var folderTitleFocused:Bool
     @State private var dragGeometry=LauncherDragGeometry()
     @FocusState private var searchFocused:Bool
     var body:some View {
@@ -299,8 +330,45 @@ struct AppLaunchSurface:View {
                                 Image(systemName:"chevron.left").font(.headline).frame(width:30,height:30)
                             }.buttonStyle(.plain).accessibilityLabel(L("Back to applications","К списку приложений"))
                                 .accessibilityIdentifier("launcher.back")
-                            Text(folder).font(.system(size:24,weight:.medium))
-                                .lineLimit(1)
+                            if renamingFolder==folder{
+                                TextField(L("Folder name","Название папки"),text:$folderTitleDraft)
+                                    .textFieldStyle(.roundedBorder).focused($folderTitleFocused)
+                                    .font(.system(size:18)).frame(maxWidth:250)
+                                    .onAppear{folderTitleFocused=true}
+                                    .accessibilityIdentifier("launcher.folder.rename.field")
+                                    .launcherFixtureRect("launcher.folder.rename.field",model:model)
+                                    .onSubmit{saveRename(folder)}
+                                Button{saveRename(folder)}label:{Image(systemName:"checkmark")}
+                                    .accessibilityLabel(L("Save","Сохранить"))
+                                    .accessibilityIdentifier("launcher.folder.rename.save")
+                                    .launcherFixtureRect("launcher.folder.rename.save",model:model)
+                                    .buttonStyle(.borderedProminent)
+                                Button{cancelRename()}label:{Image(systemName:"xmark")}
+                                    .accessibilityLabel(L("Cancel","Отмена")).buttonStyle(.bordered)
+                                if folderTitleError{
+                                    Text(L("Choose a nonempty unique name","Введите непустое уникальное название"))
+                                        .font(.caption).foregroundStyle(.orange).lineLimit(2)
+                                }
+                            }else{
+                                Button{startRename(folder)}label:{
+                                    HStack(spacing:6){
+                                        Text(folder).font(.system(size:24,weight:.medium)).lineLimit(1)
+                                        Image(systemName:"pencil").font(.caption)
+                                    }.contentShape(Rectangle())
+                                }.buttonStyle(.plain).accessibilityLabel(L("Rename folder","Переименовать папку")+" "+folder)
+                                    .accessibilityIdentifier("launcher.folder.rename")
+                                    .launcherFixtureRect("launcher.folder.rename",model:model)
+                                Label(L("Drag here to move out","Перетащите сюда в главное меню"),systemImage:"arrow.up.right.square")
+                                    .font(.caption).lineLimit(2).padding(.horizontal,9).padding(.vertical,6)
+                                    .background(.regularMaterial,in:RoundedRectangle(cornerRadius:8))
+                                    .foregroundStyle(Color.primary)
+                                    .contentShape(Rectangle())
+                                    .help(L("Drag an app from this folder here","Перетащите приложение из этой папки сюда"))
+                                    .accessibilityIdentifier("launcher.folder.move-out")
+                                    .launcherFixtureRect("launcher.folder.move-out",model:model)
+                                    .onGeometryChange(for:CGRect.self){$0.frame(in:.named("atlas.launcher.drag"))} action:{dragGeometry.folderExit=$0}
+                                    .onDisappear{dragGeometry.folderExit = .null}
+                            }
                         }.foregroundStyle(model.wallpaper != nil ? Color.white:Color.primary)
                             .shadow(color:model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)
                     }else{
@@ -421,7 +489,10 @@ struct AppLaunchSurface:View {
         .launcherFixtureRect("launcher.root",model:model).launcherFixtureSurface(model)
         .onAppear{searchFocused=model.selectedFolder==nil}
         .onChange(of:model.query){_,_ in model.resetLauncherPosition()}
-        .onChange(of:model.selectedFolder){_,folder in model.resetLauncherPosition();searchFocused=folder==nil}
+        .onChange(of:model.selectedFolder){_,folder in
+            model.resetLauncherPosition();searchFocused=folder==nil
+            if renamingFolder != folder{cancelRename()}
+        }
         .onChange(of:model.launcherPaged){_,_ in model.resetLauncherPosition()}
         .onChange(of:model.showHidden){_,_ in model.resetLauncherPosition();searchFocused=true}
         .onChange(of:model.launcherOrdering){_,new in if new != .custom{model.resetLauncherPosition()}}
@@ -441,8 +512,20 @@ struct AppLaunchSurface:View {
             }.padding(24).frame(width:370)
         }
     }
+    private func startRename(_ folder:String){
+        folderTitleError=false;folderTitleDraft=folder;renamingFolder=folder
+        folderTitleFocused=true
+    }
+    private func cancelRename(){
+        renamingFolder=nil;folderTitleError=false;folderTitleDraft="";folderTitleFocused=false
+    }
+    private func saveRename(_ folder:String){
+        if LauncherLayoutEdit.normalizedFolderName(folderTitleDraft)==folder{cancelRename();return}
+        if model.renameLauncherFolder(folder,to:folderTitleDraft){cancelRename()}
+        else{folderTitleError=true}
+    }
     private func leaveFolder(){
-        model.selectedFolder=nil;model.resetLauncherPosition()
+        cancelRename();model.selectedFolder=nil;model.resetLauncherPosition()
     }
     private func icon(_ app:AppEntry,size:CGFloat)->some View{
         let path=model.fixture ? model.icons.fixturePath(bundleID:app.bundleID):app.path
@@ -454,6 +537,18 @@ struct AppLaunchSurface:View {
             .shadow(color:!inFolder && model.wallpaper != nil ? .black.opacity(0.55):.clear,radius:2,y:1)
     }
     private func completeDrag(_ source:String,at point:CGPoint){
+        if model.launcherCanEdit,model.selectedFolder != nil,renamingFolder==nil,
+           source.hasPrefix("app:"),dragGeometry.folderExit.contains(point){
+            let accepted=model.moveLauncherMemberOut(source)
+#if ATLAS_LAUNCHER_QA
+            if model.fixture{
+                model.qaLauncherPointerDrop.merge(["source":source,"target":"folder.move-out",
+                    "point":[Double(point.x),Double(point.y)],"insideRootExit":true,
+                    "insideViewport":false,"accepted":accepted],uniquingKeysWith:{_,new in new})
+            }
+#endif
+            return
+        }
         let target=model.launcherCanEdit ? dragGeometry.target(at:point,excluding:source):nil
 #if ATLAS_LAUNCHER_QA
         if model.fixture{
@@ -503,6 +598,9 @@ struct AppLaunchSurface:View {
         .contextMenu{
             Button(L("Open","Открыть")){model.open(app)}
             Button(model.organizer.favorites.contains(app.id) ? L("Remove favorite","Убрать из избранного"):L("Favorite","В избранное")){model.favorite(app)}
+            if inFolder && model.launcherCanEdit{
+                Button(L("Move to main menu","В главное меню")){_=model.moveLauncherMemberOut(id)}
+            }
             Button(L("Assign folder…","Назначить папку…")){editFolder=true;editText=model.organizer.folders[app.id] ?? "";editApp=app}
             Button(L("Rename…","Переименовать…")){editFolder=false;editText=model.organizer.aliases[app.id] ?? "";editApp=app}
             Button(model.organizer.hidden.contains(app.id) ? L("Show again","Показать снова"):L("Hide from launcher","Скрыть в меню")){model.hideApp(app)}
@@ -530,6 +628,11 @@ struct AppLaunchSurface:View {
                 if !model.launcherHideNames{name(folder)}
             }.frame(maxWidth:.infinity,minHeight:height).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel(folder).accessibilityIdentifier("launcher.item."+id).launcherFixtureRect("launcher.item."+id,model:model)
+        .contextMenu{
+            Button(L("Rename folder…","Переименовать папку…")){
+                model.selectedFolder=folder;model.resetLauncherPosition();startRename(folder)
+            }
+        }
         return draggableTile(tile,id:id,preview:Image(systemName:"folder.fill").font(.system(size:min(64,size))).foregroundStyle(.blue).accessibilityHidden(true).allowsHitTesting(false))
     }
     private func emptyCell(_ index:Int,height:CGFloat)->some View{

@@ -2,6 +2,42 @@ import XCTest
 @testable import AtlasPaneCore
 
 final class PermissionPolicyTests:XCTestCase {
+    func testGranularAccessNeverConflatesSomeAppsWithAllApps(){
+        XCTAssertEqual(WindowAccessScope.resolve(trusted:false,granular:true,allApplications:nil),.unconfirmed)
+        XCTAssertEqual(WindowAccessScope.resolve(trusted:true,granular:false,allApplications:nil),.allApplications)
+        XCTAssertEqual(WindowAccessScope.resolve(trusted:true,granular:true,allApplications:true),.allApplications)
+        XCTAssertEqual(WindowAccessScope.resolve(trusted:true,granular:true,allApplications:false),.selectedApplications)
+        XCTAssertEqual(WindowAccessScope.resolve(trusted:true,granular:true,allApplications:nil),.scopeUnverified)
+        XCTAssertTrue(WindowAccessScope.selectedApplications.permitsWindowActions)
+        XCTAssertFalse(WindowAccessScope.selectedApplications.permitsGlobalEventMonitor)
+        XCTAssertFalse(WindowAccessScope.scopeUnverified.permitsWindowActions)
+        XCTAssertFalse(WindowAccessScope.scopeUnverified.permitsGlobalEventMonitor)
+    }
+    func testGranularTargetNeedsFreshPositivePreflight(){
+        XCTAssertTrue(WindowAccessScope.permitsTarget(granular:false,legacyTrusted:true,targetTrusted:nil))
+        XCTAssertFalse(WindowAccessScope.permitsTarget(granular:false,legacyTrusted:false,targetTrusted:true))
+        XCTAssertTrue(WindowAccessScope.permitsTarget(granular:true,legacyTrusted:false,targetTrusted:true))
+        XCTAssertFalse(WindowAccessScope.permitsTarget(granular:true,legacyTrusted:true,targetTrusted:false))
+        XCTAssertFalse(WindowAccessScope.permitsTarget(granular:true,legacyTrusted:true,targetTrusted:nil))
+    }
+    func testExplicitGranularPromptNeverRequestsAllApps(){
+        XCTAssertTrue(WindowAccessScope.permitsExplicitTargetRequest(bundleID:"com.example.Target",allApplicationsSentinel:"ALL"))
+        XCTAssertFalse(WindowAccessScope.permitsExplicitTargetRequest(bundleID:"ALL",allApplicationsSentinel:"ALL"))
+        XCTAssertFalse(WindowAccessScope.permitsExplicitTargetRequest(bundleID:nil,allApplicationsSentinel:"ALL"))
+        XCTAssertFalse(WindowAccessScope.permitsExplicitTargetRequest(bundleID:"",allApplicationsSentinel:"ALL"))
+        XCTAssertFalse(WindowAccessScope.permitsExplicitTargetRequest(bundleID:"com.example.Target",allApplicationsSentinel:nil))
+    }
+    func testModernAXRoutesOnlyThroughExplicitSettingsWithoutBroadPrompt(){
+        var gate=PermissionRequestGate()
+        XCTAssertFalse(gate.canRequest(.accessibility,granted:false,granularAX:true))
+        XCTAssertEqual(gate.route(.accessibility,intent:.request,granted:false,granularAX:true),.none)
+        XCTAssertEqual(gate.route(.accessibility,intent:.settings,granted:false,granularAX:true),.settings)
+        XCTAssertEqual(gate.route(.accessibility,intent:.settings,granted:true,granularAX:true),.settings)
+        XCTAssertEqual(gate.route(.screenCapture,intent:.request,granted:false,granularAX:true),.nativeRequest)
+        XCTAssertEqual(gate.route(.inputMonitoring,intent:.request,granted:false,granularAX:true),.nativeRequest)
+        // Modern AX did not consume or silently broaden another permission.
+        XCTAssertTrue(gate.canRequest(.accessibility,granted:false))
+    }
     func testNativeRequestDoesNotAlsoRouteToSettingsAndOnlyHappensOnce(){
         var gate=PermissionRequestGate()
         XCTAssertTrue(gate.canRequest(.accessibility,granted:false))

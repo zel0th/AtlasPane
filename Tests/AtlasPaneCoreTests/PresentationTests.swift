@@ -446,6 +446,82 @@ final class PresentationTests:XCTestCase {
         XCTAssertTrue(reopened.validForImport)
     }
 
+    func testFolderSuggestedNamesFromLocalCategoriesAndLegacyCatalog() throws{
+        let a=AppEntry(path:"a",name:"A",bundleID:"a",category:"public.app-category.business")
+        let b=AppEntry(path:"b",name:"B",bundleID:"b",category:"public.app-category.productivity")
+        let c=AppEntry(path:"c",name:"C",bundleID:"c",category:"public.app-category.video")
+        let d=AppEntry(path:"d",name:"D",bundleID:"d",category:"public.app-category.photography")
+        let legacy=try JSONDecoder().decode(AppEntry.self,from:Data(#"{"path":"p","name":"P","bundleID":"p"}"#.utf8))
+        XCTAssertNil(legacy.category)
+        XCTAssertEqual(LauncherFolderCategory.suggestedName(a,b,russian:true),"Офис")
+        XCTAssertEqual(LauncherFolderCategory.suggestedName(a,b,russian:false),"Office")
+        XCTAssertEqual(LauncherFolderCategory.suggestedName(c,d,russian:true),"Медиа")
+        XCTAssertNil(LauncherFolderCategory.suggestedName(a,c,russian:false))
+        XCTAssertNil(LauncherFolderCategory.suggestedName(a,legacy,russian:true))
+        XCTAssertEqual(LauncherLayoutEdit.uniqueFolderName("Офис",existing:["офис","Офис 2"]),"Офис 3")
+        XCTAssertEqual(try JSONDecoder().decode(AppEntry.self,from:JSONEncoder().encode(a)),a)
+    }
+
+    func testFolderRenameAtomicForHiddenAndInactiveRecords() throws{
+        var original=Organizer();original.folders=["a":"Work","b":"Work","hidden":"Work","u":"Other"]
+        original.hidden=["hidden"];original.aliases=["a":"Alias"];original.order=["a","b"]
+        original.rootOrder=["folder:New","folder:Work","app:x","folder:Other"]
+        original.freeSlots=["folder:New":1,"folder:Work":5,"app:x":8,"folder:Other":12]
+        for invalid in ["","  ","other","\u{0000}x","a\nb",String(repeating:"x",count:61)]{
+            XCTAssertNil(LauncherLayoutEdit.renameFolder("Work",to:invalid,organizer:original))
+        }
+        XCTAssertNil(LauncherLayoutEdit.renameFolder("Missing",to:"New",organizer:original))
+        let result=try XCTUnwrap(LauncherLayoutEdit.renameFolder("Work",to:"  New  ",organizer:original))
+        XCTAssertEqual(result.folders,["a":"New","b":"New","hidden":"New","u":"Other"])
+        XCTAssertEqual(result.rootOrder,["folder:New","app:x","folder:Other"])
+        XCTAssertEqual(result.freeSlots,["folder:New":5,"app:x":8,"folder:Other":12])
+        XCTAssertEqual(result.hidden,original.hidden);XCTAssertEqual(result.aliases,original.aliases)
+        XCTAssertEqual(result.order,original.order);XCTAssertTrue(result.validForImport)
+        let caseOnly=try XCTUnwrap(LauncherLayoutEdit.renameFolder("New",to:"new",organizer:result))
+        XCTAssertEqual(caseOnly.freeSlots?["folder:new"],5)
+        XCTAssertNil(caseOnly.freeSlots?["folder:New"])
+        XCTAssertEqual(try JSONDecoder().decode(Organizer.self,from:JSONEncoder().encode(result)),result)
+    }
+
+    func testMoveOutPreservesHiddenMembersAndSparseSlotsAndDissolvesLastFolder() throws{
+        let apps=["a","b","h","x","y"].map{AppEntry(path:$0,name:$0,bundleID:$0)}
+        var before=Organizer();before.folders=["a":"Work","b":"Work","h":"Work","y":"Next"]
+        before.hidden=["h"];before.rootOrder=["app:x","folder:Work","folder:Next"];before.freeSlots=["app:x":2,"folder:Work":5,"folder:Next":8,"app:unavailable":6]
+        func project(_ o:Organizer)->[LauncherItem]{
+            LauncherProjectionCache.project(apps:apps,organizer:o,query:"",folder:nil,showHidden:false,searchHidden:false,
+                ordering:.custom,folderPlacement:.mixed)
+        }
+        func extract(_ o:Organizer,_ id:String)throws->Organizer{
+            let items=project(o)
+            return try XCTUnwrap(LauncherLayoutEdit.moveOut("app:"+id,folder:"Work",organizer:o,mixedItems:items,sparseItems:items))
+        }
+        let first=try extract(before,"a")
+        XCTAssertEqual(first.folders,["b":"Work","h":"Work","y":"Next"])
+        XCTAssertEqual(first.rootOrder,["app:x","folder:Work","app:a","folder:Next"])
+        XCTAssertEqual(first.freeSlots,["app:x":2,"folder:Work":5,"app:a":7,"folder:Next":8,"app:unavailable":6])
+        let second=try extract(first,"b")
+        XCTAssertEqual(second.folders,["h":"Work","y":"Next"])
+        XCTAssertEqual(second.freeSlots?["folder:Work"],5);XCTAssertEqual(second.freeSlots?["app:b"],9)
+        XCTAssertNil(LauncherLayoutEdit.moveOut("app:h",folder:"Work",organizer:second,mixedItems:project(second),sparseItems:project(second)))
+        var reveal=second;reveal.hidden=[]
+        let last=try extract(reveal,"h")
+        XCTAssertFalse(last.folders.values.contains("Work"))
+        XCTAssertNil(last.freeSlots?["folder:Work"]);XCTAssertEqual(last.freeSlots?["app:h"],5)
+        XCTAssertEqual(last.freeSlots?["app:a"],7);XCTAssertEqual(last.freeSlots?["app:b"],9)
+        XCTAssertEqual(last.freeSlots?["folder:Next"],8);XCTAssertEqual(last.freeSlots?["app:unavailable"],6)
+        XCTAssertTrue(last.validForImport);XCTAssertEqual(try JSONDecoder().decode(Organizer.self,from:JSONEncoder().encode(last)),last)
+    }
+
+    func testMoveOutDenseKeepsOriginalFolderOrderAndRejectsWrongSource() throws{
+        let a=AppEntry(path:"a",name:"A",bundleID:"a"),b=AppEntry(path:"b",name:"B",bundleID:"b")
+        var original=Organizer();original.folders=["a":"Work"];original.rootOrder=["folder:Work","app:b"]
+        let items=LauncherProjectionCache.project(apps:[a,b],organizer:original,query:"",folder:nil,showHidden:false,
+            searchHidden:false,ordering:.custom,folderPlacement:.mixed)
+        XCTAssertNil(LauncherLayoutEdit.moveOut("app:b",folder:"Work",organizer:original,mixedItems:items))
+        let result=try XCTUnwrap(LauncherLayoutEdit.moveOut("app:a",folder:"Work",organizer:original,mixedItems:items))
+        XCTAssertEqual(result.rootOrder,["app:a","app:b"]);XCTAssertTrue(result.folders.isEmpty);XCTAssertNil(result.freeSlots)
+    }
+
     func testSparseReconciliationRejectsNoOpCrossKindAndInvalidSlots(){
         let a=AppEntry(path:"a",name:"A",bundleID:"a"),b=AppEntry(path:"b",name:"B",bundleID:"b")
         var org=Organizer();org.folders=["b":"Work"];org.freeSlots=["app:a":2,"folder:Work":8]

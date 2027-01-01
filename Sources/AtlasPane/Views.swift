@@ -83,18 +83,18 @@ struct Dashboard:View {
             Text(model.message.isEmpty ? L("Everything stays on this Mac","Все данные остаются на этом Mac"):model.message)
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)
             Spacer()
-            if !model.trusted{Label(L("Accessibility off","Нет доступа"),systemImage:"lock.shield").foregroundStyle(.orange).font(.caption)}
+            if model.windowAccessScope != .allApplications{Label(model.windowAccessStatus,systemImage:"lock.shield").foregroundStyle(.orange).font(.caption)}
             if model.page == .windows {Text(L("← →   Enter   Esc","← →   Enter   Esc")).font(.caption.monospaced()).foregroundStyle(.secondary)}
         }.padding(.horizontal,22).padding(.vertical,10)
     }
     private var accessibilityNotice:some View {
         VStack(alignment:.leading,spacing:10){
             Label(L("Allow window management","Разрешите управление окнами"),systemImage:"lock.shield").font(.headline)
-            Text(L("AtlasPane uses macOS Accessibility to list, focus and resize other apps' windows. The app launcher works without this permission.","AtlasPane использует Универсальный доступ macOS для списка окон, фокуса и изменения размеров. Лаунчер работает без этого разрешения."))
+            Text(model.windowAccessShortDetail+" "+L("The app launcher works without this permission.","Меню приложений работает без этого разрешения."))
                 .foregroundStyle(.secondary)
             HStack{
                 if model.canRequest(.accessibility){Button(L("Request access","Запросить доступ")){model.requestAX()}.buttonStyle(.borderedProminent)}
-                Button(L("Settings","Настройки")){model.openAXSettings()}.buttonStyle(.bordered)
+                Button(model.usesGranularAX ? L("Choose apps","Выбрать приложения"):L("Settings","Настройки")){model.openAXSettings()}.buttonStyle(.bordered)
                 Button(L("Check access","Проверить доступ")){model.checkPermissions()}.buttonStyle(.bordered)
             }
         }.frame(maxWidth:440,alignment:.leading).padding(24).background(.thinMaterial,in:RoundedRectangle(cornerRadius:18))
@@ -325,7 +325,7 @@ struct Dashboard:View {
                 GroupBox(L("Permissions","Разрешения")){
                     VStack(alignment:.leading,spacing:9){
                         HStack{
-                            Label(L("Accessibility — window control","Универсальный доступ — управление окнами"),systemImage:model.trusted ? "checkmark.seal.fill":"lock.shield").foregroundStyle(model.trusted ? Color.green:Color.primary)
+                            Label(model.windowAccessTitle+" — "+model.windowAccessStatus,systemImage:model.windowAccessScope == .allApplications ? "checkmark.seal.fill":"lock.shield").foregroundStyle(model.windowAccessScope == .allApplications ? Color.green:(model.windowAccessScope == .selectedApplications ? Color.orange:Color.primary))
                             Spacer()
                             if model.canRequest(.accessibility){Button(L("Request","Запросить")){model.requestAX()}}
                             Button(L("Settings","Настройки")){model.openAXSettings()}

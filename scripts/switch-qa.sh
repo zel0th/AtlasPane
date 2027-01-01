@@ -29,7 +29,7 @@ cat dist/switch-report/command/report.json
 # Acceptance: a failed/missing report must fail CI. A genuinely denied
 # Screen Recording preflight is separate from failure with granted access.
 python3 - <<'PY'
-import json,pathlib
+import json,math,pathlib
 root=pathlib.Path("dist/switch-report")
 option=json.loads((root/"report.json").read_text())
 command=json.loads((root/"command/report.json").read_text())
@@ -38,6 +38,11 @@ for mode,report in (("option",option),("command",command)):
     assert report.get("launchServicesTarget") is True and report.get("targetLaunchDateVerified") is True, report
     assert report.get("outcome")=="pass_global_open_panel_release_exact_B", report
     assert report.get("exactBFrontAfterRelease") is True and report.get("releaseCommits")==1, report
+    metrics=report.get("modeResources",{})
+    assert metrics.get("samples",0)>=2 and metrics.get("elapsed_s",0)>0,(mode,metrics)
+    assert math.isfinite(metrics["cpu_seconds"]) and metrics["cpu_seconds"]>=0,(mode,metrics)
+    assert metrics["footprint_sampled_peak_bytes"]>=max(metrics["footprint_start_bytes"],metrics["footprint_end_bytes"])>0,(mode,metrics)
+    assert metrics["lifetime_physical_peak_bytes"]>0,(mode,metrics)
 if option.get("thumbnailScreenPreflight") is False:
     assert option.get("thumbnailOutcome")=="inconclusive_permission_not_granted", option
     print("SCK acceptance inconclusive: Screen Recording not authorized")
