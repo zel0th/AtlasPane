@@ -52,6 +52,16 @@ public enum LauncherNavigation {
 public enum LauncherBulkEdit {
     public enum Operation { case hide, reveal, moveToRoot, moveToFolder(String), group(String) }
     public static func apply(_ operation:Operation,paths:[String],apps:[AppEntry],organizer:Organizer,freePlacement:Bool)->Organizer? {
+        apply(operation,paths:paths,apps:apps,organizer:organizer,freePlacement:freePlacement,projectRoot:rootProjection)
+    }
+    // Opt-in diagnostic entry point. Identical algorithm, real projector;
+    // benchmark may count calls without modifying the UI/model or state.
+    static func rootProjection(_ apps:[AppEntry],_ organizer:Organizer)->[LauncherItem]{
+        LauncherProjectionCache.project(apps:apps,organizer:organizer,query:"",folder:nil,
+            showHidden:false,searchHidden:false,ordering:.custom,folderPlacement:.mixed)
+    }
+    static func apply(_ operation:Operation,paths:[String],apps:[AppEntry],organizer:Organizer,freePlacement:Bool,
+                      projectRoot:([AppEntry],Organizer)->[LauncherItem])->Organizer? {
         let selected=Set(paths)
         guard !selected.isEmpty,selected.count==paths.count,paths.count<=1200,
               selected.isSubset(of:Set(apps.map(\.id))) else{return nil}
@@ -80,8 +90,7 @@ public enum LauncherBulkEdit {
         }
         if freePlacement || next.freeSlots != nil {
             let saved=next.freeSlots ?? [:]
-            let initial=LauncherProjectionCache.project(apps:apps,organizer:next,query:"",folder:nil,
-                showHidden:false,searchHidden:false,ordering:.custom,folderPlacement:.mixed)
+            let initial=projectRoot(apps,next)
             guard let positions=LauncherFreeGrid.snapshot(items:initial,saved:saved),
                   let reconciled=LauncherFreeGrid.preservingInactive(active:positions,saved:saved) else{return nil}
             next.freeSlots=reconciled
@@ -89,16 +98,14 @@ public enum LauncherBulkEdit {
         // Capture visible dense root order before a new group so its first
         // selected tile keeps its existing rank, including when rank was nil.
         if next.rootOrder==nil {
-            let initial=LauncherProjectionCache.project(apps:apps,organizer:next,query:"",folder:nil,
-                showHidden:false,searchHidden:false,ordering:.custom,folderPlacement:.mixed)
+            let initial=projectRoot(apps,next)
             next.rootOrder=initial.map(\.id)
         }
         for path in paths{
             // The penultimate-member rule may already have released a later
             // selected member. It is not a failure or a second mutation.
             if next.folders[path]==destination{continue}
-            let mixed=LauncherProjectionCache.project(apps:apps,organizer:next,query:"",folder:nil,
-                showHidden:false,searchHidden:false,ordering:.custom,folderPlacement:.mixed)
+            let mixed=projectRoot(apps,next)
             let sparse=next.freeSlots.map{_ in mixed}
             guard let edited=LauncherLayoutEdit.assignMembership(path,to:destination,organizer:next,
                 mixedItems:mixed,sparseItems:sparse) else{return nil}

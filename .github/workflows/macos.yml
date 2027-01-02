@@ -29,6 +29,32 @@ jobs:
       - name: Package and verify
         id: package
         run: bash scripts/package.sh
+      - name: Synthetic release-mode launcher bulk correctness and stress
+        id: bulk_stress
+        timeout-minutes: 5
+        env:
+          ATLAS_BULK_STRESS: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/bulk-stress
+          swift test -c release --filter LauncherBulkStressTests 2>&1 | tee dist/bulk-stress/report.log
+          python3 - <<'PY'
+          import pathlib,re,itertools
+          lines=pathlib.Path("dist/bulk-stress/report.log").read_text().splitlines()
+          pattern=r"BULK_STRESS catalog=(250|1200) selected=(20|100) free=(false|true) scenario=(group|moveRoot|moveFolder) projections=([0-9]+)"
+          cases=[re.search(pattern,line).groups()[:4] for line in lines if re.search(pattern,line)]
+          expected=set(itertools.product(("250","1200"),("20","100"),("false","true"),("group","moveRoot","moveFolder")))
+          assert len(cases)==24 and set(cases)==expected,cases
+          print("24/24 synthetic bulk cases executed; elapsed times are diagnostic only.")
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: ${{ always() && !cancelled() && steps.package.outcome == 'success' && steps.bulk_stress.outcome != 'skipped' }}
+        continue-on-error: true
+        with:
+          name: atlaspane-synthetic-bulk-stress
+          path: dist/bulk-stress
+          if-no-files-found: warn
       - name: Synthetic AppKit/SwiftUI surface renders
         id: synthetic
         run: bash scripts/qa.sh
@@ -121,7 +147,7 @@ jobs:
           path: dist/mode-profile
           if-no-files-found: warn
       - name: Upload verified release archive only after strict acceptance
-        if: ${{ success() && steps.unit.outcome == 'success' && steps.package.outcome == 'success' && steps.synthetic.outcome == 'success' && steps.focus.outcome == 'success' && steps.centered_resize.outcome == 'success' && steps.switcher.outcome == 'success' && steps.launcher.outcome == 'success' && steps.mode_profile.outcome == 'success' }}
+        if: ${{ success() && steps.unit.outcome == 'success' && steps.package.outcome == 'success' && steps.bulk_stress.outcome == 'success' && steps.synthetic.outcome == 'success' && steps.focus.outcome == 'success' && steps.centered_resize.outcome == 'success' && steps.switcher.outcome == 'success' && steps.launcher.outcome == 'success' && steps.mode_profile.outcome == 'success' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: atlaspane-preview-0.1.7
