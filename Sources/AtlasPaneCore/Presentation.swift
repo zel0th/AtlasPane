@@ -344,42 +344,105 @@ public enum LauncherLayoutEdit {
         }
         return result.validForImport ? result:nil
     }
-    // Release a member into the root without rebuilding unrelated root positions.
-    // The last assigned member inherits the former folder slot; otherwise use
-    // a free slot after the folder, without shifting other tiles or holes.
+    // Release a member into the root. When one member remains, dissolve the
+    // folder and give the remaining member its former slot. Membership counts
+    // include hidden and unavailable paths; their hidden flags never change.
     public static func moveOut(_ source:String,folder:String,organizer:Organizer,
-                               mixedItems:[LauncherItem],sparseItems:[LauncherItem]?=nil)->Organizer?{
+                               mixedItems:[LauncherItem],sparseItems:[LauncherItem]?=nil,
+                               allowHiddenSource:Bool=false)->Organizer?{
         guard source.hasPrefix("app:") else{return nil}
         let path=String(source.dropFirst(4)),folderID="folder:"+folder
-        guard organizer.folders[path]==folder,!organizer.hidden.contains(path),
+        let hiddenSource=organizer.hidden.contains(path)
+        guard organizer.folders[path]==folder,(!hiddenSource || allowHiddenSource),
               Set(mixedItems.map(\.id)).count==mixedItems.count,
-              let tile=mixedItems.first(where:{$0.id==folderID}),
-              tile.members.contains(where:{$0.id==path}),!mixedItems.contains(where:{$0.id==source}) else{return nil}
+              !mixedItems.contains(where:{$0.id==source}) else{return nil}
+        let tile=mixedItems.first(where:{$0.id==folderID})
+        guard hiddenSource || tile?.members.contains(where:{$0.id==path})==true else{return nil}
         var result=organizer
         result.folders.removeValue(forKey:path)
-        let keepFolder=result.folders.values.contains(folder)
-        var ids=mixedItems.map(\.id)
-        guard let index=ids.firstIndex(of:folderID) else{return nil}
-        if keepFolder{ids.insert(source,at:index+1)}
-        else{ids[index]=source}
-        let previous=(organizer.rootOrder ?? []).filter{$0 != source && (keepFolder || $0 != folderID)}
-        result.rootOrder=preserveOrder(ids,old:previous)
+        let remaining=result.folders.filter{$0.value==folder}.map(\.key)
+        let keepFolder=remaining.count>1
+        let survivor=remaining.count==1 ? remaining.first:nil
+        if let survivor{result.folders.removeValue(forKey:survivor)}
+        let inheritedID=survivor.map{"app:"+$0} ?? source
+        let released=survivor == nil ? [source]:[inheritedID,source]
+        let releasedSet=Set(released)
+        var ids=mixedItems.map(\.id).filter{!releasedSet.contains($0)}
+        if let index=ids.firstIndex(of:folderID){
+            if keepFolder{ids.insert(source,at:index+1)}
+            else{ids.replaceSubrange(index...index,with:released)}
+            let previous=(organizer.rootOrder ?? []).filter{!releasedSet.contains($0) && (keepFolder || $0 != folderID)}
+            result.rootOrder=preserveOrder(ids,old:previous)
+        }else{
+            // All members can be hidden. Do not materialize unrelated hidden
+            // apps or change visible positions; retain any saved folder rank.
+            guard hiddenSource else{return nil}
+            if var previous=organizer.rootOrder {
+                previous.removeAll{releasedSet.contains($0)}
+                if let index=previous.firstIndex(of:folderID){
+                    if keepFolder{previous.insert(source,at:index+1)}
+                    else{previous.replaceSubrange(index...index,with:released)}
+                }else{previous.append(contentsOf:released)}
+                result.rootOrder=preserveOrder(previous,old:[])
+            }
+        }
         if let saved=organizer.freeSlots{
             guard let sparseItems,Set(sparseItems.map(\.id))==Set(mixedItems.map(\.id)),
-                  var positions=LauncherFreeGrid.snapshot(items:sparseItems,saved:saved),
-                  let folderSlot=positions[folderID] else{return nil}
-            var excluded:Set<String>=[source]
-            if !keepFolder{
-                positions.removeValue(forKey:folderID);excluded.insert(folderID);positions[source]=folderSlot
-            }else{
-                let unavailable=Set(positions.values).union(saved.filter{$0.key != source}.values)
-                let forward=(folderSlot+1)..<LauncherFreeGrid.maxSlots
-                guard let available=forward.first(where:{!unavailable.contains($0)}) ??
-                    (0..<folderSlot).first(where:{!unavailable.contains($0)}) else{return nil}
-                positions[source]=available
-            }
+                  var positions=LauncherFreeGrid.snapshot(items:sparseItems,saved:saved) else{return nil}
+            let folderSlot=positions[folderID] ?? (hiddenSource ? saved[folderID]:nil)
+            var excluded=releasedSet
+            if !keepFolder{positions.removeValue(forKey:folderID);excluded.insert(folderID)}
+            if let folderSlot{
+                let otherSaved=saved.filter{!excluded.contains($0.key) && $0.key != folderID}
+                var unavailable=Set(positions.values).union(otherSaved.values)
+                // The old folder's occupied slot is the survivor's position,
+                // even if the survivor will remain hidden until explicitly shown.
+                if !keepFolder,!Set(positions.values).contains(folderSlot){positions[inheritedID]=folderSlot;unavailable.insert(folderSlot)}
+                for id in released where positions[id]==nil{
+                    let forward=(folderSlot+1)..<LauncherFreeGrid.maxSlots
+                    guard let available=forward.first(where:{!unavailable.contains($0)}) ??
+                        (0...folderSlot).first(where:{!unavailable.contains($0)}) else{return nil}
+                    positions[id]=available;unavailable.insert(available)
+                }
+            }else if !hiddenSource{return nil}
+            // No saved slot for an invisible folder: leave visible geometry
+            // unchanged. Released hidden apps appear normally when restored.
             guard let reconciled=LauncherFreeGrid.preservingInactive(active:positions,saved:saved,excluding:excluded) else{return nil}
             result.freeSlots=reconciled
+        }
+        return result.validForImport ? result:nil
+    }
+    // The assign/remove sheet (including hidden search and legacy views) uses
+    // the same departure transaction as the pointer and context-menu routes.
+    public static func assignMembership(_ path:String,to destination:String?,organizer:Organizer,
+                                        mixedItems:[LauncherItem],sparseItems:[LauncherItem]?=nil)->Organizer?{
+        let source="app:"+path
+        guard !path.isEmpty,path.utf8.count<=4096,
+              destination.map({normalizedFolderName($0)==$0}) ?? true else{return nil}
+        let old=organizer.folders[path]
+        guard old != destination else{return nil}
+        var result=organizer
+        if let old{
+            guard let released=moveOut(source,folder:old,organizer:organizer,mixedItems:mixedItems,
+                                       sparseItems:sparseItems,allowHiddenSource:true) else{return nil}
+            result=released
+        }
+        if let destination{
+            let folderID="folder:"+destination
+            let existing=result.folders.values.contains(destination)
+            result.folders[path]=destination
+            if var rank=result.rootOrder{
+                let sourceIndex=rank.firstIndex(of:source)
+                if !existing,let sourceIndex{
+                    rank[sourceIndex]=folderID
+                    // An imported stale folder key must not move this tile.
+                    result.rootOrder=preserveOrder(rank.enumerated().filter{$0.offset==sourceIndex || $0.element != folderID}.map(\.element),old:[])
+                }else{result.rootOrder=rank.filter{$0 != source}}
+            }
+            if var slots=result.freeSlots{
+                if let sourceSlot=slots.removeValue(forKey:source),!existing{slots[folderID]=sourceSlot}
+                result.freeSlots=slots
+            }
         }
         return result.validForImport ? result:nil
     }

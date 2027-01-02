@@ -120,6 +120,9 @@ private final class WorkspacePanel:NSPanel {
             }
 #endif
 #if ATLAS_LAUNCHER_QA
+            if ProcessInfo.processInfo.environment["ATLAS_PREFERENCES_QA"]=="1" {
+                renderAdaptivePreferencesOnly(to:URL(fileURLWithPath:qaPath,isDirectory:true));return
+            }
             if ProcessInfo.processInfo.environment["ATLAS_LAUNCHER_PERF_QA"]=="1" {
                 LauncherPerfFixture.run(to:URL(fileURLWithPath:qaPath,isDirectory:true));return
             }
@@ -178,27 +181,40 @@ private final class WorkspacePanel:NSPanel {
     }
     private func makeStatusMenu()->NSMenu{
         let menu=NSMenu();menu.delegate=self
-        let groups:[[Placement]]=[
-            [.left,.right,.top,.bottom],
-            [.upperLeft,.upperRight,.lowerLeft,.lowerRight],
-            [.maximize,.center,.shrink,.enlarge,.restore],
-            [.leftThird,.middleThird,.rightThird,.leftTwoThirds,.rightTwoThirds],
-            [.nextDisplay,.previousDisplay]]
-        for (index,group) in groups.enumerated(){
-            if index>0{menu.addItem(.separator())}
-            for p in group{
-                let item=NSMenuItem(title:placementMenuTitle(p),action:#selector(placeFromMenu(_:)),keyEquivalent:"")
-                item.target=self;item.representedObject=p.rawValue
-                item.image=placementIcon(p)
-                menu.addItem(item)
-            }
-        }
+        // The launcher remains one click away even when macOS owns the
+        // Spotlight key or global shortcuts are disabled.
+        add(menu,L("Application launcher","Меню приложений"),#selector(launcher))
         menu.addItem(.separator())
-        add(menu,L("Save current layout…","Сохранить текущую раскладку…"),#selector(layout))
+        appendPlacements([.left,.right,.top,.bottom],to:menu)
+        menu.addItem(.separator())
+        appendPlacements([.maximize,.center,.shrink,.enlarge,.restore],to:menu)
+        let more=NSMenuItem(title:L("Other layouts","Другие раскладки"),action:nil,keyEquivalent:"")
+        more.image=NSImage(systemSymbolName:"rectangle.split.2x2",accessibilityDescription:nil)
+        let submenu=NSMenu()
+        appendPlacements([.upperLeft,.upperRight,.lowerLeft,.lowerRight],to:submenu)
+        submenu.addItem(.separator())
+        appendPlacements([.leftThird,.middleThird,.rightThird,.leftTwoThirds,.rightTwoThirds],to:submenu)
+        submenu.addItem(.separator())
+        appendPlacements([.nextDisplay,.previousDisplay],to:submenu)
+        more.submenu=submenu;menu.addItem(more)
+        menu.addItem(.separator())
         add(menu,L("Settings…","Настройки…"),#selector(settings))
         menu.addItem(.separator())
         add(menu,L("Quit AtlasPane","Выйти из AtlasPane"),#selector(quit))
         return menu
+    }
+    private func appendPlacements(_ placements:[Placement],to menu:NSMenu){
+        for placement in placements{
+            let item=NSMenuItem(title:placementMenuTitle(placement),action:#selector(placeFromMenu(_:)),keyEquivalent:"")
+            item.target=self;item.representedObject=placement.rawValue;item.image=placementIcon(placement)
+            menu.addItem(item)
+        }
+    }
+    private func placementItems(in menu:NSMenu)->[NSMenuItem]{
+        menu.items.flatMap{item->[NSMenuItem] in
+            if let submenu=item.submenu{return placementItems(in:submenu)}
+            return item.representedObject is String ? [item]:[]
+        }
     }
     private func placementMenuTitle(_ placement:Placement)->String{
         // Carbon is the only keyboard handler; menu suffixes are explanatory
@@ -224,12 +240,16 @@ private final class WorkspacePanel:NSPanel {
         return NSImage(systemSymbolName:placement.menuSymbol,accessibilityDescription:nil) ?? NSImage(systemSymbolName:"rectangle",accessibilityDescription:nil)
     }
     private func verifyFixtureMenu()->Bool{
-        let items=makeStatusMenu().items.filter{!$0.isSeparatorItem}
+        let menu=makeStatusMenu()
+        let top=menu.items.filter{!$0.isSeparatorItem}
+        let items=placementItems(in:menu)
         let placements=items.compactMap{$0.representedObject as? String}
-        let actions=items.filter{$0.representedObject == nil}.map(\.title)
+        let actions=top.filter{$0.representedObject==nil && $0.submenu==nil}.map(\.title)
         let valid=placements.count == Placement.allCases.count && Set(placements)==Set(Placement.allCases.map(\.rawValue))
-            && actions == [L("Save current layout…","Сохранить текущую раскладку…"),L("Settings…","Настройки…"),L("Quit AtlasPane","Выйти из AtlasPane")]
-            && items.filter{$0.representedObject != nil}.allSatisfy{item in
+            && top.count==13 && top.filter{$0.submenu != nil}.count==1
+            && top.filter{$0.representedObject is String}.count==9
+            && actions == [L("Application launcher","Меню приложений"),L("Settings…","Настройки…"),L("Quit AtlasPane","Выйти из AtlasPane")]
+            && items.allSatisfy{item in
                 guard let raw=item.representedObject as? String,let placement=Placement(rawValue:raw) else{return false}
                 return item.image != nil && item.keyEquivalent.isEmpty && item.title==placementMenuTitle(placement)
             }
@@ -244,7 +264,7 @@ private final class WorkspacePanel:NSPanel {
         let generation=keyboardGeneration
         keys?.stop();keys=nil;commandTab?.stop();commandTab=nil;f4Monitor?.stop();f4Monitor=nil
         model.shortcutConflicts=0;model.commandTabReady=false
-        model.launcherF4Ready=false;model.launcherF4UsesTap=false
+        model.launcherF4Ready=false;model.launcherF4UsesTap=false;model.launcherShortcutReady=false
         guard model.keysEnabled,!fixture else{return}
         if model.launcherF4 && preferF4Tap {
             let tap=F4LauncherMonitor(onPress:{[weak self] in
@@ -272,6 +292,7 @@ private final class WorkspacePanel:NSPanel {
         // same key in Carbon and the consuming event tap simultaneously.
         model.shortcutConflicts=h.start(shortcut:model.switcherShortcut,launcherF4:model.launcherF4 && !model.launcherF4UsesTap);keys=h
         model.launcherF4Ready=model.launcherF4UsesTap || h.registered.contains(.launcherF4)
+        model.launcherShortcutReady=h.registered.contains(.launcher)
         if model.switcherShortcut == .command{
             let tap=makeCommandTabMonitor()
             if tap.start(){commandTab=tap;model.commandTabReady=true}
@@ -295,7 +316,7 @@ private final class WorkspacePanel:NSPanel {
     }
     func menuWillOpen(_ menu:NSMenu){
         if !fixture{model.engine.rememberFrontmost();refreshPermissionState()}
-        for item in menu.items{
+        for item in placementItems(in:menu){
             if let raw=item.representedObject as? String,let placement=Placement(rawValue:raw){
                 item.title=placementMenuTitle(placement)
             }
@@ -375,9 +396,10 @@ private final class WorkspacePanel:NSPanel {
     private func makePanel(_ page:Page)->WorkspacePanel{
         let transient=page == .windows || page == .launcher
         let p=WorkspacePanel(contentRect:NSRect(x:0,y:0,width:980,height:640),
-                             styleMask:transient ? [.borderless]:[.titled,.closable,.resizable,.fullSizeContentView],
+                             styleMask:transient ? [.borderless]:[.titled,.closable,.resizable],
                              backing:.buffered,defer:false)
-        p.title="AtlasPane";p.titleVisibility = .hidden;p.titlebarAppearsTransparent=true
+        p.title=transient ? "AtlasPane":L("AtlasPane Settings","Настройки AtlasPane")
+        p.titleVisibility = transient ? .hidden:.visible;p.titlebarAppearsTransparent=transient
         p.isReleasedWhenClosed=false;p.hidesOnDeactivate=false
         if page == .windows{p.becomesKeyOnlyIfNeeded=false}
         // A full-screen launcher is not a floating tool palette; AppKit
@@ -387,7 +409,7 @@ private final class WorkspacePanel:NSPanel {
         p.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary]
         p.isOpaque = !transient;p.backgroundColor=transient ? .clear:.windowBackgroundColor
         p.hasShadow=true
-        p.minSize=transient ? NSSize(width:1,height:1):NSSize(width:660,height:450)
+        p.minSize=NSSize(width:1,height:1)
         p.delegate=self
         let root:AnyView
         switch page {
@@ -396,7 +418,13 @@ private final class WorkspacePanel:NSPanel {
         case .settings:root=AnyView(PreferencesSurface(model:model))
         case .layout:root=AnyView(PreferencesSurface(model:model))
         }
-        p.contentViewController=NSHostingController(rootView:root)
+        let hosting=NSHostingController(rootView:root)
+        // The grouped view's intrinsic ideal/maximum size previously fed
+        // back into AppKit's window constraints. Preferences is a proper
+        // manually resizable window: AppKit decides size, SwiftUI fills it.
+        if !transient{hosting.sizingOptions=[]}
+        p.contentViewController=hosting
+        if !transient{p.contentMinSize=NSSize(width:620,height:400)}
         return p
     }
     // AppKit presentationOptions hide the Dock whenever they hide the
@@ -1173,6 +1201,136 @@ private enum LauncherHostedHID{
 // and explicitly authorized HID injection on the disposable hosted fixture.
 // synthetic catalog only. No own-device input, permission requests or apps launched.
 @MainActor private extension AtlasController {
+    func renderAdaptivePreferencesOnly(to folder:URL){
+        let env=ProcessInfo.processInfo.environment
+        guard fixture,Bundle.main.bundleIdentifier=="com.zel0th.AtlasPane.QALauncher",
+              env["GITHUB_ACTIONS"]=="true",env["RUNNER_ENVIRONMENT"]=="github-hosted" else{exit(4)}
+        show(.settings)
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.8){[weak self] in
+            guard let self,let settings=self.panel else{exit(4)}
+            self.verifyAdaptivePreferences(settings,to:folder){report in
+                do{
+                    let data=try JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys])
+                    try data.write(to:folder.appendingPathComponent("adaptive-report.json"),options:.atomic)
+                    print(String(decoding:data,as:UTF8.self))
+                }catch{exit(4)}
+                exit(report["outcome"] as? String=="pass_native_preferences_resize_and_exclusions" ? 0:4)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+40){exit(4)}
+    }
+    // Programmatic frame changes exercise real AppKit resizing and actual
+    // SwiftUI layout; they do not claim physical edge-drag delivery.
+    func verifyAdaptivePreferences(_ settings:WorkspacePanel,to folder:URL,complete:@escaping([String:Any])->Void){
+        var report:[String:Any]=["language":String((Locale.preferredLanguages.first ?? "").prefix(2))]
+        var cases:[[String:Any]]=[]
+        let oldFrame=settings.frame,oldAppearance=settings.appearance,oldSection=model.preferenceSection
+        let oldApps=model.apps,oldWindows=model.windows,oldExcluded=model.excluded,oldQuery=model.query
+        func finish(_ outcome:String){
+            model.apps=oldApps;model.windows=oldWindows;model.excluded=oldExcluded;model.query=oldQuery
+            model.preferenceSection=oldSection;settings.appearance=oldAppearance
+            settings.setFrame(oldFrame,display:true)
+            report["outcome"]=outcome;report["cases"]=cases;complete(report)
+        }
+        guard fixture,settings===panel,settings.isVisible,settings.isKeyWindow,
+              settings.styleMask.contains(.resizable),settings.styleMask.contains(.titled),
+              let hosting=settings.contentViewController as? NSHostingController<AnyView>,hosting.sizingOptions.isEmpty,
+              settings.contentMinSize==NSSize(width:620,height:400),
+              let screen=settings.screen else{finish("fail_native_resize_configuration");return}
+        report["nativeResizableConfiguration"]=true
+        let visible=screen.visibleFrame
+        let wide=NSSize(width:min(1100,visible.width-32),height:min(680,visible.height-32))
+        let narrow=NSSize(width:640,height:460)
+        guard wide.width-narrow.width>=160,wide.height>=narrow.height,visible.contains(CGRect(origin:visible.origin,size:narrow)) else{
+            finish("fail_host_display_too_small");return
+        }
+        // Real model filtering with only invented entries. No installed-app
+        // chooser or native files are accessed by this disposable test.
+        let sample=AppEntry(path:"fixture:preference-qa",name:L("Long application name for the exclusion settings","Очень длинное название приложения для проверки исключений"),
+                            bundleID:"demo.preferences.excluded")
+        let sampleWindow=WindowEntry(app:nil,element:nil,appName:sample.name,bundleID:sample.bundleID,title:"QA",frame:nil)
+        model.apps=oldApps+[sample];model.windows=oldWindows+[sampleWindow];model.query=""
+        model.excluded="Safari, unknown.legacy.preference"
+        model.addWindowExclusion(sample)
+        let added=model.windowExclusions.contains(where:{$0.token==sample.bundleID && $0.app==sample})
+        let excluded = !model.filtered.contains(where:{$0.id==sampleWindow.id})
+        if let rule=model.windowExclusions.first(where:{$0.token==sample.bundleID}){model.removeWindowExclusion(rule)}
+        let removed=model.filtered.contains(where:{$0.id==sampleWindow.id})
+        model.addWindowExclusion(sample)
+        report["exclusionAddRemoveAndLegacy"]=added && excluded && removed &&
+            model.windowExclusions.contains(where:{$0.token=="unknown.legacy.preference"}) &&
+            model.windowExclusions.contains(where:{$0.token=="Safari"})
+        guard report["exclusionAddRemoveAndLegacy"] as? Bool==true else{finish("fail_exclusion_model");return}
+
+        let sections=PreferenceSection.allCases
+        let appearances:[(name:String,value:NSAppearance.Name)]=[("light",.aqua),("dark",.darkAqua)]
+        let sizes:[(name:String,value:NSSize)]=[("compact",narrow),("wide",wide)]
+        let work=appearances.flatMap{appearance in sections.flatMap{section in sizes.map{(appearance,section,$0)}}}
+        var widths:[String:CGFloat]=[:]
+        func horizontalInside(_ inner:CGRect,_ outer:CGRect)->Bool{
+            inner.width>0 && inner.minX>=outer.minX-2 && inner.maxX<=outer.maxX+2
+        }
+        func run(_ index:Int){
+            if index==work.count{
+                report["adaptedAllSections"]=cases.count==32
+                finish(cases.count==32 ? "pass_native_preferences_resize_and_exclusions":"fail_missing_resize_cases");return
+            }
+            guard settings===self.panel,settings.isVisible,settings.isKeyWindow,let view=settings.contentView else{
+                finish("fail_owned_preferences_lost");return
+            }
+            let (appearance,section,size)=work[index]
+            settings.appearance=NSAppearance(named:appearance.value)
+            self.model.preferenceSection=section
+            let target=NSRect(x:visible.midX-size.value.width/2,y:visible.midY-size.value.height/2,
+                              width:size.value.width,height:size.value.height)
+            settings.setFrame(target,display:true)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.40){
+                settings.displayIfNeeded();view.layoutSubtreeIfNeeded();view.displayIfNeeded()
+                let rects=self.model.qaPreferenceRects
+                guard let root=rects["root"],let side=rects["sidebar"],let viewport=rects["viewport"],
+                      let content=rects["content."+section.rawValue] else{
+                    finish("fail_missing_preference_geometry_"+section.rawValue);return
+                }
+                let actual=settings.frame
+                let fits=abs(actual.width-target.width)<2 && abs(actual.height-target.height)<2 &&
+                    abs(root.width-view.bounds.width)<3 && abs(root.height-view.bounds.height)<3 &&
+                    horizontalInside(side,root) && horizontalInside(viewport,root) &&
+                    side.maxX<=viewport.minX+2 && horizontalInside(content,viewport) &&
+                    content.width>=viewport.width-64 && content.height>0
+                let appearanceOK=settings.effectiveAppearance.bestMatch(from:[.aqua,.darkAqua])==appearance.value
+                let key=appearance.name+"."+section.rawValue
+                var changed=true
+                if size.name=="compact"{widths[key]=content.width}
+                else{changed=content.width-(widths[key] ?? content.width)>100}
+                var exclusionsOK=true
+                if section == .filters {
+                    if let list=rects["exclusions.list"],let row=rects["exclusions.row."+sample.bundleID],
+                       let remove=rects["exclusions.remove."+sample.bundleID],let add=rects["exclusions.add"]{
+                        exclusionsOK=horizontalInside(list,content) && horizontalInside(row,list) &&
+                            horizontalInside(remove,row) && horizontalInside(add,content) && remove.width>8 && add.width>20
+                    }else{exclusionsOK=false}
+                }
+                cases.append(["appearance":appearance.name,"section":section.rawValue,"size":size.name,
+                              "frameWidth":Double(actual.width),"frameHeight":Double(actual.height),
+                              "viewportWidth":Double(viewport.width),"contentWidth":Double(content.width),
+                              "fits":fits,"appearanceMatched":appearanceOK,"widthAdapted":changed,"exclusionControlsFit":exclusionsOK])
+                guard fits,appearanceOK,changed,exclusionsOK else{
+                    finish("fail_adaptive_preference_geometry_"+key+"."+size.name);return
+                }
+                if section == .general || section == .filters{
+                    let bounds=view.bounds
+                    guard let rep=view.bitmapImageRepForCachingDisplay(in:bounds) else{finish("fail_preference_bitmap");return}
+                    view.cacheDisplay(in:bounds,to:rep)
+                    guard let png=rep.representation(using:.png,properties:[:]),png.count>4096 else{finish("fail_preference_png");return}
+                    do{
+                        try png.write(to:folder.appendingPathComponent("preferences-"+appearance.name+"-"+section.rawValue+"-"+size.name+".png"),options:.atomic)
+                    }catch{finish("fail_preference_png_write");return}
+                }
+                run(index+1)
+            }
+        }
+        run(0)
+    }
     // Owned native preferences, standard F4 on a disposable hosted runner,
     // and the production toggle function. Not a physical media-key test.
     func verifyPreferencesF4(_ settings:WorkspacePanel,complete:@escaping([String:Any])->Void){
@@ -1312,6 +1470,7 @@ private enum LauncherHostedHID{
             }
         }
         guard monitor != nil else{finish("inconclusive_event_monitor");return}
+        let folderOutputURL=folder
         let folderName="QA Folder"
         let entries=(0..<220).map{i in
             AppEntry(path:String(format:"fixture:%03d",i),name:String(format:"QA %03d",i),bundleID:"demo.atlas",
@@ -1565,47 +1724,121 @@ private enum LauncherHostedHID{
         }
         func renameAndExtractGate(_ folder:String){
             let renamed="QA Renamed Folder",oldID="folder:"+folder,newID="folder:"+renamed
-            probe("press","launcher.item."+oldID,"nativeOpenForRename"){
-                guard self.model.selectedFolder==folder else{finish("fail_open_for_rename");return}
-                probe("press","launcher.folder.rename","nativeRenameBegin"){
-                    probe("press","launcher.folder.rename.field","nativeRenameField"){
-                        guard let panel=self.panel,panel.isKeyWindow,
-                              self.model.selectedFolder==folder,
-                              let editor=panel.firstResponder as? NSTextView,editor.isFieldEditor,
-                              editor.string==folder else{finish("inconclusive_folder_editor");return}
-                        // Type via the actual owned AppKit field editor of the
-                        // SwiftUI TextField. Never assign the model or test draft.
-                        editor.selectAll(nil);editor.insertText(renamed,replacementRange:editor.selectedRange())
-                        report["nativeFolderRenameFieldInput"]=editor.string==renamed
-                        guard editor.string==renamed else{finish("fail_folder_editor_input");return}
-                        probe("press","launcher.folder.rename.save","nativeRenameSave"){
-                            guard self.model.selectedFolder==renamed,
-                                  self.model.organizer.folders[entries[82].id]==renamed,
-                                  self.model.organizer.folders[entries[83].id]==renamed,
-                                  self.model.organizer.folders[entries[86].id]==renamed,
-                                  self.model.organizer.rootOrder?.contains(oldID)==false,
-                                  self.model.organizer.rootOrder?.contains(newID)==true,
-                                  self.model.organizer.freeSlots?[oldID]==nil,
-                                  self.model.organizer.freeSlots?[newID]==5 else{
-                                finish("fail_native_folder_rename");return
+            let priorAppearance=self.panel?.appearance
+            let folderURL=folderOutputURL
+            // Use the actual owned field editor's colors, resolved in the
+            // panel appearance, against the control's explicit opaque native
+            // textBackgroundColor. Save a small synthetic field screenshot.
+            func contrast(_ editor:NSTextView,panel:WorkspacePanel,mode:String)->Double?{
+                var ratio:Double?
+                panel.effectiveAppearance.performAsCurrentDrawingAppearance{
+                    guard let text=editor.textColor?.usingColorSpace(.deviceRGB),
+                          let background=NSColor.textBackgroundColor.usingColorSpace(.deviceRGB) else{return}
+                    func channel(_ v:CGFloat)->Double{
+                        let x=Double(v)
+                        return x<=0.04045 ? x/12.92:pow((x+0.055)/1.055,2.4)
+                    }
+                    func luminance(_ c:NSColor)->Double{
+                        0.2126*channel(c.redComponent)+0.7152*channel(c.greenComponent)+0.0722*channel(c.blueComponent)
+                    }
+                    let a=luminance(text),b=luminance(background)
+                    ratio=(max(a,b)+0.05)/(min(a,b)+0.05)
+                }
+                if let view=panel.contentView,let root=self.model.qaLauncherRects["launcher.root"],
+                   let field=self.model.qaLauncherRects["launcher.folder.rename.field"] {
+                    let rect=CGRect(x:view.bounds.minX+field.minX-root.minX,
+                        y:view.isFlipped ? view.bounds.minY+field.minY-root.minY:view.bounds.maxY-(field.maxY-root.minY),
+                        width:field.width,height:field.height).intersection(view.bounds)
+                    if !rect.isEmpty,let rep=view.bitmapImageRepForCachingDisplay(in:rect){
+                        view.cacheDisplay(in:rect,to:rep)
+                        if let data=rep.representation(using:.png,properties:[:]){
+                            do{try FileManager.default.createDirectory(at:folderURL,withIntermediateDirectories:true)
+                                try data.write(to:folderURL.appendingPathComponent("folder-rename-"+mode+".png"),options:.atomic)}catch{}
+                        }
+                    }
+                }
+                return ratio
+            }
+            self.panel?.appearance=NSAppearance(named:.aqua)
+            settle{
+                probe("press","launcher.item."+oldID,"nativeOpenForRename"){
+                    guard self.model.selectedFolder==folder else{finish("fail_open_for_rename");return}
+                    probe("press","launcher.folder.rename","nativeRenameBegin"){
+                        probe("press","launcher.folder.rename.field","nativeRenameField"){
+                            guard let panel=self.panel,panel.isKeyWindow,self.model.selectedFolder==folder,
+                                  let editor=panel.firstResponder as? NSTextView,editor.isFieldEditor,
+                                  editor.string==folder,let light=contrast(editor,panel:panel,mode:"light"),light>=4.5 else{
+                                finish("fail_folder_editor_light_contrast");return
                             }
-                            report["nativeFolderRenamePreservedSparse"]=true
-                            dragProbe(tileID(86),"launcher.folder.move-out",targetX:0.5,label:"nativeExtractFolderMember"){
-                                guard self.model.selectedFolder==nil,self.model.freePlacementActive,
-                                      self.model.organizer.folders[entries[86].id]==nil,
-                                      self.model.organizer.folders[entries[82].id]==renamed,
-                                      self.model.organizer.folders[entries[83].id]==renamed,
-                                      self.model.organizer.freeSlots?[newID]==5,
-                                      self.model.organizer.freeSlots?["app:"+entries[86].id]==6,
-                                      self.model.freeGridCells.count>6,
-                                      self.model.freeGridCells[5].item?.id==newID,
-                                      self.model.freeGridCells[6].item?.app?.id==entries[86].id else{
-                                    finish("fail_native_folder_extract");return
-                                }
-                                probe("visible",tileID(86),"nativeExtractedAppVisible"){
-                                    report["nativeFolderExtractPreservedSparse"]=true
-                                    self.model.launcherFreePlacement=false
-                                    scrollGate()
+                            report["nativeFolderRenameLightContrast"]=light
+                            panel.appearance=NSAppearance(named:.darkAqua)
+                            settle{
+                                probe("press","launcher.folder.rename.field","nativeRenameDarkField"){
+                                    guard panel===self.panel,panel.isKeyWindow,self.model.selectedFolder==folder,
+                                          let editor=panel.firstResponder as? NSTextView,editor.isFieldEditor,
+                                          editor.string==folder,let dark=contrast(editor,panel:panel,mode:"dark"),dark>=4.5 else{
+                                        finish("fail_folder_editor_dark_contrast");return
+                                    }
+                                    report["nativeFolderRenameDarkContrast"]=dark
+                                    // Type via the actual owned AppKit field editor of the
+                                    // SwiftUI TextField. Never assign the model or test draft.
+                                    editor.selectAll(nil);editor.insertText(renamed,replacementRange:editor.selectedRange())
+                                    report["nativeFolderRenameFieldInput"]=editor.string==renamed
+                                    guard editor.string==renamed else{finish("fail_folder_editor_input");return}
+                                    probe("press","launcher.folder.rename.save","nativeRenameSave"){
+                                        panel.appearance=priorAppearance
+                                        guard self.model.selectedFolder==renamed,
+                                              self.model.organizer.folders[entries[82].id]==renamed,
+                                              self.model.organizer.folders[entries[83].id]==renamed,
+                                              self.model.organizer.folders[entries[86].id]==renamed,
+                                              self.model.organizer.rootOrder?.contains(oldID)==false,
+                                              self.model.organizer.rootOrder?.contains(newID)==true,
+                                              self.model.organizer.freeSlots?[oldID]==nil,
+                                              self.model.organizer.freeSlots?[newID]==5 else{
+                                            finish("fail_native_folder_rename");return
+                                        }
+                                        report["nativeFolderRenamePreservedSparse"]=true
+                                        dragProbe(tileID(86),"launcher.folder.move-out",targetX:0.5,label:"nativeExtractFolderMember"){
+                                            guard self.model.selectedFolder==nil,self.model.freePlacementActive,
+                                                  self.model.organizer.folders[entries[86].id]==nil,
+                                                  self.model.organizer.folders[entries[82].id]==renamed,
+                                                  self.model.organizer.folders[entries[83].id]==renamed,
+                                                  self.model.organizer.freeSlots?[newID]==5,
+                                                  self.model.organizer.freeSlots?["app:"+entries[86].id]==6,
+                                                  self.model.freeGridCells.count>6,
+                                                  self.model.freeGridCells[5].item?.id==newID,
+                                                  self.model.freeGridCells[6].item?.app?.id==entries[86].id else{
+                                                finish("fail_native_folder_extract");return
+                                            }
+                                            probe("visible",tileID(86),"nativeExtractedAppVisible"){
+                                                report["nativeFolderExtractPreservedSparse"]=true
+                                                probe("press","launcher.item."+newID,"nativeOpenForDissolve"){
+                                                    guard self.model.selectedFolder==renamed else{finish("fail_open_for_dissolve");return}
+                                                    dragProbe(tileID(83),"launcher.folder.move-out",targetX:0.5,label:"nativeDissolveFolderMember"){
+                                                        let survivor="app:"+entries[82].id,removed="app:"+entries[83].id
+                                                        guard self.model.selectedFolder==nil,self.model.freePlacementActive,
+                                                              !self.model.organizer.folders.values.contains(renamed),
+                                                              self.model.organizer.rootOrder?.contains(newID)==false,
+                                                              self.model.organizer.freeSlots?[newID]==nil,
+                                                              self.model.organizer.freeSlots?[survivor]==5,
+                                                              self.model.organizer.freeSlots?[removed]==7,
+                                                              self.model.organizer.freeSlots?["app:"+entries[86].id]==6,
+                                                              self.model.freeGridCells[5].item?.id==survivor,
+                                                              self.model.freeGridCells[7].item?.id==removed else{
+                                                            finish("fail_native_folder_dissolve");return
+                                                        }
+                                                        probe("visible",tileID(82),"nativeDissolvedSurvivorVisible"){
+                                                            probe("visible",tileID(83),"nativeDissolvedExtractedVisible"){
+                                                                report["nativeFolderDissolvedAtOne"]=true
+                                                                self.model.launcherFreePlacement=false
+                                                                scrollGate()
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1767,7 +2000,12 @@ private enum LauncherHostedHID{
             report["menuBarRestoredOnSettings"]=(!launcher.isVisible && launcher.level == .floating && launcher.launcherFrameScope==nil && self.model.page == .settings && NSApp.presentationOptions==originalPresentation)
             settle{
             guard let settings=self.panel else{finish("fail_settings_missing");return}
-            self.verifyPreferencesF4(settings){evidence in
+            self.verifyAdaptivePreferences(settings,to:folder){adaptive in
+                report["adaptivePreferences"]=adaptive
+                guard adaptive["outcome"] as? String=="pass_native_preferences_resize_and_exclusions" else{
+                    finish("fail_adaptive_preferences_acceptance");return
+                }
+                self.verifyPreferencesF4(settings){evidence in
                 report["settingsF4"]=evidence
                 guard evidence["outcome"] as? String=="pass_persistent_preferences_and_owned_standard_F4" else{
                     finish("fail_settings_F4_acceptance");return
@@ -1829,8 +2067,9 @@ private enum LauncherHostedHID{
             }
             }
             }
+            }
         }
-        DispatchQueue.main.asyncAfter(deadline:.now()+100){finish("inconclusive_overall_watchdog")}
+        DispatchQueue.main.asyncAfter(deadline:.now()+140){finish("inconclusive_overall_watchdog")}
     }
 }
 #endif
@@ -2041,6 +2280,7 @@ private enum LauncherHostedHID{
                                 self.switchReport["thumbnailCenterBlue"]=Double(color.blueComponent)
                                 self.switchReport["thumbnailCenterRed"]=Double(color.redComponent)
                                 self.switchReport["thumbnailOutcome"]=color.blueComponent>color.redComponent+0.15 ? "pass_exact_owned_B_blue_content":"fail_unexpected_thumbnail_content"
+                                self.switchReport["thumbnailFallbackEvidence"]=self.model.capture.qaFallbackEvidence(eb,other:ea)
                             }else{
                                 self.switchReport["thumbnailColorSampled"]=false
                                 self.switchReport["thumbnailOutcome"]=self.model.screenGranted ? "inconclusive_or_failed_no_exact_B_thumbnail":"inconclusive_permission_not_granted"

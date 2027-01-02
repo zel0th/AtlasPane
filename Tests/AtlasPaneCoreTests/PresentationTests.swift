@@ -499,16 +499,18 @@ final class PresentationTests:XCTestCase {
         XCTAssertEqual(first.folders,["b":"Work","h":"Work","y":"Next"])
         XCTAssertEqual(first.rootOrder,["app:x","folder:Work","app:a","folder:Next"])
         XCTAssertEqual(first.freeSlots,["app:x":2,"folder:Work":5,"app:a":7,"folder:Next":8,"app:unavailable":6])
-        let second=try extract(first,"b")
-        XCTAssertEqual(second.folders,["h":"Work","y":"Next"])
-        XCTAssertEqual(second.freeSlots?["folder:Work"],5);XCTAssertEqual(second.freeSlots?["app:b"],9)
-        XCTAssertNil(LauncherLayoutEdit.moveOut("app:h",folder:"Work",organizer:second,mixedItems:project(second),sparseItems:project(second)))
-        var reveal=second;reveal.hidden=[]
-        let last=try extract(reveal,"h")
+        let last=try extract(first,"b")
+        // The only remaining member is hidden; dissolve membership without
+        // revealing it. Its inherited sparse slot is restored upon unhide.
+        XCTAssertEqual(last.folders,["y":"Next"])
+        XCTAssertEqual(last.hidden,["h"])
         XCTAssertFalse(last.folders.values.contains("Work"))
         XCTAssertNil(last.freeSlots?["folder:Work"]);XCTAssertEqual(last.freeSlots?["app:h"],5)
         XCTAssertEqual(last.freeSlots?["app:a"],7);XCTAssertEqual(last.freeSlots?["app:b"],9)
         XCTAssertEqual(last.freeSlots?["folder:Next"],8);XCTAssertEqual(last.freeSlots?["app:unavailable"],6)
+        XCTAssertFalse(project(last).contains(where:{$0.id=="app:h"}))
+        var reveal=last;reveal.hidden=[]
+        XCTAssertEqual(LauncherFreeGrid.snapshot(items:project(reveal),saved:reveal.freeSlots ?? [:])?["app:h"],5)
         XCTAssertTrue(last.validForImport);XCTAssertEqual(try JSONDecoder().decode(Organizer.self,from:JSONEncoder().encode(last)),last)
     }
 

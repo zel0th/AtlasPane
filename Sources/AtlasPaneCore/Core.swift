@@ -222,6 +222,20 @@ public struct CaptureIdentity:Sendable {
 }
 
 
+/// A stale preview is valid only for the same public window identity and
+/// exact AX element, and never extends its lifetime by being displayed.
+public enum ThumbnailFallbackPolicy {
+    public static let lifetime:TimeInterval=8
+    public static let capacity=4
+    public static func permits(captured:CaptureIdentity,current:CaptureIdentity,sameAXElement:Bool,
+                               capturedAt:TimeInterval,now:TimeInterval)->Bool{
+        let age=now-capturedAt
+        return sameAXElement && age.isFinite && age>=0 && age<lifetime &&
+            captured.title==current.title && captured.matches(windowID:current.windowID,pid:current.pid,
+                launchDate:current.launchDate,frame:current.frame,title:current.title)
+    }
+}
+
 public struct CaptureCandidate {
     public let id:UInt32, pid:Int32, frame:CGRect, title:String
     public init(id:UInt32,pid:Int32,frame:CGRect,title:String){

@@ -168,8 +168,19 @@ struct WindowSwitchSurface:View {
                         HStack(spacing:5){icon(w,size:22);Text(title).font(.system(size:12,weight:.medium)).lineLimit(1);Spacer(minLength:0);if w.minimized{Image(systemName:"minus.circle").font(.caption)}}
                         ZStack{
                             RoundedRectangle(cornerRadius:6).fill(.primary.opacity(0.05))
-                            if let thumb=model.thumbnails[w.id]{Image(nsImage:thumb).resizable().scaledToFit()}
-                            else{icon(w,size:52)}
+                            if let thumb=model.thumbnails[w.id]{
+                                Image(nsImage:thumb).resizable().scaledToFit()
+                                if model.staleThumbnailIDs.contains(w.id){
+                                    VStack{Spacer();Text(L("Last preview","Последний снимок"))
+                                        .font(.caption2).padding(.horizontal,6).padding(.vertical,3)
+                                        .background(.regularMaterial,in:Capsule())}
+                                        .padding(4)
+                                }
+                            }else{
+                                VStack(spacing:4){icon(w,size:48)
+                                    Text(L("No preview","Нет миниатюры")).font(.caption2).foregroundStyle(.secondary)
+                                }.accessibilityLabel(L("Application icon; no window preview available","Значок приложения; миниатюра окна недоступна"))
+                            }
                         }.frame(height:SwitcherGrid.previewHeight(thumbnailPercent:model.switcherThumbnailPercent))
                     }.padding(7)
                 }
@@ -382,7 +393,13 @@ struct AppLaunchSurface:View {
                                 .accessibilityIdentifier("launcher.back")
                             if renamingFolder==folder{
                                 TextField(L("Folder name","Название папки"),text:$folderTitleDraft)
-                                    .textFieldStyle(.roundedBorder).focused($folderTitleFocused)
+                                    // Match the native control foreground and opaque
+                                    // text background, not the wallpaper/material's
+                                    // inherited tint. This remains legible in both modes.
+                                    .textFieldStyle(.plain).focused($folderTitleFocused)
+                                    .foregroundColor(Color(nsColor:.textColor))
+                                    .padding(.horizontal,8).padding(.vertical,4)
+                                    .background(Color(nsColor:.textBackgroundColor),in:RoundedRectangle(cornerRadius:7))
                                     .font(.system(size:18)).frame(maxWidth:250)
                                     .onAppear{folderTitleFocused=true}
                                     .accessibilityIdentifier("launcher.folder.rename.field")

@@ -137,17 +137,20 @@ struct WindowAccessTarget {
     }
 
     private struct CGInfo {
-        let id: CGWindowID, pid: pid_t, frame: CGRect, title: String, rank: Int
+        let id: CGWindowID, pid: pid_t, frame: CGRect, title: String, rank: Int, onScreen:Bool
     }
-    nonisolated private static func onScreenInfo(allowedPIDs:Set<pid_t>)->[CGInfo] {
-        guard let values=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] else {return []}
+    nonisolated private static func windowInfo(allowedPIDs:Set<pid_t>)->[CGInfo] {
+        // Metadata for all Spaces, but still only explicitly authorized app
+        // PIDs. Offscreen rows participate in identity matching, not front rank.
+        guard let values=CGWindowListCopyWindowInfo([.optionAll,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] else {return []}
         return values.enumerated().compactMap { i,d in
             guard (d[kCGWindowLayer as String] as? NSNumber)?.intValue==0,
                   let pid=(d[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,allowedPIDs.contains(pid),
                   let id=(d[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                   let b=d[kCGWindowBounds as String] as? NSDictionary,
                   let f=CGRect(dictionaryRepresentation:b as CFDictionary),f.width>0,f.height>0 else {return nil}
-            return CGInfo(id:id,pid:pid,frame:f,title:d[kCGWindowName as String] as? String ?? "",rank:i)
+            return CGInfo(id:id,pid:pid,frame:f,title:d[kCGWindowName as String] as? String ?? "",rank:i,
+                          onScreen:(d[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue==true)
         }
     }
     nonisolated private static func info(_ app:NSRunningApplication,_ w:AXUIElement,_ candidates:[CaptureCandidate])->WindowEntry {
@@ -157,7 +160,9 @@ struct WindowAccessTarget {
         // Public accessibility has no guaranteed CG window ID. Only attach a
         // thumbnail if owner and geometry identify one unique live CG window.
         var capture:CGWindowID?
-        if let f,!minimized,!app.isHidden {
+        if let f {
+            // Even minimized/hidden rows can retain a validated public ID
+            // for exact stale lookup. They do not trigger a live screenshot.
             capture=CaptureCandidate.resolve(pid:app.processIdentifier,frame:f,title:title,
                 candidates:candidates)
         }
@@ -194,10 +199,10 @@ struct WindowAccessTarget {
             guard !app.isTerminated,!granular || PlatformWindowAccess.allows(bundleID:app.bundleIdentifier) else{continue}
             allowedApps.append(app)
         }
-        let cg=onScreenInfo(allowedPIDs:Set(allowedApps.map(\.processIdentifier)))
+        let cg=windowInfo(allowedPIDs:Set(allowedApps.map(\.processIdentifier)))
         let candidates=cg.map{CaptureCandidate(id:$0.id,pid:$0.pid,frame:$0.frame,title:$0.title)}
         var result:[WindowEntry]=[]
-        let pidRanks=Dictionary(cg.map{($0.pid,$0.rank)},uniquingKeysWith:min)
+        let pidRanks=Dictionary(cg.filter(\.onScreen).map{($0.pid,$0.rank)},uniquingKeysWith:min)
         let mru=Dictionary(recent.enumerated().map{($0.element,$0.offset)},uniquingKeysWith:min)
         let ordered=allowedApps.sorted{a,b in
             let ap=pidRanks[a.processIdentifier] ?? Int.max,bp=pidRanks[b.processIdentifier] ?? Int.max
@@ -222,7 +227,7 @@ struct WindowAccessTarget {
         }
         let ids=CaptureCandidate.dropDuplicateIDs(result.map(\.captureID))
         for index in result.indices{result[index].captureID=ids[index]}
-        let ranks=Dictionary(cg.map{($0.id,$0.rank)},uniquingKeysWith:min)
+        let ranks=Dictionary(cg.filter(\.onScreen).map{($0.id,$0.rank)},uniquingKeysWith:min)
         let recency=Dictionary(uniqueKeysWithValues:recent.enumerated().map{($0.element,$0.offset)})
         return result.sorted { a,b in
             let ar=a.captureID.flatMap{ranks[$0]} ?? Int.max, br=b.captureID.flatMap{ranks[$0]} ?? Int.max
@@ -401,12 +406,23 @@ struct WindowAccessTarget {
 
 enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,completed(Int)}
 @MainActor final class ThumbnailCapture {
-    private struct Target { let id:UUID, identity:CaptureIdentity, app:NSRunningApplication }
+    private struct Target {
+        let id:UUID, identity:CaptureIdentity, app:NSRunningApplication, element:AXUIElement
+        let fallbackOnly:Bool
+    }
+    private struct CachedPreview {
+        let identity:CaptureIdentity, element:AXUIElement, image:NSImage, capturedAt:TimeInterval
+    }
     private struct Request {
         let targets:[Target]
-        let deliver:(UUID,NSImage)->Void
+        let deliver:(UUID,NSImage,TimeInterval?)->Void
         let finish:(ThumbnailOutcome)->Void
     }
+    // Tiny, time-bounded in-memory fallback for an exact minimized/hidden
+    // window. No disk persistence, no capture while the switcher is closed.
+    private var cached:[CachedPreview]=[]
+    private var cacheExpiry:DispatchWorkItem?
+    private var cacheExpiryGeneration:UInt64=0
     private var task: Task<Void,Never>?
     private var requests=LatestRequestQueue<Request>()
     // Numeric stage counters only; no application, window names, IDs,
@@ -419,10 +435,59 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
         // screenshot on cancellation. Keep this task until it actually returns.
         task?.cancel()
     }
-    func start(_ entries:[WindowEntry],deliver:@escaping(UUID,NSImage)->Void,finish:@escaping(ThumbnailOutcome)->Void) {
-        stop()
+    func clearCached(){
+        cached.removeAll();cacheExpiryGeneration &+= 1;cacheExpiry?.cancel();cacheExpiry=nil
+    }
+    private func pruneCache(now:TimeInterval){
+        cached.removeAll{let age=now-$0.capturedAt;return !age.isFinite || age<0 || age>=ThumbnailFallbackPolicy.lifetime}
+    }
+    private func scheduleCacheExpiry(){
+        cacheExpiryGeneration &+= 1;cacheExpiry?.cancel();cacheExpiry=nil
+        guard let first=cached.map(\.capturedAt).min() else{return}
+        let generation=cacheExpiryGeneration
+        let work=DispatchWorkItem{[weak self] in
+            MainActor.assumeIsolated{
+                guard let self,self.cacheExpiryGeneration==generation else{return}
+                self.cacheExpiry=nil
+                self.pruneCache(now:ProcessInfo.processInfo.systemUptime)
+                self.scheduleCacheExpiry()
+            }
+        }
+        cacheExpiry=work
+        DispatchQueue.main.asyncAfter(deadline:.now()+max(0.01,first+ThumbnailFallbackPolicy.lifetime-ProcessInfo.processInfo.systemUptime),execute:work)
+    }
+    private func remember(_ image:NSImage,target:Target,now:TimeInterval){
+        pruneCache(now:now)
+        cached.removeAll{$0.identity.windowID==target.identity.windowID && $0.identity.pid==target.identity.pid}
+        cached.append(CachedPreview(identity:target.identity,element:target.element,image:image,capturedAt:now))
+        if cached.count>ThumbnailFallbackPolicy.capacity{cached.removeFirst(cached.count-ThumbnailFallbackPolicy.capacity)}
+        scheduleCacheExpiry()
+    }
+    private func fallback(_ target:Target,now:TimeInterval)->CachedPreview?{
+        cached.last(where:{ThumbnailFallbackPolicy.permits(captured:$0.identity,current:target.identity,
+            sameAXElement:CFEqual($0.element,target.element),capturedAt:$0.capturedAt,now:now)})
+    }
+    private func makeTarget(_ entry:WindowEntry)->Target?{
+        guard let app=entry.app,!app.isTerminated,let launched=app.launchDate,
+              let id=entry.captureID,let frame=entry.frame,let element=entry.element else{return nil}
+        return Target(id:entry.id,identity:CaptureIdentity(windowID:id,pid:app.processIdentifier,launchDate:launched,
+            frame:frame,title:entry.title),app:app,element:element,fallbackOnly:entry.minimized || entry.hidden)
+    }
+#if ATLAS_SWITCH_QA
+    func qaFallbackEvidence(_ entry:WindowEntry,other:WindowEntry)->[String:Bool]{
+        guard let target=makeTarget(entry),let otherElement=other.element else{return [:]}
+        let now=ProcessInfo.processInfo.systemUptime
+        let wrongAX=Target(id:target.id,identity:target.identity,app:target.app,element:otherElement,fallbackOnly:true)
+        return ["exactCachedWindow":fallback(target,now:now) != nil,
+                "differentAXRejected":fallback(wrongAX,now:now)==nil,
+                "expiredRejected":fallback(target,now:now+ThumbnailFallbackPolicy.lifetime)==nil,
+                "bounded":cached.count<=ThumbnailFallbackPolicy.capacity]
+    }
+#endif
+    func start(_ entries:[WindowEntry],deliver:@escaping(UUID,NSImage,TimeInterval?)->Void,finish:@escaping(ThumbnailOutcome)->Void) {
+        stop();pruneCache(now:ProcessInfo.processInfo.systemUptime)
         diagnostics=["inputEntries":entries.count]
-        guard CGPreflightScreenCaptureAccess() else{finish(.noPermission);return}
+        guard CGPreflightScreenCaptureAccess() else{clearCached();finish(.noPermission);return}
         // Preserve order and the first 16 eligible targets, without probing
         // every remaining app after the capture limit has already been reached.
         var targets:[Target]=[]
@@ -431,12 +496,16 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
             if targets.count==16{break}
             guard let app=e.app else{diagnostics["missingApp",default:0]+=1;continue}
             guard !app.isTerminated else{diagnostics["terminatedApp",default:0]+=1;continue}
-            guard let launched=app.launchDate else{diagnostics["missingLaunchDate",default:0]+=1;continue}
-            guard let id=e.captureID else{diagnostics["missingCaptureID",default:0]+=1;continue}
-            guard let frame=e.frame else{diagnostics["missingFrame",default:0]+=1;continue}
+            guard app.launchDate != nil else{diagnostics["missingLaunchDate",default:0]+=1;continue}
+            guard e.captureID != nil else{diagnostics["missingCaptureID",default:0]+=1;continue}
+            guard e.frame != nil else{diagnostics["missingFrame",default:0]+=1;continue}
             guard !PlatformWindowAccess.isGranular || PlatformWindowAccess.allows(bundleID:app.bundleIdentifier) else{diagnostics["unauthorizedApp",default:0]+=1;continue}
+            guard let target=makeTarget(e) else{diagnostics["missingAXIdentity",default:0]+=1;continue}
+            if target.fallbackOnly,fallback(target,now:ProcessInfo.processInfo.systemUptime)==nil{
+                diagnostics["minimizedOrHiddenNoCache",default:0]+=1;continue
+            }
             diagnostics["eligibleTargets",default:0]+=1
-            targets.append(Target(id:e.id,identity:CaptureIdentity(windowID:id,pid:app.processIdentifier,launchDate:launched,frame:frame,title:e.title),app:app))
+            targets.append(target)
         }
         diagnostics["targets"]=targets.count
         guard !targets.isEmpty else{finish(.noTargets);return}
@@ -458,16 +527,18 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
               !PlatformWindowAccess.isGranular || PlatformWindowAccess.allows(bundleID:app.bundleIdentifier) else{return false}
         return true
     }
-    // .optionIncludingWindow alone is not a documented one-window query:
-    // Apple requires above/below options with it. Request on-screen
-    // metadata, select exactly one known ID and discard all other rows.
-    // The returned Bool is the only value leaving the utility task.
+    // Documented exact-ID metadata API: CFArray contains CGWindowID values
+    // represented as unretained opaque pointer-sized integers (no callbacks).
+    // Request just the known window, not a second all-window snapshot.
+    // https://developer.apple.com/documentation/coregraphics/cgwindowlistcreatedescriptionfromarray(_:)
     nonisolated private static func freshCGIdentityMatches(_ identity:CaptureIdentity)->Bool {
-        guard let rows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] else{return false}
-        let matches=rows.filter{($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value==identity.windowID}
-        guard matches.count==1,let d=matches.first,
-              (d[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue != false,
+        guard identity.windowID != kCGNullWindowID else{return false}
+        var rawID=UnsafeRawPointer(bitPattern:UInt(identity.windowID))
+        guard let ids=CFArrayCreate(kCFAllocatorDefault,&rawID,1,nil),
+              let rows=CGWindowListCreateDescriptionFromArray(ids) as? [[String:Any]],
+              rows.count==1,let d=rows.first,
               (d[kCGWindowLayer as String] as? NSNumber)?.intValue==0,
+              (d[kCGWindowSharingState as String] as? NSNumber)?.intValue != 0,
               let id=(d[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
               let pid=(d[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
               let bounds=d[kCGWindowBounds as String] as? NSDictionary,
@@ -487,24 +558,43 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
         func count(_ key:String){stages[key,default:0]+=1}
         defer{if requests.isCurrent(ticket){diagnostics=stages}}
         guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
-        guard CGPreflightScreenCaptureAccess() else{return .noPermission}
-        let sc:SCShareableContent
-        do{sc=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)}
-        catch{stages["shareableErrorCode"]=(error as NSError).code;return CGPreflightScreenCaptureAccess() ? .unavailable:.noPermission}
+        guard CGPreflightScreenCaptureAccess() else{clearCached();return .noPermission}
         var delivered=0
-        for target in request.targets{
+        // A minimized/hidden window is never raised or unminimized just to
+        // make a preview. Its cache must still pass fresh exact metadata,
+        // current process identity and the independent AX-element check.
+        for target in request.targets where target.fallbackOnly{
             guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
-            guard CGPreflightScreenCaptureAccess() else{return .noPermission}
+            let fresh=await freshWindowMatches(target)
+            guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
+            guard CGPreflightScreenCaptureAccess() else{clearCached();return .noPermission}
+            if fresh,sameLiveApp(target),let preview=fallback(target,now:ProcessInfo.processInfo.systemUptime){
+                request.deliver(target.id,preview.image,preview.capturedAt+ThumbnailFallbackPolicy.lifetime);delivered+=1;count("staleExactDelivered")
+            }else{count("staleExactRejected")}
+        }
+        let liveTargets=request.targets.filter{!$0.fallbackOnly}
+        guard !liveTargets.isEmpty else{return .completed(delivered)}
+        let sc:SCShareableContent
+        do{sc=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:false)}
+        catch{
+            stages["shareableErrorCode"]=(error as NSError).code
+            guard CGPreflightScreenCaptureAccess() else{clearCached();return .noPermission}
+            return delivered>0 ? .completed(delivered):.unavailable
+        }
+        for target in liveTargets{
+            guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
+            guard CGPreflightScreenCaptureAccess() else{clearCached();return .noPermission}
             let identity=target.identity
             guard sameLiveApp(target) else{count("processRejected");continue}
-            guard let window=sc.windows.first(where:{$0.windowID==identity.windowID}) else{count("windowMissingFromSC");continue}
+            let matches=sc.windows.filter{$0.windowID==identity.windowID}
+            guard matches.count==1,let window=matches.first else{count("windowMissingOrAmbiguousFromSC");continue}
             guard let pid=window.owningApplication?.processID,pid==identity.pid else{count("scOwnerRejected");continue}
             guard CaptureIdentity.sameBounds(identity.frame,window.frame) else{count("scBoundsRejected");continue}
             guard identity.matches(windowID:window.windowID,pid:pid,launchDate:identity.launchDate,frame:window.frame,title:window.title) else{count("scTitleRejected");continue}
             count("scIdentityMatched")
             let freshBefore=await freshWindowMatches(target)
             guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
-            guard CGPreflightScreenCaptureAccess() else{return .noPermission}
+            guard CGPreflightScreenCaptureAccess() else{clearCached();return .noPermission}
             guard freshBefore,sameLiveApp(target) else{count("freshBeforeRejected");continue}
             count("freshBeforeMatched")
             let config=SCStreamConfiguration()
@@ -518,10 +608,10 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
             catch{count("captureError");stages["lastCaptureErrorCode"]=(error as NSError).code;continue}
             count("captureReturned")
             guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
-            guard CGPreflightScreenCaptureAccess() else{return .noPermission}
+            guard CGPreflightScreenCaptureAccess() else{clearCached();return .noPermission}
             let freshAfter=await freshWindowMatches(target)
             guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
-            guard CGPreflightScreenCaptureAccess() else{return .noPermission}
+            guard CGPreflightScreenCaptureAccess() else{clearCached();return .noPermission}
             guard freshAfter,sameLiveApp(target) else{count("freshAfterRejected");continue}
             count("freshAfterMatched")
             // Bound resident decoded frame costs even if the API ignores
@@ -529,8 +619,32 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
             guard image.width>0,image.height>0,image.width<=640,image.height<=480 else{
                 count("oversizeRejected");stages["lastWidth"]=image.width;stages["lastHeight"]=image.height;continue
             }
-            request.deliver(target.id,NSImage(cgImage:image,size:.zero));delivered+=1;count("delivered")
+            // The public API can return an entirely black/transparent frame
+            // for unavailable content. Show the app icon, not a fake preview.
+            guard Self.hasVisiblePixels(image) else{count("blankCaptureRejected");continue}
+            let preview=NSImage(cgImage:image,size:.zero)
+            // The selected row is first; retain only the first four successful
+            // live frames rather than repeatedly evicting the recent candidates.
+            if stages["delivered",default:0]<ThumbnailFallbackPolicy.capacity{
+                remember(preview,target:target,now:ProcessInfo.processInfo.systemUptime)
+            }
+            request.deliver(target.id,preview,nil);delivered+=1;count("delivered")
         }
-        return CGPreflightScreenCaptureAccess() ? .completed(delivered):.noPermission
+        guard CGPreflightScreenCaptureAccess() else{clearCached();return .noPermission}
+        return .completed(delivered)
+    }
+    nonisolated private static func hasVisiblePixels(_ image:CGImage)->Bool{
+        var bytes=[UInt8](repeating:0,count:4*4*4)
+        return bytes.withUnsafeMutableBytes{raw in
+            guard let base=raw.baseAddress,let context=CGContext(data:base,width:4,height:4,bitsPerComponent:8,
+                bytesPerRow:16,space:CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo:CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue) else{return false}
+            context.interpolationQuality = .low
+            context.draw(image,in:CGRect(x:0,y:0,width:4,height:4))
+            let pixels=raw.bindMemory(to:UInt8.self)
+            return stride(from:0,to:pixels.count,by:4).contains{index in
+                pixels[index+3]>8 && max(pixels[index],max(pixels[index+1],pixels[index+2]))>3
+            }
+        }
     }
 }

@@ -31,51 +31,96 @@ enum PreferenceSection:String,CaseIterable,Hashable,Identifiable {
     }
 }
 
+// Grouped Form on macOS imposes its own ideal content width. A full-width
+// scrollable stack of native controls follows the actual AppKit content rect.
+private struct PreferenceCard<Content:View>:View {
+    let title:String
+    let content:Content
+    init(_ title:String,@ViewBuilder content:()->Content){self.title=title;self.content=content()}
+    var body:some View {
+        VStack(alignment:.leading,spacing:7){
+            Text(title).font(.headline).foregroundStyle(.secondary)
+                .fixedSize(horizontal:false,vertical:true)
+            VStack(alignment:.leading,spacing:12){content}
+                .frame(maxWidth:.infinity,alignment:.leading).padding(14)
+                .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:10))
+                .overlay{RoundedRectangle(cornerRadius:10).strokeBorder(Color.primary.opacity(0.07),lineWidth:1)}
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+}
+private extension View {
+    @ViewBuilder func preferenceProbe(_ key:String,model:AtlasModel)->some View {
+#if ATLAS_LAUNCHER_QA
+        if model.fixture {
+            self.onGeometryChange(for:CGRect.self){$0.frame(in:.named("atlas.preferences"))} action:{rect in
+                MainActor.assumeIsolated{model.qaPreferenceRects[key]=rect}
+            }
+        }else{self}
+#else
+        self
+#endif
+    }
+}
 struct PreferencesSurface:View {
     @ObservedObject var model:AtlasModel
     @State private var layoutName=""
     var body:some View {
-        HStack(spacing:0){
-            VStack(alignment:.leading,spacing:9){
-                Label("AtlasPane",systemImage:"rectangle.inset.filled.on.rectangle").font(.title2.weight(.semibold))
-                    .padding(.leading,16).padding(.top,30).padding(.bottom,5)
-                ScrollView {
-                    VStack(alignment:.leading,spacing:6){
-                        nav(.general)
-                        heading(L("Window switcher","Переключатель окон"))
-                        nav(.switcher);nav(.filters)
-                        heading(L("Window management","Управление окнами"))
-                        nav(.layouts);nav(.snapping)
-                        heading(L("App launcher","Меню приложений"))
-                        nav(.launcher);nav(.apps);nav(.launcherBehavior)
-                    }.padding(.horizontal,10)
-                }
-                Spacer(minLength:0)
-                Text(Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "AtlasPane")
-                    .font(.caption).foregroundStyle(.secondary).padding(14)
-            }.frame(width:235).background(.thinMaterial)
-            Divider()
-            VStack(alignment:.leading,spacing:0){
-                Text(model.preferenceSection.title).font(.title2.weight(.semibold)).padding(.horizontal,25).padding(.top,26).padding(.bottom,12)
-                Form {
-                    switch model.preferenceSection{
-                    case .general:generalSection
-                    case .switcher:switcherSection
-                    case .filters:filtersSection
-                    case .layouts:layoutSection
-                    case .snapping:snapSection
-                    case .launcher:launcherSection
-                    case .apps:appSection
-                    case .launcherBehavior:behaviorSection
+        GeometryReader{geo in
+            let sidebarWidth=min(260,max(176,geo.size.width*0.25))
+            HStack(spacing:0){
+                VStack(alignment:.leading,spacing:9){
+                    Label("AtlasPane",systemImage:"rectangle.inset.filled.on.rectangle").font(.title2.weight(.semibold))
+                        .padding(.leading,16).padding(.top,14).padding(.bottom,5)
+                    ScrollView {
+                        VStack(alignment:.leading,spacing:6){
+                            nav(.general)
+                            heading(L("Window switcher","Переключатель окон"))
+                            nav(.switcher);nav(.filters)
+                            heading(L("Window management","Управление окнами"))
+                            nav(.layouts);nav(.snapping)
+                            heading(L("App launcher","Меню приложений"))
+                            nav(.launcher);nav(.apps);nav(.launcherBehavior)
+                        }.padding(.horizontal,10)
                     }
-                }.formStyle(.grouped).frame(maxWidth:.infinity,maxHeight:.infinity)
-                if !model.message.isEmpty{
-                    Text(model.message).font(.caption).foregroundStyle(.secondary).padding(10).frame(maxWidth:.infinity,alignment:.leading)
-                }
-            }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
-        }.frame(minWidth:660,minHeight:450).background(.regularMaterial)
-        .onAppear{loadSection()}
-        .onChange(of:model.preferenceSection){_,_ in model.message="";loadSection()}
+                    Spacer(minLength:0)
+                    Text(Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "AtlasPane")
+                        .font(.caption).foregroundStyle(.secondary).padding(14)
+                }.frame(width:sidebarWidth).frame(maxHeight:.infinity)
+                    .background(.thinMaterial).preferenceProbe("sidebar",model:model)
+                Divider()
+                VStack(alignment:.leading,spacing:0){
+                    Text(model.preferenceSection.title).font(.title2.weight(.semibold))
+                        .fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading)
+                        .padding(.horizontal,18).padding(.top,16).padding(.bottom,12)
+                    ScrollView {
+                        VStack(alignment:.leading,spacing:18){
+                            switch model.preferenceSection{
+                            case .general:generalSection
+                            case .switcher:switcherSection
+                            case .filters:filtersSection
+                            case .layouts:layoutSection
+                            case .snapping:snapSection
+                            case .launcher:launcherSection
+                            case .apps:appSection
+                            case .launcherBehavior:behaviorSection
+                            }
+                        }.toggleStyle(.switch).frame(maxWidth:.infinity,alignment:.leading)
+                            .preferenceProbe("content."+model.preferenceSection.rawValue,model:model)
+                            .padding(.horizontal,18).padding(.bottom,18)
+                    }.id(model.preferenceSection)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity)
+                        .preferenceProbe("viewport",model:model)
+                    if !model.message.isEmpty{
+                        Text(model.message).font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(4).padding(10).frame(maxWidth:.infinity,alignment:.leading)
+                    }
+                }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
+            }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                .preferenceProbe("root",model:model)
+        }.coordinateSpace(name:"atlas.preferences")
+            .background(Color(nsColor:.windowBackgroundColor))
+            .onAppear{loadSection()}
+            .onChange(of:model.preferenceSection){_,_ in model.message="";loadSection()}
     }
     private func heading(_ title:String)->some View {
         Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.leading,10).padding(.top,7)
@@ -92,10 +137,10 @@ struct PreferencesSurface:View {
     private func loadSection(){
         if model.preferenceSection == .general{model.refreshLoginItem();model.refreshPermissions()}
         if model.preferenceSection == .layouts{model.loadWindows()}
-        if model.preferenceSection == .apps{model.loadApps()}
+        if model.preferenceSection == .apps || model.preferenceSection == .filters{model.loadApps()}
     }
     @ViewBuilder private var generalSection:some View{
-        Section(L("Permissions","Разрешения")){
+        PreferenceCard(L("Permissions","Разрешения")){
             permissionRow(model.windowAccessTitle,detail:model.windowAccessDetail,kind:.accessibility,granted:model.trusted,request:model.requestAX,settings:model.openAXSettings)
             permissionRow(L("Window management","Управление окнами"),detail:L("Uses the same access; only authorized apps can be controlled.","Использует тот же доступ; управление только разрешёнными приложениями."),kind:.accessibility,granted:model.trusted,request:model.requestAX,settings:model.openAXSettings)
             permissionRow(L("Screen recording (optional)","Запись экрана (необязательно)"),detail:model.screenAccessDetail,kind:.screenCapture,granted:model.screenGranted,request:model.requestScreen,settings:model.openScreenSettings)
@@ -105,18 +150,18 @@ struct PreferencesSurface:View {
             }
             Button(L("Refresh permissions","Проверить разрешения")){model.checkPermissions()}
         }
-        Section(L("Launch","Запуск")){
+        PreferenceCard(L("Launch","Запуск")){
             Toggle(L("Launch at login","Запускать при входе в систему"),isOn:Binding(get:{model.loginEnabled},set:{model.setLoginItem($0)}))
             if model.loginNeedsApproval{
                 Text(L("Approve AtlasPane in Login Items.","Подтверди запуск AtlasPane в объектах входа.")).foregroundStyle(.secondary)
                 Button(L("Open Login Items","Открыть объекты входа")){model.openLoginItemSettings()}
             }
         }
-        Section(L("Keyboard","Клавиатура")){
+        PreferenceCard(L("Keyboard","Клавиатура")){
             Toggle(L("Global shortcuts","Глобальные сочетания"),isOn:$model.keysEnabled)
             if model.shortcutConflicts>0{Text(L("Unavailable registrations: ","Недоступные сочетания: ")+"\(model.shortcutConflicts)").foregroundStyle(.orange)}
         }
-        Section(L("About","О программе")){
+        PreferenceCard(L("About","О программе")){
             Text(L("One app. Three independent interfaces. All processing stays on your Mac.","Одно приложение. Три независимых интерфейса. Все данные обрабатываются на твоём Mac."))
                 .foregroundStyle(.secondary)
         }
@@ -125,32 +170,34 @@ struct PreferencesSurface:View {
         let allGranted=kind == .accessibility ? model.windowAccessScope == .allApplications:granted
         let partial=kind == .accessibility && model.windowAccessScope == .selectedApplications
         let status=kind == .accessibility ? model.windowAccessStatus:(granted ? L("Granted","Разрешено"):L("Not confirmed","Не подтверждено"))
-        return VStack(alignment:.leading,spacing:4){
+        return VStack(alignment:.leading,spacing:6){
             HStack(alignment:.top,spacing:10){
                 Image(systemName:allGranted ? "checkmark.circle.fill":(partial ? "exclamationmark.circle":"lock.shield"))
                     .foregroundStyle(allGranted ? Color.green:(partial ? Color.orange:Color.secondary))
                     .frame(width:18).accessibilityHidden(true)
-                VStack(alignment:.leading,spacing:3){
-                    Text(title)
+                VStack(alignment:.leading,spacing:4){
+                    Text(title).fixedSize(horizontal:false,vertical:true)
+                    Text(status).font(.caption).foregroundStyle(allGranted ? Color.green:(partial ? Color.orange:Color.secondary))
                     Text(detail).font(.caption).foregroundStyle(.secondary)
-                }.fixedSize(horizontal:false,vertical:true)
-                Spacer(minLength:6)
-                Text(status)
-                    .font(.caption).foregroundStyle(allGranted ? Color.green:(partial ? Color.orange:Color.secondary))
+                        .fixedSize(horizontal:false,vertical:true)
+                }.frame(maxWidth:.infinity,alignment:.leading)
             }
-            HStack{
-                Spacer(minLength:0)
-                if model.canRequest(kind){
-                    Button(L("Request","Запросить"),action:request)
-                        .accessibilityLabel(L("Request: ","Запросить: ")+title)
+            ViewThatFits(in:.horizontal){
+                HStack{
+                    if model.canRequest(kind){Button(L("Request","Запросить"),action:request).accessibilityLabel(L("Request: ","Запросить: ")+title)}
+                    Button(kind == .accessibility && model.usesGranularAX ? L("Choose apps in Settings","Выбрать приложения в настройках"):L("Settings","Настройки"),action:settings)
+                        .accessibilityLabel(L("Open settings: ","Открыть настройки: ")+title)
+                }.fixedSize(horizontal:true,vertical:false)
+                VStack(alignment:.leading,spacing:6){
+                    if model.canRequest(kind){Button(L("Request","Запросить"),action:request).accessibilityLabel(L("Request: ","Запросить: ")+title)}
+                    Button(kind == .accessibility && model.usesGranularAX ? L("Choose apps in Settings","Выбрать приложения в настройках"):L("Settings","Настройки"),action:settings)
+                        .accessibilityLabel(L("Open settings: ","Открыть настройки: ")+title)
                 }
-                Button(kind == .accessibility && model.usesGranularAX ? L("Choose apps in Settings","Выбрать приложения в настройках"):L("Settings","Настройки"),action:settings)
-                    .accessibilityLabel(L("Open settings: ","Открыть настройки: ")+title)
-            }
+            }.frame(maxWidth:.infinity,alignment:.trailing)
         }
     }
     @ViewBuilder private var switcherSection:some View{
-        Section(L("Appearance","Оформление")){
+        PreferenceCard(L("Appearance","Оформление")){
             Picker(L("Style","Стиль"),selection:$model.switcherStyle){
                 ForEach(SwitcherStyle.allCases,id:\.self){style in Text(style.label).tag(style)}
             }.pickerStyle(.segmented)
@@ -168,7 +215,7 @@ struct PreferencesSurface:View {
                 Text(model.screenAccessDetail).font(.caption).foregroundStyle(.secondary)
             }
         }
-        Section(L("Controls","Управление")){
+        PreferenceCard(L("Controls","Управление")){
             Picker(L("Switcher shortcut","Сочетание переключателя"),selection:$model.switcherShortcut){
                 ForEach(SwitcherShortcut.allCases,id:\.self){mode in Text(mode.label).tag(mode)}
             }
@@ -185,7 +232,7 @@ struct PreferencesSurface:View {
         }
     }
     @ViewBuilder private var filtersSection:some View{
-        Section(L("Filter windows","Фильтрация окон")){
+        PreferenceCard(L("Filter windows","Фильтрация окон")){
             Toggle(L("List minimized windows","Показывать свёрнутые окна"),isOn:$model.showMinimized).onChange(of:model.showMinimized){_,_ in model.saveSettings()}
             Toggle(L("List hidden windows","Показывать скрытые окна"),isOn:$model.showHiddenWindows)
             Toggle(L("List full-screen windows","Показывать полноэкранные окна"),isOn:$model.showFullscreenWindows)
@@ -194,13 +241,51 @@ struct PreferencesSurface:View {
                 Text(L("By application","По приложениям")).tag(SwitcherOrder.application)
             }
         }
-        Section(L("Excluded applications","Исключённые приложения")){
-            TextField(L("App names or bundle identifiers, separated by commas","Названия или bundle ID через запятую"),text:$model.excluded).onChange(of:model.excluded){_,_ in model.saveSettings()}
-            Text(L("Matching is by exact application name or bundle identifier.","Сопоставление по точному названию приложения или bundle ID.")).font(.caption).foregroundStyle(.secondary)
+        PreferenceCard(L("Excluded applications","Исключённые приложения")){
+            Text(L("These applications are hidden only in the window switcher. Add an installed app to exclude it, or remove it to show its windows again.","Эти приложения скрыты только в переключателе окон. Добавьте установленное приложение в исключения или удалите его из списка, чтобы снова видеть окна."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            if model.windowExclusions.isEmpty {
+                Text(L("No excluded applications","Нет исключённых приложений"))
+                    .foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
+            }else{
+                VStack(alignment:.leading,spacing:8){
+                    ForEach(model.windowExclusions){rule in
+                        exclusionRow(rule)
+                    }
+                }.frame(maxWidth:.infinity,alignment:.leading)
+                    .preferenceProbe("exclusions.list",model:model)
+            }
+            Button(action:model.chooseWindowExclusions){
+                Label(L("Add application…","Добавить приложение…"),systemImage:"plus.circle")
+            }.accessibilityIdentifier("preferences.exclusions.add")
+                .preferenceProbe("exclusions.add",model:model)
         }
     }
+    private func exclusionRow(_ rule:WindowExclusion)->some View{
+        let app=rule.resolve(in:model.apps)
+        let name=app?.name ?? rule.token
+        return HStack(alignment:.center,spacing:10){
+            Image(nsImage:model.icons.icon(path:model.fixture ? nil:app?.path,
+                bundleID:app?.bundleID,fixtureSymbol:model.icons.fixtureSymbol(bundleID:app?.bundleID ?? ""),pixelSize:64))
+                .resizable().scaledToFit().frame(width:28,height:28).accessibilityHidden(true)
+            VStack(alignment:.leading,spacing:3){
+                Text(name).fixedSize(horizontal:false,vertical:true)
+                if app==nil{
+                    Text(L("Earlier exclusion · app not found","Прежнее исключение · приложение не найдено"))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading)
+            Button{model.removeWindowExclusion(rule)}label:{
+                Image(systemName:"minus.circle.fill").imageScale(.medium)
+            }.buttonStyle(.borderless)
+                .accessibilityLabel(L("Remove exclusion: ","Удалить исключение: ")+name)
+                .accessibilityIdentifier("preferences.exclusions.remove."+rule.id)
+                .preferenceProbe("exclusions.remove."+rule.id,model:model)
+        }.frame(maxWidth:.infinity,alignment:.leading)
+            .preferenceProbe("exclusions.row."+rule.id,model:model)
+    }
     @ViewBuilder private var layoutSection:some View{
-        Section(L("Target window","Целевое окно")){
+        PreferenceCard(L("Target window","Целевое окно")){
             HStack{
                 Picker(L("Window","Окно"),selection:$model.selected){
                     Text(L("Focused window","Активное окно")).tag(UUID?.none)
@@ -214,7 +299,7 @@ struct PreferencesSurface:View {
                 if model.canRequest(.accessibility){Button(L("Request Accessibility","Запросить управление окнами")){model.requestAX()}}
                 Button(model.usesGranularAX ? L("Choose apps in Settings","Выбрать приложения в настройках"):L("Open Accessibility settings","Открыть настройки управления окнами")){model.openAXSettings()}
             }
-            LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:8),count:4),spacing:8){
+            LazyVGrid(columns:[GridItem(.adaptive(minimum:88,maximum:190),spacing:8)],spacing:8){
                 ForEach(Placement.grid){p in
                     Button{model.move(p)}label:{
                         VStack(spacing:4){
@@ -229,15 +314,15 @@ struct PreferencesSurface:View {
             Text(L("— means no shortcut is assigned. Configured shortcuts work when global shortcuts are enabled and available.",
                    "— означает, что сочетание не назначено. Указанные сочетания работают при включённых глобальных сочетаниях и успешной регистрации."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            HStack{
+            LazyVGrid(columns:[GridItem(.adaptive(minimum:118,maximum:280),spacing:8)],spacing:8){
                 ForEach([Placement.previousDisplay,.nextDisplay,.restore]){p in
-                    Button{model.move(p)}label:{VStack(spacing:2){Text(p.text);Text(p.shortcutHint).font(.caption2.monospaced()).foregroundStyle(.secondary)}}
+                    Button{model.move(p)}label:{VStack(spacing:2){Text(p.text).multilineTextAlignment(.center);Text(p.shortcutHint).font(.caption2.monospaced()).foregroundStyle(.secondary)}}
                         .disabled(!model.trusted)
                 }
             }
         }
-        Section(L("Resize around the center","Размер относительно центра")){
-            HStack{
+        PreferenceCard(L("Resize around the center","Размер относительно центра")){
+            LazyVGrid(columns:[GridItem(.adaptive(minimum:144,maximum:280),spacing:8)],spacing:8){
                 ForEach([Placement.shrink,.enlarge]){p in
                     Button{model.move(p)}label:{
                         HStack{
@@ -245,23 +330,23 @@ struct PreferencesSurface:View {
                             VStack(alignment:.leading,spacing:2){Text(p.text);Text(p.shortcutHint).font(.caption2.monospaced()).foregroundStyle(.secondary)}
                         }
                     }.disabled(!model.trusted)
-                    Spacer(minLength:0)
                 }
             }
             Text(L("Keeps the window center and aspect ratio, within the usable display and app size limits.",
                    "Центр и пропорции окна сохраняются в пределах рабочей области экрана и ограничений приложения."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
-        Section(L("Custom size & position","Свой размер и позиция")){
-            HStack{
+        PreferenceCard(L("Custom size & position","Свой размер и позиция")){
+            LazyVGrid(columns:[GridItem(.adaptive(minimum:72,maximum:150),spacing:10)],spacing:8){
                 field("X",value:$model.customX);field("Y",value:$model.customY)
                 field("W",value:$model.customW);field("H",value:$model.customH)
-                Button(L("Apply","Применить")){model.moveCustom()}.disabled(!FractionFrame(x:model.customX,y:model.customY,width:model.customW,height:model.customH).valid || !model.trusted)
             }
+            Button(L("Apply","Применить")){model.moveCustom()}.disabled(!FractionFrame(x:model.customX,y:model.customY,width:model.customW,height:model.customH).valid || !model.trusted)
             Text(L("Fractions of the usable display; Y begins at top.","Доли рабочей области экрана, Y отсчитывается сверху.")).foregroundStyle(.secondary).font(.caption)
         }
-        Section(L("Saved layouts","Сохранённые раскладки")){
-            HStack{TextField(L("Layout name","Имя раскладки"),text:$layoutName);Button(L("Save current","Сохранить текущую")){model.saveLayout(layoutName);layoutName=""}.disabled(layoutName.trimmingCharacters(in:.whitespaces).isEmpty || !model.trusted)}
+        PreferenceCard(L("Saved layouts","Сохранённые раскладки")){
+            TextField(L("Layout name","Имя раскладки"),text:$layoutName)
+            Button(L("Save current","Сохранить текущую")){model.saveLayout(layoutName);layoutName=""}.disabled(layoutName.trimmingCharacters(in:.whitespaces).isEmpty || !model.trusted)
             ForEach(model.layouts){layout in
                 HStack{Text(layout.name);Text("\(layout.slots.count)").foregroundStyle(.secondary);Spacer()
                     Button(L("Apply","Применить")){model.apply(layout)}.disabled(!model.trusted)
@@ -272,18 +357,21 @@ struct PreferencesSurface:View {
         }
     }
     private func field(_ label:String,value:Binding<Double>)->some View{
-        HStack{Text(label).font(.caption.bold());TextField(label,value:value,format:.number.precision(.fractionLength(2))).frame(width:48)}
+        HStack{Text(label).font(.caption.bold());TextField(label,value:value,format:.number.precision(.fractionLength(2))).frame(minWidth:48,maxWidth:.infinity)}
     }
     @ViewBuilder private var snapSection:some View{
-        Section(L("Snap areas","Области привязки")){
+        PreferenceCard(L("Snap areas","Области привязки")){
             Toggle(L("Snap windows by dragging title bars","Привязка окон за заголовок"),isOn:$model.dragEnabled)
             if model.usesGranularAX && model.windowAccessScope != .allApplications{
                 Text(L("AtlasPane does not monitor global drags while access is limited; window layouts still work for authorized apps.","При ограниченном доступе AtlasPane не отслеживает глобальное перетаскивание; раскладки работают для разрешённых приложений."))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            HStack{Text(L("Gap between windows","Отступы между окнами"));Slider(value:$model.gap,in:0...40,step:1);Text("\(Int(model.gap)) pt").monospacedDigit()}
+            VStack(alignment:.leading,spacing:6){
+                Text(L("Gap between windows","Отступы между окнами"))
+                HStack{Slider(value:$model.gap,in:0...40,step:1);Text("\(Int(model.gap)) pt").monospacedDigit()}
+            }
         }
-        Section(L("Quick commands","Быстрые команды")){
+        PreferenceCard(L("Quick commands","Быстрые команды")){
             Toggle(L("Global shortcuts","Глобальные сочетания"),isOn:$model.keysEnabled)
             if !model.keysEnabled {
                 Text(L("Keyboard commands are disabled; the placement buttons and menu still work.",
@@ -306,7 +394,7 @@ struct PreferencesSurface:View {
         HStack{Text(label);Spacer();Text(keys).font(.system(.body,design:.monospaced)).foregroundStyle(.secondary)}
     }
     @ViewBuilder private var launcherSection:some View {
-        Section(L("Display","Режим отображения")){
+        PreferenceCard(L("Display","Режим отображения")){
             Toggle(L("Full screen","Полноэкранный режим"),isOn:$model.launcherFullscreen)
             Picker(L("Screen area","Область экрана"),selection:$model.launcherDisplayArea){
                 Text(L("Keep Dock area clear","Оставлять место для Dock")).tag(LauncherDisplayArea.workArea)
@@ -329,17 +417,20 @@ struct PreferencesSurface:View {
             Toggle(L("Paged instead of scrolling","Постраничный просмотр вместо прокрутки"),isOn:$model.launcherPaged)
             Stepper(L("Columns","Столбцы")+": \(model.columns)",value:$model.columns,in:4...10)
             Stepper(L("Rows","Строки")+": \(model.launcherRows)",value:$model.launcherRows,in:3...8)
-            HStack{Text(L("Grid width","Ширина сетки"));Slider(value:$model.launcherGridWidth,in:55...100,step:5);Text("\(Int(model.launcherGridWidth))%").monospacedDigit()}
+            VStack(alignment:.leading,spacing:6){
+                Text(L("Grid width","Ширина сетки"))
+                HStack{Slider(value:$model.launcherGridWidth,in:55...100,step:5);Text("\(Int(model.launcherGridWidth))%").monospacedDigit()}
+            }
             Toggle(L("Hide app names","Скрыть названия"),isOn:$model.launcherHideNames)
         }
-        Section(L("Background","Фон")){
+        PreferenceCard(L("Background","Фон")){
             Picker(L("Type","Тип"),selection:$model.launcherBackdrop){ForEach(LauncherBackdrop.allCases,id:\.self){v in Text(v.label).tag(v)}}.pickerStyle(.segmented)
             if model.launcherBackdrop == .wallpaper{Slider(value:$model.launcherBlur,in:0...24){Text(L("Wallpaper blur","Размытие обоев"))}}
             Text(L("Falls back to system material if the wallpaper is unavailable.","Если обои недоступны, используется системный материал.")).font(.caption).foregroundStyle(.secondary)
         }
     }
     @ViewBuilder private var appSection:some View{
-        Section(L("Application sources","Источники приложений")){
+        PreferenceCard(L("Application sources","Источники приложений")){
             Label(L("Applications (system and user)","Программы (системные и пользовательские)"),systemImage:"folder.fill")
             ForEach(model.launcherSources,id:\.self){path in
                 HStack{Label(path,systemImage:"folder").lineLimit(1);Spacer();Button{model.removeLauncherSource(path)}label:{Image(systemName:"minus.circle")}.buttonStyle(.borderless)}
@@ -347,7 +438,7 @@ struct PreferencesSurface:View {
             Button{model.addLauncherSource()}label:{Label(L("Add folder…","Добавить папку…"),systemImage:"plus")}
                 .disabled(model.launcherSources.count>=16)
         }
-        Section(L("Hidden apps","Скрытые приложения")){
+        PreferenceCard(L("Hidden apps","Скрытые приложения")){
             Toggle(L("Include hidden apps in search","Показывать скрытые приложения в поиске"),isOn:$model.launcherSearchHidden)
             ForEach(model.apps.filter{model.organizer.hidden.contains($0.id)}){app in
                 HStack{
@@ -359,19 +450,30 @@ struct PreferencesSurface:View {
         }
     }
     @ViewBuilder private var behaviorSection:some View{
-        Section(L("Launch and behavior","Запуск и поведение")){
-            shortcut(L("Open launcher","Открыть меню приложений"),"⌃⌥Space")
-            Toggle(L("Register F4 as a launcher shortcut","Использовать F4 для запуска меню"),isOn:$model.launcherF4)
+        PreferenceCard(L("Launch and behavior","Запуск и поведение")){
+            Button{model.navigate?(.launcher)}label:{Label(L("Open application launcher","Открыть меню приложений"),systemImage:"square.grid.3x3")}
+                .accessibilityIdentifier("preferences.launcher.open")
+            shortcut(L("Global launcher shortcut","Глобальное сочетание меню"),"⌃⌥Space")
+            if !model.keysEnabled || !model.launcherShortcutReady{
+                Text(L("The launcher is always available from the AtlasPane menu bar icon, even when global shortcuts are disabled or conflict.","Меню приложений всегда доступно через значок AtlasPane в строке меню, даже если сочетания выключены или заняты."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }
+            Toggle(L("Use standard F4 (Fn+F4)","Использовать обычную F4 (Fn+F4)"),isOn:$model.launcherF4)
+            Label(L("The key with the Spotlight symbol is a macOS system action, not standard F4. AtlasPane leaves Spotlight unchanged.","Клавиша со значком Spotlight вызывает системный поиск, а не событие обычной F4. AtlasPane не меняет работу Spotlight."),systemImage:"info.circle")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             if model.launcherF4 {
                 if !model.keysEnabled {
                     Label(L("Global shortcuts are disabled.","Глобальные сочетания выключены."),systemImage:"exclamationmark.circle").foregroundStyle(.orange).font(.caption)
                 }else if model.launcherF4Ready{
-                    Label(model.launcherF4UsesTap ? L("Standard F4 interception is active.","Перехват обычной клавиши F4 активен."):L("Standard F4 is registered.","Обычная клавиша F4 зарегистрирована."),systemImage:"checkmark.circle.fill").foregroundStyle(.green).font(.caption)
+                    Label(L("Standard F4 is registered. On Apple keyboards with system functions, hold Fn (Globe) and press F4.","Обычная F4 зарегистрирована. На клавиатуре Apple с системными функциями удерживайте Fn (глобус) и нажмите F4."),systemImage:"checkmark.circle.fill")
+                        .foregroundStyle(.green).font(.caption).fixedSize(horizontal:false,vertical:true)
                 }else{
-                    Label(L("F4 is unavailable; use ⌃⌥Space or check General → Permissions.","F4 недоступна: используйте ⌃⌥Пробел или проверьте «Основные → Разрешения»."),systemImage:"exclamationmark.circle").foregroundStyle(.orange).font(.caption)
+                    Label(L("Standard F4 is unavailable. Use the launcher button above or the menu bar icon.","Обычная F4 недоступна. Используйте кнопку выше или значок в строке меню."),systemImage:"exclamationmark.circle")
+                        .foregroundStyle(.orange).font(.caption).fixedSize(horizontal:false,vertical:true)
                 }
-                Text(L("On a keyboard with media functions, press Fn+F4 (or use standard function-key mode). The Spotlight/media action is not a standard F4 event.","На клавиатуре с системными функциями нажимайте Fn+F4 (или используйте режим стандартных функциональных клавиш). Действие Spotlight не является обычной клавишей F4.")).font(.caption).foregroundStyle(.secondary)
             }
+            Text(L("To use F4 without Fn, macOS offers standard function keys in Keyboard → Keyboard Shortcuts → Function Keys. AtlasPane never changes this setting.","Чтобы пользоваться F4 без Fn, в macOS предусмотрен режим стандартных функциональных клавиш: «Клавиатура → Сочетания клавиш → Функциональные клавиши». AtlasPane не меняет эту настройку."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             Toggle(L("Open on screen with cursor","Показывать на экране с курсором"),isOn:$model.launcherOnCursorScreen)
             Picker(L("Return to first page","Вернуться на главную страницу"),selection:$model.launcherResumePolicy){
                 Text(L("Always","Всегда")).tag(LauncherResumePolicy.alwaysFirst)
@@ -380,7 +482,7 @@ struct PreferencesSurface:View {
             }
             Toggle(L("Close when blank area is clicked","Закрывать при нажатии на пустую область"),isOn:$model.launcherDismissBlank)
         }
-        Section(L("Layout data","Данные макета")){
+        PreferenceCard(L("Layout data","Данные макета")){
             HStack{Button(L("Import…","Импорт…")){model.importOrganizer()};Button(L("Export…","Экспорт…")){model.exportOrganizer()}}
             Button(L("Restore previous layout","Восстановить предыдущий макет")){model.restoreOrganizerBackup()}
             Text(L("AtlasPane JSON only. Import backs up the previous layout.","Только JSON AtlasPane. При импорте сохраняется предыдущий макет.")).font(.caption).foregroundStyle(.secondary)

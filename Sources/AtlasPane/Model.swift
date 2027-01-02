@@ -3,6 +3,7 @@ import CoreImage
 import CoreGraphics
 import ImageIO
 import ServiceManagement
+import UniformTypeIdentifiers
 import SwiftUI
 import AtlasPaneCore
 
@@ -50,6 +51,7 @@ extension Placement {
     @Published var windows:[WindowEntry]=[]
     @Published var selected:UUID?
     @Published var thumbnails:[UUID:NSImage]=[:]
+    @Published private(set) var staleThumbnailIDs:Set<UUID>=[]
     @Published private(set) var thumbnailOutcome:ThumbnailOutcome?
     private var launcherProjection=LauncherProjectionCache()
     private var freeGridCache:(padding:Int,showHidden:Bool,cells:[LauncherGridCell])?
@@ -84,7 +86,15 @@ extension Placement {
     @Published var switcherOrder:SwitcherOrder = .recent{didSet{saveSettings()}}
     @Published private(set) var loginEnabled=false
     @Published private(set) var loginNeedsApproval=false
-    @Published var excluded=""
+    @Published private(set) var windowExclusions:[WindowExclusion]=[]
+    // Legacy-key compatibility and synthetic migration fixture only. UI
+    // always uses structured exclusions, including names with commas.
+    var excluded:String {
+        get{windowExclusions.map(\.token).joined(separator:",")}
+        set{windowExclusions=WindowExclusion.legacy(newValue);saveWindowExclusions()}
+    }
+    // Only the disposable synthetic settings renderer records these frames.
+    var qaPreferenceRects:[String:CGRect]=[:]
     @Published var captureEnabled=true{didSet{saveSettings();syncCapture()}}
     @Published var dragEnabled=false{didSet{saveSettings();if !fixture{drag.configure(enabled:dragEnabled)}}}
     @Published var keysEnabled=true{didSet{saveSettings();if !refreshPermissions(){settingsChanged?()}}}
@@ -154,6 +164,7 @@ extension Placement {
     @Published var launcherF4=false{didSet{saveSettings();if !refreshPermissions(){settingsChanged?()}}}
     // Runtime registration state only: never persist these as a grant.
     @Published var launcherF4Ready=false
+    @Published var launcherShortcutReady=false
     @Published var launcherF4UsesTap=false
     @Published var launcherSources:[String]=[]{didSet{persist(launcherSources,key:"launcherSources")}}
     @Published var launcherDismissBlank=true{didSet{saveSettings()}}
@@ -235,7 +246,11 @@ extension Placement {
         holdToSwitch=store.object(forKey:"holdToSwitch") as? Bool ?? true
         gap=min(max(store.object(forKey:"gap") as? Double ?? 8,0),40)
         columns=min(max(store.object(forKey:"columns") as? Int ?? 7,4),10)
-        excluded=store.string(forKey:"excluded") ?? ""
+        if let data=store.data(forKey:"windowExclusions"),let saved=try? JSONDecoder().decode([WindowExclusion].self,from:data){
+            windowExclusions=WindowExclusion.normalize(saved)
+        }else{
+            windowExclusions=WindowExclusion.legacy(store.string(forKey:"excluded") ?? "")
+        }
         switcherStyle=SwitcherStyle(rawValue:store.string(forKey:"switcherStyle") ?? "") ?? .thumbnails
         switcherThumbnailPercent=SwitcherThumbnailSize.load(from:store)
         launcherFullscreen=store.object(forKey:"launcherFullscreen") as? Bool ?? true
@@ -288,7 +303,10 @@ extension Placement {
         store.set(launcherBackdrop.rawValue,forKey:"launcherBackdrop");store.set(launcherBlur,forKey:"launcherBlur")
         store.set(launcherGridWidth,forKey:"launcherGridWidth");store.set(launcherOnCursorScreen,forKey:"launcherOnCursorScreen");store.set(launcherF4,forKey:"launcherF4")
         store.set(launcherSearchHidden,forKey:"launcherSearchHidden");store.set(launcherDismissBlank,forKey:"launcherDismissBlank")
-        store.set(excluded,forKey:"excluded");store.set(compact,forKey:"compact");store.set(showMinimized,forKey:"showMinimized")
+        // Migrate once. Do not JSON-encode the list on every unrelated
+        // slider or preference edit; add/remove saves it independently.
+        if store.data(forKey:"windowExclusions")==nil{saveWindowExclusions()}
+        store.set(compact,forKey:"compact");store.set(showMinimized,forKey:"showMinimized")
         store.set(showHiddenWindows,forKey:"showHiddenWindows");store.set(showFullscreenWindows,forKey:"showFullscreenWindows");store.set(switcherOrder.rawValue,forKey:"switcherOrder")
     }
     // Read the live process preflights, never persisted permission flags.
@@ -324,7 +342,7 @@ extension Placement {
         if screenChanged {
             screenGranted=screen
             if !fixture {
-                if !screen{capture.stop();thumbnails.removeAll()}
+                if !screen{capture.stop();capture.clearCached();clearPreviewDisplay()}
                 else if visible,page == .windows{syncCapture()}
             }
         }
@@ -339,8 +357,8 @@ extension Placement {
     }
     private func invalidateWindowAccessCatalog(){
         generation+=1
-        capture.stop()
-        if !thumbnails.isEmpty{thumbnails.removeAll()}
+        capture.stop();capture.clearCached()
+        clearPreviewDisplay()
         if !windows.isEmpty{windows.removeAll()}
         if selected != nil{selected=nil}
     }
@@ -560,12 +578,43 @@ extension Placement {
         refreshLoginItem()
     }
     func openLoginItemSettings(){if !fixture{SMAppService.openSystemSettingsLoginItems()}}
+    private func saveWindowExclusions(){
+        guard !fixture else{return}
+        persist(windowExclusions,key:"windowExclusions")
+        store.set(excluded,forKey:"excluded")
+    }
+    func addWindowExclusion(_ app:AppEntry){
+        let updated=WindowExclusion.adding(app,to:windowExclusions)
+        if updated != windowExclusions{windowExclusions=updated;saveWindowExclusions()}
+    }
+    func removeWindowExclusion(_ rule:WindowExclusion){
+        let updated=WindowExclusion.removing(rule,from:windowExclusions)
+        if updated != windowExclusions{windowExclusions=updated;saveWindowExclusions()}
+    }
+    func chooseWindowExclusions(){
+        guard !fixture else{return}
+        let picker=NSOpenPanel()
+        picker.canChooseFiles=true;picker.canChooseDirectories=false
+        picker.allowsMultipleSelection=true;picker.treatsFilePackagesAsDirectories=false
+        picker.allowedContentTypes=[.applicationBundle]
+        picker.directoryURL=URL(fileURLWithPath:"/Applications",isDirectory:true)
+        picker.prompt=L("Add","Добавить")
+        picker.message=L("Choose installed applications to hide from the window switcher.","Выберите установленные приложения, которые нужно скрыть из переключателя окон.")
+        guard picker.runModal() == .OK else{return}
+        // Resolve only the app bundles explicitly chosen in the native panel.
+        var updated=windowExclusions
+        for url in picker.urls {
+            if let app=AppCatalog.entry(at:url){updated=WindowExclusion.adding(app,to:updated)}
+        }
+        if updated != windowExclusions{windowExclusions=updated;saveWindowExclusions()}
+        loadApps()
+    }
     var filtered:[WindowEntry] {
-        let deny=excluded.split(separator:",").map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{!$0.isEmpty}
+        let deny=windowExclusions
         let visibility=SwitcherVisibility(minimized:showMinimized,hidden:showHiddenWindows,fullscreen:showFullscreenWindows)
         let result=windows.filter{w in
             visibility.includes(minimized:w.minimized,hidden:w.hidden,fullscreen:w.fullscreen) &&
-            !deny.contains(where:{w.bundleID.caseInsensitiveCompare($0) == .orderedSame || w.appName.caseInsensitiveCompare($0) == .orderedSame}) &&
+            !deny.contains(where:{$0.matches(bundleID:w.bundleID,name:w.appName)}) &&
             Search.matches(query,fields:[w.title,w.appName,w.bundleID])
         }
         guard switcherOrder == .application else{return result}
@@ -686,7 +735,7 @@ extension Placement {
             launcherResumePolicy.resets(lastClosed:launcherLastClosed,now:Date()) {
             selectedFolder=nil;resetLauncherPosition()
         }
-        if p != .windows && page == .windows {capture.stop();thumbnails.removeAll()}
+        if p != .windows && page == .windows {capture.stop();clearPreviewDisplay()}
         visible=true
         icons.setLauncherIconWork(p == .launcher)
         generation+=1
@@ -718,8 +767,8 @@ extension Placement {
         if fixture{return}
         switch page{
         case .windows,.layout:loadWindows()
-        case .launcher:capture.stop();thumbnails.removeAll();loadApps()
-        case .settings:capture.stop();thumbnails.removeAll()
+        case .launcher:capture.stop();clearPreviewDisplay();loadApps()
+        case .settings:capture.stop();clearPreviewDisplay()
         }
     }
     func closePanel(){
@@ -735,11 +784,11 @@ extension Placement {
         query="";pendingSteps=0
     }
     private func releaseTransientPanelContent(){
-        thumbnails.removeAll();windows.removeAll();selected=nil;icons.clear()
+        clearPreviewDisplay();windows.removeAll();selected=nil;icons.clear()
     }
     func loadWindows(){
         guard !fixture,visible else{return}
-        refreshPermissions();guard trusted else{windows=[];selected=nil;capture.stop();thumbnails.removeAll();return}
+        refreshPermissions();guard trusted else{windows=[];selected=nil;capture.stop();capture.clearCached();clearPreviewDisplay();return}
         if windowQueryInFlight{return}
         windowQueryInFlight=true;loadingWindows=true
         let token=generation
@@ -850,6 +899,10 @@ extension Placement {
         }
         persist(organizer,key:"organizerBackup");organizer=old;message=L("Previous layout restored.","Предыдущий макет восстановлен.")
     }
+    private func clearPreviewDisplay(){
+        if !thumbnails.isEmpty{thumbnails.removeAll()}
+        if !staleThumbnailIDs.isEmpty{staleThumbnailIDs.removeAll()}
+    }
     func syncCapture(){
         if fixture {
 #if ATLAS_SWITCH_QA
@@ -859,18 +912,36 @@ extension Placement {
 #endif
         }
         capture.stop()
-        if !thumbnails.isEmpty{thumbnails.removeAll()}
+        clearPreviewDisplay()
         if thumbnailOutcome != nil{thumbnailOutcome=nil}
+        if !captureEnabled || !screenGranted || switcherStyle != .thumbnails{capture.clearCached()}
         guard visible,page == .windows,switcherStyle == .thumbnails,captureEnabled,screenGranted else{return}
         var entries=filtered
+        // Prioritize the selected exact window without additional capture
+        // requests or increasing the bounded resident image count.
+        if let selected,let index=entries.firstIndex(where:{$0.id==selected}),index>0{
+            let first=entries.remove(at:index);entries.insert(first,at:0)
+        }
 #if ATLAS_SWITCH_QA
         if fixture,let pid=qaCaptureTargetPID{
             entries=entries.filter{$0.app?.processIdentifier==pid && $0.bundleID=="com.zel0th.AtlasPane.QAFocusTarget"}
         }
 #endif
         let token=generation
-        capture.start(entries,deliver:{[weak self] id,image in
+        capture.start(entries,deliver:{[weak self] id,image,expiresAt in
             guard let self,self.visible,self.generation==token,self.page == .windows else{return}
+            if let expiresAt{
+                let remaining=expiresAt-ProcessInfo.processInfo.systemUptime
+                guard remaining>0 else{return}
+                self.staleThumbnailIDs.insert(id)
+                // The displayed stale image also disappears at its original
+                // deadline, even when the panel stays open. Do not retain it
+                // or clear an image belonging to a later generation.
+                DispatchQueue.main.asyncAfter(deadline:.now()+remaining){[weak self,weak image] in
+                    guard let self,let image,self.generation==token,self.thumbnails[id]===image else{return}
+                    self.thumbnails.removeValue(forKey:id);self.staleThumbnailIDs.remove(id)
+                }
+            }
             self.thumbnails[id]=image
         },finish:{[weak self] outcome in
             guard let self,self.visible,self.generation==token,self.page == .windows else{return}
@@ -963,7 +1034,20 @@ extension Placement {
     }
     func favorite(_ app:AppEntry){if organizer.favorites.contains(app.id){organizer.favorites.remove(app.id)}else{organizer.favorites.insert(app.id)}}
     func hideApp(_ app:AppEntry){if organizer.hidden.contains(app.id){organizer.hidden.remove(app.id)}else{organizer.hidden.insert(app.id)}}
-    func assign(_ app:AppEntry,folder:String){let n=folder.trimmingCharacters(in:.whitespacesAndNewlines);if n.isEmpty{organizer.folders.removeValue(forKey:app.id)}else{organizer.folders[app.id]=String(n.prefix(60))}}
+    func assign(_ app:AppEntry,folder:String){
+        let trimmed=folder.trimmingCharacters(in:.whitespacesAndNewlines)
+        let destination=trimmed.isEmpty ? nil:LauncherLayoutEdit.normalizedFolderName(String(trimmed.prefix(60)))
+        guard trimmed.isEmpty || destination != nil else{return}
+        var before=organizer
+        if launcherFreePlacement && before.freeSlots==nil{before.freeSlots=[:]}
+        let mixed=LauncherProjectionCache.project(apps:apps,organizer:organizer,query:"",folder:nil,
+            showHidden:false,searchHidden:false,ordering:.custom,folderPlacement:.mixed)
+        let sparse=before.freeSlots.map{_ in mixed}
+        guard let next=LauncherLayoutEdit.assignMembership(app.id,to:destination,organizer:before,
+                                                           mixedItems:mixed,sparseItems:sparse) else{return}
+        organizer=next
+        if let selectedFolder,!organizer.folders.values.contains(selectedFolder){self.selectedFolder=nil;query="";resetLauncherPosition()}
+    }
     func alias(_ app:AppEntry,name:String){let n=name.trimmingCharacters(in:.whitespacesAndNewlines);if n.isEmpty{organizer.aliases.removeValue(forKey:app.id)}else{organizer.aliases[app.id]=String(n.prefix(80))}}
     private static func examplePreview(index:Int,title:String)->NSImage {
         let size=NSSize(width:320,height:200)

@@ -1,7 +1,7 @@
 name: AtlasPane native presentation QA
 on:
   push:
-    branches: [codex/staged-0.1.5]
+    branches: [codex/staged-0.1.6]
   workflow_dispatch:
 permissions:
   contents: read
@@ -124,8 +124,8 @@ jobs:
         if: ${{ success() && steps.unit.outcome == 'success' && steps.package.outcome == 'success' && steps.synthetic.outcome == 'success' && steps.focus.outcome == 'success' && steps.centered_resize.outcome == 'success' && steps.switcher.outcome == 'success' && steps.launcher.outcome == 'success' && steps.mode_profile.outcome == 'success' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: atlaspane-preview-0.1.5
+          name: atlaspane-preview-0.1.6
           path: |
-            dist/AtlasPane-0.1.5-macOS-arm64.zip
+            dist/AtlasPane-0.1.6-macOS-arm64.zip
             dist/SHA256SUMS
           if-no-files-found: error

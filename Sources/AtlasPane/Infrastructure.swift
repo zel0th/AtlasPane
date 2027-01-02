@@ -260,6 +260,16 @@ final class F4LauncherMonitor {
 }
 
 enum AppCatalog {
+    static func entry(at url:URL)->AppEntry?{
+        guard url.isFileURL,url.pathExtension.lowercased()=="app" else{return nil}
+        let canonical=url.resolvingSymlinksInPath().standardizedFileURL
+        guard let bundle=Bundle(url:canonical) else{return nil}
+        let localized=bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String
+        let name=localized ?? bundle.object(forInfoDictionaryKey:"CFBundleDisplayName") as? String ??
+            bundle.object(forInfoDictionaryKey:"CFBundleName") as? String ?? canonical.deletingPathExtension().lastPathComponent
+        return AppEntry(path:canonical.path,name:name,bundleID:bundle.bundleIdentifier ?? "",
+                        category:bundle.object(forInfoDictionaryKey:"LSApplicationCategoryType") as? String)
+    }
     static func scan(extraRoots:[String]=[])->[AppEntry] {
         let fm=FileManager.default
         let roots=[URL(fileURLWithPath:"/Applications",isDirectory:true),
@@ -271,13 +281,8 @@ enum AppCatalog {
                   let urls=try? fm.contentsOfDirectory(at:root,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey],options:[.skipsHiddenFiles]) else{return}
             for u in urls where result.count<1200 {
                 if u.pathExtension.lowercased()=="app" {
-                    let canonical=u.resolvingSymlinksInPath().standardizedFileURL.path
-                    guard seen.insert(canonical).inserted,let bundle=Bundle(url:u) else{continue}
-                    let localized=bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String
-                    let name=localized ?? bundle.object(forInfoDictionaryKey:"CFBundleDisplayName") as? String ??
-                        bundle.object(forInfoDictionaryKey:"CFBundleName") as? String ?? u.deletingPathExtension().lastPathComponent
-                    let category=bundle.object(forInfoDictionaryKey:"LSApplicationCategoryType") as? String
-                    result.append(AppEntry(path:canonical,name:name,bundleID:bundle.bundleIdentifier ?? "",category:category))
+                    guard let entry=Self.entry(at:u),seen.insert(entry.id).inserted else{continue}
+                    result.append(entry)
                 } else if depth<2,u.pathExtension.isEmpty,
                           let values=try? u.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey]),
                           values.isDirectory==true,values.isSymbolicLink != true {

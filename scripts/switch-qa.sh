@@ -56,5 +56,7 @@ else:
     assert diagnostic.get("inputEntries")==2 and diagnostic.get("eligibleTargets")==2 and diagnostic.get("targets")==2, option
     assert diagnostic.get("missingLaunchDate",0)==0, option
     assert option.get("thumbnailOutcome")=="pass_exact_owned_B_blue_content", option
+    fallback=option.get("thumbnailFallbackEvidence",{})
+    assert all(fallback.get(k) is True for k in ("exactCachedWindow","differentAXRejected","expiredRejected","bounded")),fallback
     print("SCK acceptance passed: exact B blue-window thumbnail")
 PY

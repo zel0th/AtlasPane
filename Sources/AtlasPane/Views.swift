@@ -371,8 +371,19 @@ struct Dashboard:View {
                 GroupBox(L("Switcher filters","Фильтры переключателя")){
                     VStack(alignment:.leading,spacing:8){
                         Toggle(L("List minimized and hidden windows","Показывать свёрнутые и скрытые окна"),isOn:$model.showMinimized).onChange(of:model.showMinimized){_,_ in model.saveSettings()}
-                        TextField(L("Excluded app names or bundle IDs, comma separated","Исключения: названия или bundle ID через запятую"),text:$model.excluded).onSubmit{model.saveSettings()}.onChange(of:model.excluded){_,_ in model.saveSettings()}
-                        Text(L("Only exact app names or bundle identifiers are excluded.","Исключаются только точные названия или bundle ID.")).font(.caption).foregroundStyle(.secondary)
+                        ForEach(model.windowExclusions){rule in
+                            let app=rule.resolve(in:model.apps)
+                            HStack{
+                                Image(nsImage:model.icons.icon(path:model.fixture ? nil:app?.path,fixtureSymbol:"app.fill",pixelSize:64))
+                                    .resizable().scaledToFit().frame(width:24,height:24).accessibilityHidden(true)
+                                Text(app?.name ?? rule.token);Spacer()
+                                Button{model.removeWindowExclusion(rule)}label:{Image(systemName:"minus.circle.fill")}
+                                    .buttonStyle(.borderless).accessibilityLabel(L("Remove exclusion","Удалить исключение"))
+                            }
+                        }
+                        Button(action:model.chooseWindowExclusions){
+                            Label(L("Add application…","Добавить приложение…"),systemImage:"plus.circle")
+                        }
                     }.padding(6)
                 }
             }.padding(22)
