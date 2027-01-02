@@ -1,0 +1,110 @@
+name: Publish verified AtlasPane 0.1.6 preview release
+on:
+  push:
+    branches: [codex/publish-0.1.6]
+    paths: ['.github/workflows/publish-atlaspane-016-verified.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: atlaspane-publish-016
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'zel0th/AtlasPane' && github.ref == 'refs/heads/codex/publish-0.1.6'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: zel0th/AtlasPane
+    steps:
+      - name: Verify native run and assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=949172c6a1753e62976990ea842bc22453288cfb
+          gh api repos/zel0th/AtlasPane/actions/runs/53280122535 > run.json
+          jq -e --arg sha "$sha" '.head_sha == $sha and .head_branch == "codex/staged-0.1.6" and .run_attempt == 1 and .status == "completed" and .conclusion == "success"' run.json >/dev/null
+          gh api repos/zel0th/AtlasPane/actions/runs/53280122535/attempts/1/jobs > jobs.json
+          jq -e 'any(.jobs[]; . as $job | .id == 165000678992 and .name == "native" and .conclusion == "success" and all(["Verify hosted Apple Silicon","Build and deterministic unit tests","Package and verify","Synthetic AppKit/SwiftUI surface renders","Disposable two-window focus identity and centered resize acceptance","Verify centered resize on exact fixture window","Actual native glass compositor diagnostic","Actual global Option-Tab, Command-Tab and exact thumbnail acceptance","Native launcher lifecycle, scroll restoration and synthetic 5K A/B","Measure native modes and closed-panel release cycles","Measure actual idle CPU and physical footprint","Upload verified release archive only after strict acceptance"][]; . as $step | any($job.steps[]; .name == $step and .conclusion == "success")))' jobs.json >/dev/null
+          gh api repos/zel0th/AtlasPane/actions/artifacts/18459356347 > meta.json
+          jq -e --arg sha "$sha" '.id == 18459356347 and .name == "atlaspane-preview-0.1.6" and .workflow_run.id == 53280122535 and .workflow_run.head_sha == $sha and .expired == false and .size_in_bytes == 1322688 and .digest == "sha256:5e3e1ae717d7e830194ff59eed0840c9977afbbbd76ee7f5b8e5a569470d07d3"' meta.json >/dev/null
+          gh api repos/zel0th/AtlasPane/actions/artifacts/18459356347/zip > preview.zip
+          echo '5e3e1ae717d7e830194ff59eed0840c9977afbbbd76ee7f5b8e5a569470d07d3  preview.zip' | sha256sum -c
+          unzip -tq preview.zip
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('preview.zip') as z:
+              assert sorted(z.namelist()) == ['AtlasPane-0.1.6-macOS-arm64.zip','SHA256SUMS'], z.namelist()
+              z.extractall('release')
+          PY
+          gh api 'repos/zel0th/AtlasPane/contents/LICENSE?ref=949172c6a1753e62976990ea842bc22453288cfb' > license.json
+          jq -e '.sha=="4e3370d0a12de05463883964e2dc4f4fe2bfcc02" and .encoding=="base64"' license.json >/dev/null
+          jq -r .content license.json | base64 -d > release/LICENSE
+          test "$(git hash-object release/LICENSE)" = 4e3370d0a12de05463883964e2dc4f4fe2bfcc02
+          cd release
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -c < SHA256SUMS)" = 98
+          grep -Fx 'd739cdb24a03581f1e4778ff2940a104a7b51e90244f2e52af958c683ae3b5c3  AtlasPane-0.1.6-macOS-arm64.zip' SHA256SUMS
+          echo 'df1fb0c4f51a5e26bfed747a91ad97e80532c9b9a8b7d36efcc83f8383df1554  SHA256SUMS' | sha256sum -c
+          test "$(wc -c < AtlasPane-0.1.6-macOS-arm64.zip)" = 1333116
+          sha256sum -c SHA256SUMS
+          unzip -tq AtlasPane-0.1.6-macOS-arm64.zip
+          python3 - <<'PY'
+          import hashlib, plistlib, zipfile
+          with zipfile.ZipFile('AtlasPane-0.1.6-macOS-arm64.zip') as z:
+              root='AtlasPane.app/Contents/'
+              p=plistlib.loads(z.read(root+'Info.plist'))
+              assert p['CFBundleShortVersionString']=='0.1.6'
+              assert str(p['CFBundleVersion'])=='7'
+              assert p['CFBundleIdentifier']=='com.zel0th.AtlasPane'
+              assert root+'MacOS/AtlasPane' in z.namelist()
+              assert root+'_CodeSignature/CodeResources' in z.namelist()
+              assert z.read(root+'MacOS/AtlasPane')[:8].hex()=='cffaedfe0c000001'
+              assert hashlib.sha256(z.read(root+'MacOS/AtlasPane')).hexdigest()=='47a44438aefefaaeb635350d630ca71f86cccc132374a439a4b3196530353db1'
+              assert p['LSMinimumSystemVersion']=='14.0'
+          PY
+      - name: Publish only after remote asset verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.1.6
+          sha=949172c6a1753e62976990ea842bc22453288cfb
+          if gh release view "$tag" >/dev/null 2>&1 || gh api repos/zel0th/AtlasPane/git/ref/tags/"$tag" >/dev/null 2>&1; then
+            echo "Release or tag already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          ## Русский
+          Предварительный выпуск AtlasPane 0.1.6 для Apple Silicon.
+          - Окно настроек теперь изменяет размер за края, адаптирует ширину разделов и сохраняется открытым при смене фокуса. Исключения переключателя выбираются через список приложений с иконками, кнопки добавления и удаления; старые исключения сохраняются.
+          - Упрощено меню строки состояния: основные раскладки, другие раскладки в подменю, меню приложений, настройки и выход. Обычная F4 (Fn+F4 в режиме медиаклавиш) корректно обрабатывает следующие отдельные нажатия. Системная клавиша Spotlight остаётся неизменной.
+          - Улучшены создание, переименование и перенос приложений из папок, сохранение ручного порядка и свободных ячеек; папка из одного оставшегося приложения автоматически распускается.
+          - Переключатель использует точные доступные миниатюры окон; недавний снимок только того же окна может быть показан при сворачивании или скрытии (до четырёх, не дольше восьми секунд, после проверки разрешения и идентичности). При недоступном содержимом используется значок приложения.
+          ## English
+          Native Apple Silicon preview: edge-resizable adaptive preferences, chooser-based app exclusions with migration, simplified menu, independent standard F4 presses, improved folder rename/extraction/dissolution and bounded exact-window last-preview fallback. Physical Spotlight/media-key interception is not claimed. No private APIs, no settings/permission changes on the user's behalf. Ad hoc signing may require approval.
+          ## Verification
+          [Native macOS Apple Silicon run](https://github.com/zel0th/AtlasPane/actions/runs/53280122535), attempt 1: 72/72 unit tests; 64 real adaptive preference geometry cases (eight sections, two sizes, light/dark, RU/EN), exact two standard F4 posts/callbacks/restoration, folder drag/rename/dissolve with light/dark contrast, exact two-window centered shrink/enlarge/restore, global Option-Tab and Command-Tab with exact authorized ScreenCaptureKit thumbnail and cached identity/expiry rejection. 32 synthetic RU/EN screenshots, 16 adaptive screenshots and native mode profiles checked. Native injected physical wheel delivery and actual glass compositor preflight were inconclusive; synthetic 5K bitmap tests are not proof of display frame pacing. Idle sample 60.511 s: 0.000104% single-core CPU, sampled physical peak 11,553,024 bytes (about 11.0 MiB). Strict signature, ARM64 and archive checks passed; not Apple-notarized. User-device permissions, physical media keys and hardware 5K performance remain unverified.
+          MIT license: see the accompanying LICENSE file.
+          NOTES
+          gh release create "$tag" release/AtlasPane-0.1.6-macOS-arm64.zip release/SHA256SUMS release/LICENSE --target "$sha" --title 'AtlasPane 0.1.6 — Native preview' --notes-file notes.md --draft --prerelease
+          rid=$(gh api repos/zel0th/AtlasPane/releases --paginate | jq -s -er '[.[][] | select(.tag_name == "v0.1.6" and .draft == true)] | if length == 1 then .[0].id else error("Expected one matching draft") end')
+          gh api repos/zel0th/AtlasPane/releases/"$rid"/assets > assets.json
+          jq -e 'length == 3 and all(.[]; .state == "uploaded")' assets.json >/dev/null
+          for f in release/*; do
+            name=$(basename "$f")
+            digest=$(sha256sum "$f" | cut -d' ' -f1)
+            size=$(stat -c %s "$f")
+            jq -e --arg n "$name" --arg digest "sha256:$digest" --argjson size "$size" 'any(.[]; .name == $n and .digest == $digest and .size == $size)' assets.json >/dev/null
+          done
+          gh release edit "$tag" --draft=false --prerelease
+          gh api repos/zel0th/AtlasPane/releases/tags/"$tag" > published.json
+          jq -e --arg sha "$sha" '.tag_name=="v0.1.6" and .target_commitish==$sha and .draft==false and .prerelease==true and (.assets | length)==3' published.json >/dev/null
+          gh api repos/zel0th/AtlasPane/git/ref/tags/"$tag" | jq -e --arg sha "$sha" '.object.type=="commit" and .object.sha==$sha' >/dev/null
+          for f in release/*; do
+            name=$(basename "$f")
+            digest=$(sha256sum "$f" | cut -d' ' -f1)
+            size=$(stat -c %s "$f")
+            jq -e --arg n "$name" --arg digest "sha256:$digest" --argjson size "$size" 'any(.assets[]; .name==$n and .digest==$digest and .size==$size and .state=="uploaded")' published.json >/dev/null
+          done
+          jq '{tag_name, target_commitish, draft, prerelease, assets: [.assets[] | {name, size, digest}]}' published.json
