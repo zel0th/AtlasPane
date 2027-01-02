@@ -16,12 +16,14 @@ struct WindowEntry: Identifiable {
     let hidden: Bool
     let fullscreen: Bool
     var captureID: CGWindowID?
+    // Only the strictly single-window title-divergence exception sets this.
+    let differentCaptureTitle:String?
     init(id: UUID = UUID(), app: NSRunningApplication?, element: AXUIElement?, appName: String,
          bundleID: String, title: String, frame: CGRect?, minimized: Bool = false, hidden: Bool = false,
-         fullscreen: Bool = false, captureID: CGWindowID? = nil) {
+         fullscreen: Bool = false, captureID: CGWindowID? = nil,differentCaptureTitle:String?=nil) {
         self.id=id; self.app=app; self.element=element; self.appName=appName; self.bundleID=bundleID
         self.title=title; self.frame=frame; self.minimized=minimized; self.hidden=hidden
-        self.fullscreen=fullscreen; self.captureID=captureID
+        self.fullscreen=fullscreen; self.captureID=captureID;self.differentCaptureTitle=differentCaptureTitle
     }
 }
 enum AX {
@@ -153,22 +155,47 @@ struct WindowAccessTarget {
                           onScreen:(d[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue==true)
         }
     }
-    nonisolated private static func info(_ app:NSRunningApplication,_ w:AXUIElement,_ candidates:[CaptureCandidate])->WindowEntry {
+    nonisolated private static func info(_ app:NSRunningApplication,_ w:AXUIElement,_ candidates:[CaptureCandidate],axWindowCount:Int,visibleIDs:Set<UInt32>)->WindowEntry {
         let title=AX.string(w,kAXTitleAttribute) ?? ""
         let f=AX.frame(w)
         let minimized=AX.bool(w,kAXMinimizedAttribute)
         // Public accessibility has no guaranteed CG window ID. Only attach a
         // thumbnail if owner and geometry identify one unique live CG window.
-        var capture:CGWindowID?
+        var capture:CGWindowID?,differentCaptureTitle:String?
         if let f {
             // Even minimized/hidden rows can retain a validated public ID
             // for exact stale lookup. They do not trigger a live screenshot.
             capture=CaptureCandidate.resolve(pid:app.processIdentifier,frame:f,title:title,
                 candidates:candidates)
+            if capture==nil,!minimized,!app.isHidden,
+               let match=CaptureCandidate.singleVisibleTitleDivergence(pid:app.processIdentifier,frame:f,title:title,
+                   axWindowCount:axWindowCount,visibleIDs:visibleIDs,candidates:candidates){
+                capture=match.id;differentCaptureTitle=match.title
+            }
         }
         return WindowEntry(app:app,element:w,appName:app.localizedName ?? app.bundleIdentifier ?? "",
                            bundleID:app.bundleIdentifier ?? "",title:title,frame:f,minimized:minimized,
-                           hidden:app.isHidden,fullscreen:AX.bool(w,"AXFullScreen"),captureID:capture)
+                           hidden:app.isHidden,fullscreen:AX.bool(w,"AXFullScreen"),captureID:capture,differentCaptureTitle:differentCaptureTitle)
+    }
+    // Revalidate the exception using only authorized target metadata. No
+    // activation, title transfer, new permission request or screenshot here.
+    nonisolated static func freshDivergentAssociation(identity:CaptureIdentity,axTitle:String,element:AXUIElement)->Bool {
+        let pid=identity.pid
+        let ax=AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(ax,0.12)
+        AXUIElementSetMessagingTimeout(element,0.12)
+        guard let rows=AX.get(ax,kAXWindowsAttribute) as? [AXUIElement],rows.count==1,
+              CFEqual(rows[0],element),AX.string(element,kAXTitleAttribute)==axTitle,
+              (AX.get(element,kAXMinimizedAttribute) as? NSNumber)?.boolValue==false,
+              let frame=AX.frame(element),frame==identity.frame
+        else{return false}
+        let cg=windowInfo(allowedPIDs:[pid])
+        let candidates=cg.map{CaptureCandidate(id:$0.id,pid:$0.pid,frame:$0.frame,title:$0.title)}
+        let visible=Set(cg.filter(\.onScreen).map(\.id))
+        guard let matched=CaptureCandidate.singleVisibleTitleDivergence(pid:pid,frame:frame,title:axTitle,
+              axWindowCount:rows.count,visibleIDs:visible,candidates:candidates)
+        else{return false}
+        return matched.id==identity.windowID && matched.title==identity.title
     }
     #if ATLAS_SWITCH_QA
     func fixtureEntries(app:NSRunningApplication)->[WindowEntry]{
@@ -201,6 +228,7 @@ struct WindowAccessTarget {
         }
         let cg=windowInfo(allowedPIDs:Set(allowedApps.map(\.processIdentifier)))
         let candidates=cg.map{CaptureCandidate(id:$0.id,pid:$0.pid,frame:$0.frame,title:$0.title)}
+        let visibleIDs=Set(cg.filter(\.onScreen).map(\.id))
         var result:[WindowEntry]=[]
         let pidRanks=Dictionary(cg.filter(\.onScreen).map{($0.pid,$0.rank)},uniquingKeysWith:min)
         let mru=Dictionary(recent.enumerated().map{($0.element,$0.offset)},uniquingKeysWith:min)
@@ -222,7 +250,7 @@ struct WindowAccessTarget {
                 guard AX.string(w,kAXRoleAttribute)==kAXWindowRole else {continue}
                 let subrole=AX.string(w,kAXSubroleAttribute)
                 guard subrole==nil || subrole==kAXStandardWindowSubrole || subrole==kAXDialogSubrole else {continue}
-                result.append(info(app,w,candidates))
+                result.append(info(app,w,candidates,axWindowCount:windows.count,visibleIDs:visibleIDs))
             }
         }
         let ids=CaptureCandidate.dropDuplicateIDs(result.map(\.captureID))
@@ -248,7 +276,7 @@ struct WindowAccessTarget {
         guard let window=AX.element(ax,kAXFocusedWindowAttribute) else { return nil }
         AXUIElementSetMessagingTimeout(window,0.12)
         guard AX.string(window,kAXRoleAttribute)==kAXWindowRole else{return nil}
-        return Self.info(app,window,[])
+        return Self.info(app,window,[],axWindowCount:0,visibleIDs:[])
     }
     // Reject stale process identity and revoked target grants before any
     // AX action or app hide/unhide. This is advisory; the OS enforces each
@@ -409,6 +437,7 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
     private struct Target {
         let id:UUID, identity:CaptureIdentity, app:NSRunningApplication, element:AXUIElement
         let fallbackOnly:Bool
+        let divergentAXTitle:String?
     }
     private struct CachedPreview {
         let identity:CaptureIdentity, element:AXUIElement, image:NSImage, capturedAt:TimeInterval
@@ -464,20 +493,22 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
         scheduleCacheExpiry()
     }
     private func fallback(_ target:Target,now:TimeInterval)->CachedPreview?{
-        cached.last(where:{ThumbnailFallbackPolicy.permits(captured:$0.identity,current:target.identity,
+        guard target.divergentAXTitle==nil else{return nil}
+        return cached.last(where:{ThumbnailFallbackPolicy.permits(captured:$0.identity,current:target.identity,
             sameAXElement:CFEqual($0.element,target.element),capturedAt:$0.capturedAt,now:now)})
     }
     private func makeTarget(_ entry:WindowEntry)->Target?{
         guard let app=entry.app,!app.isTerminated,let launched=app.launchDate,
               let id=entry.captureID,let frame=entry.frame,let element=entry.element else{return nil}
         return Target(id:entry.id,identity:CaptureIdentity(windowID:id,pid:app.processIdentifier,launchDate:launched,
-            frame:frame,title:entry.title),app:app,element:element,fallbackOnly:entry.minimized || entry.hidden)
+            frame:frame,title:entry.differentCaptureTitle ?? entry.title),app:app,element:element,fallbackOnly:entry.minimized || entry.hidden,
+            divergentAXTitle:entry.differentCaptureTitle == nil ? nil:entry.title)
     }
 #if ATLAS_SWITCH_QA
     func qaFallbackEvidence(_ entry:WindowEntry,other:WindowEntry)->[String:Bool]{
         guard let target=makeTarget(entry),let otherElement=other.element else{return [:]}
         let now=ProcessInfo.processInfo.systemUptime
-        let wrongAX=Target(id:target.id,identity:target.identity,app:target.app,element:otherElement,fallbackOnly:true)
+        let wrongAX=Target(id:target.id,identity:target.identity,app:target.app,element:otherElement,fallbackOnly:true,divergentAXTitle:target.divergentAXTitle)
         return ["exactCachedWindow":fallback(target,now:now) != nil,
                 "differentAXRejected":fallback(wrongAX,now:now)==nil,
                 "expiredRejected":fallback(target,now:now+ThumbnailFallbackPolicy.lifetime)==nil,
@@ -505,6 +536,7 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
                 diagnostics["minimizedOrHiddenNoCache",default:0]+=1;continue
             }
             diagnostics["eligibleTargets",default:0]+=1
+            if target.divergentAXTitle != nil{diagnostics["singleVisibleDivergenceTargets",default:0]+=1}
             targets.append(target)
         }
         diagnostics["targets"]=targets.count
@@ -550,7 +582,12 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
     private func freshWindowMatches(_ target:Target) async -> Bool {
         guard sameLiveApp(target),!Task.isCancelled else{return false}
         let identity=target.identity
-        let matched=await Task.detached(priority:.utility){Self.freshCGIdentityMatches(identity)}.value
+        let axTitle=target.divergentAXTitle,element=target.element
+        let matched=await Task.detached(priority:.utility){
+            guard Self.freshCGIdentityMatches(identity) else{return false}
+            if let axTitle{return WindowEngine.freshDivergentAssociation(identity:identity,axTitle:axTitle,element:element)}
+            return true
+        }.value
         return matched && !Task.isCancelled && sameLiveApp(target)
     }
     private func run(_ request:Request,ticket:Int) async -> ThumbnailOutcome? {
@@ -591,6 +628,12 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
             guard let pid=window.owningApplication?.processID,pid==identity.pid else{count("scOwnerRejected");continue}
             guard CaptureIdentity.sameBounds(identity.frame,window.frame) else{count("scBoundsRejected");continue}
             guard identity.matches(windowID:window.windowID,pid:pid,launchDate:identity.launchDate,frame:window.frame,title:window.title) else{count("scTitleRejected");continue}
+            // Divergent titles may only survive a corroborating, nonempty
+            // ScreenCaptureKit title from the exact WindowServer window.
+            if target.divergentAXTitle != nil,!identity.corroboratesDivergentTitle(windowID:window.windowID,pid:pid,
+                launchDate:identity.launchDate,frame:window.frame,title:window.title){
+                count("divergentSCTitleRejected");continue
+            }
             count("scIdentityMatched")
             let freshBefore=await freshWindowMatches(target)
             guard requests.isCurrent(ticket),!Task.isCancelled else{return nil}
@@ -625,10 +668,11 @@ enum ThumbnailOutcome:Equatable {case noPermission,noTargets,unavailable,complet
             let preview=NSImage(cgImage:image,size:.zero)
             // The selected row is first; retain only the first four successful
             // live frames rather than repeatedly evicting the recent candidates.
-            if stages["delivered",default:0]<ThumbnailFallbackPolicy.capacity{
+            if target.divergentAXTitle==nil,stages["delivered",default:0]<ThumbnailFallbackPolicy.capacity{
                 remember(preview,target:target,now:ProcessInfo.processInfo.systemUptime)
             }
             request.deliver(target.id,preview,nil);delivered+=1;count("delivered")
+            if target.divergentAXTitle != nil{count("singleVisibleDivergenceDelivered")}
         }
         guard CGPreflightScreenCaptureAccess() else{clearCached();return .noPermission}
         return .completed(delivered)

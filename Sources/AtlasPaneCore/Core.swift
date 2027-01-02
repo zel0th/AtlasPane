@@ -214,6 +214,12 @@ public struct CaptureIdentity:Sendable {
         if let title,!title.isEmpty,!self.title.isEmpty{return title==self.title}
         return true
     }
+    /// The exception needs positive matching evidence, not the normal
+    /// optional-title allowance. Missing or changed SCK title fails closed.
+    public func corroboratesDivergentTitle(windowID:UInt32,pid:Int32,launchDate:Date?,frame:CGRect,title:String?)->Bool{
+        !self.title.isEmpty && title==self.title &&
+        matches(windowID:windowID,pid:pid,launchDate:launchDate,frame:frame,title:title)
+    }
     public static func sameBounds(_ a:CGRect,_ b:CGRect)->Bool {
         let values=[a.minX,a.minY,a.width,a.height,b.minX,b.minY,b.width,b.height]
         return values.allSatisfy(\.isFinite) && a.width>0 && a.height>0 && b.width>0 && b.height>0 &&
@@ -252,6 +258,24 @@ public struct CaptureCandidate {
         guard !title.isEmpty else{return nil}
         let exact=matches.filter{$0.title==title}
         return exact.count==1 ? exact[0].id:nil
+    }
+    /// Conservative exception for applications that expose a different AX
+    /// document title and WindowServer title. Require exactly one AX window
+    /// and one on-screen CG candidate for this process, exact bounds (not
+    /// fuzzy), nonempty distinct titles, and no competing same-bounds row,
+    /// including offscreen rows. Callers must revalidate both sources before
+    /// and after the exact-ID screenshot, and must not cache this exception.
+    public static func singleVisibleTitleDivergence(pid:Int32,frame:CGRect,title:String,
+        axWindowCount:Int,visibleIDs:Set<UInt32>,candidates:[CaptureCandidate])->CaptureCandidate? {
+        guard axWindowCount==1,!title.isEmpty else{return nil}
+        let owner=candidates.filter{$0.pid==pid}
+        let visible=owner.filter{visibleIDs.contains($0.id)}
+        guard visible.count==1,let match=visible.first,match.id != 0,
+            !match.title.isEmpty,match.title != title,match.frame==frame,
+            CaptureIdentity.sameBounds(match.frame,frame),
+            owner.filter({CaptureIdentity.sameBounds($0.frame,frame)}).count==1
+        else{return nil}
+        return match
     }
     // If more than one AX row points to the same CG ID, neither row
     // is a reliable identity. Retain only one-to-one associations.
