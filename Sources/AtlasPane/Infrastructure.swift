@@ -156,7 +156,11 @@ final class CommandTabMonitor {
 final class F4LauncherMonitor {
     private var port:CFMachPort?
     private var source:CFRunLoopSource?
-    private var claimed=false
+    private var pressState=F4PressState()
+#if ATLAS_LAUNCHER_QA
+    private(set) var qaEvents:[String]=[]
+    private func trace(_ event:String){if qaEvents.count<24{qaEvents.append(event)}}
+#endif
     private let onPress:()->Void
     private let onUnavailable:()->Void
     init(onPress:@escaping()->Void,onUnavailable:@escaping()->Void){
@@ -176,6 +180,10 @@ final class F4LauncherMonitor {
                 guard let context else{return Unmanaged.passUnretained(event)}
                 let owner=Unmanaged<F4LauncherMonitor>.fromOpaque(context).takeUnretainedValue()
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput{
+#if ATLAS_LAUNCHER_QA
+                    owner.trace("tapDisabled")
+#endif
+                    owner.pressState.reset()
                     DispatchQueue.main.async{[weak owner] in owner?.onUnavailable()}
                     return Unmanaged.passUnretained(event)
                 }
@@ -184,20 +192,38 @@ final class F4LauncherMonitor {
                       event.getIntegerValueField(.keyboardEventKeycode)==Int64(kVK_F4) else{
                     return Unmanaged.passUnretained(event)
                 }
-                guard type == .keyUp ? owner.claimed:F4LauncherMonitor.unmodifiedF4(event) else{
+                guard type == .keyUp ? owner.pressState.claimed:F4LauncherMonitor.unmodifiedF4(event) else{
+                    if type == .keyDown{
+                        // A distinct modified press belongs to macOS, including
+                        // its keyUp after an earlier owned release was lost.
+                        _=owner.pressState.press(autorepeat:event.getIntegerValueField(.keyboardEventAutorepeat) != 0,eligible:false)
+                    }
+#if ATLAS_LAUNCHER_QA
+                    owner.trace(type == .keyUp ? "unownedUp":"modifiedDown")
+#endif
                     return Unmanaged.passUnretained(event)
                 }
                 guard PlatformWindowAccess.permitsConsumingTap(),CGPreflightListenEventAccess() else{
-                    owner.claimed=false
+                    owner.pressState.reset()
+#if ATLAS_LAUNCHER_QA
+                    owner.trace("permissionLost")
+#endif
                     DispatchQueue.main.async{[weak owner] in owner?.onUnavailable()}
                     return Unmanaged.passUnretained(event)
                 }
-                if type == .keyUp{owner.claimed=false;return nil}
-                // A held or auto-repeated F4 must toggle only once.
-                if !owner.claimed && event.getIntegerValueField(.keyboardEventAutorepeat)==0{
-                    owner.claimed=true;DispatchQueue.main.async{[weak owner] in owner?.onPress()}
+                if type == .keyUp{
+                    _=owner.pressState.release()
+#if ATLAS_LAUNCHER_QA
+                    owner.trace("ownedUp")
+#endif
+                    return nil
                 }
-                return owner.claimed ? nil:Unmanaged.passUnretained(event)
+                let decision=owner.pressState.press(autorepeat:event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
+#if ATLAS_LAUNCHER_QA
+                owner.trace(decision.dispatch ? "dispatchDown":decision.consume ? "consumeRepeat":"unownedRepeat")
+#endif
+                if decision.dispatch{DispatchQueue.main.async{[weak owner] in owner?.onPress()}}
+                return decision.consume ? nil:Unmanaged.passUnretained(event)
             },userInfo:Unmanaged.passUnretained(self).toOpaque()) else{return false}
         guard let runSource=CFMachPortCreateRunLoopSource(kCFAllocatorDefault,tap,0) else{CFMachPortInvalidate(tap);return false}
         port=tap;source=runSource
@@ -209,7 +235,7 @@ final class F4LauncherMonitor {
     func stop(){
         if let source{CFRunLoopRemoveSource(CFRunLoopGetMain(),source,.commonModes)}
         if let port{CGEvent.tapEnable(tap:port,enable:false);CFMachPortInvalidate(port)}
-        source=nil;port=nil;claimed=false
+        source=nil;port=nil;pressState.reset()
     }
 }
 @MainActor final class DragSnap {

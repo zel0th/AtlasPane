@@ -1358,10 +1358,13 @@ private enum LauncherHostedHID{
         var result:[String:Any]=[:]
         let originalSection=model.preferenceSection
         let originalFrame=settings.frame
-        var presses=0,unavailable=false
+        var posts=0,callbacks=0,presses=0,unavailable=false
         var tap:F4LauncherMonitor?
         var hotkeys:HotKeys?
         func finish(_ outcome:String){
+            result["postedPresses"]=posts;result["callbackPresses"]=callbacks;result["acceptedPresses"]=presses
+            result["tapUnavailable"]=unavailable
+            if let tap{result["tapEvents"]=tap.qaEvents}
             tap?.stop();hotkeys?.stop()
             model.launcherF4=false;model.preferenceSection=originalSection
             result["outcome"]=outcome;complete(result)
@@ -1391,6 +1394,7 @@ private enum LauncherHostedHID{
             self.model.launcherF4=true
             let onPress:()->Void={
                 MainActor.assumeIsolated {
+                    callbacks+=1
                     guard ownFront(),self.model.launcherF4 else{return}
                     presses+=1;self.toggleLauncher()
                 }
@@ -1409,33 +1413,53 @@ private enum LauncherHostedHID{
                       let down=CGEvent(keyboardEventSource:nil,virtualKey:CGKeyCode(kVK_F4),keyDown:true),
                       let up=CGEvent(keyboardEventSource:nil,virtualKey:CGKeyCode(kVK_F4),keyDown:false) else{return false}
                 down.flags=[];up.flags=[]
+                // Each fixture injection is a distinct physical-style press,
+                // not an autorepeat. No retry or substitute local callback.
+                down.setIntegerValueField(.keyboardEventAutorepeat,value:0)
                 let matchesPlain=F4LauncherMonitor.unmodifiedF4(down)
                 down.flags=[.maskShift]
                 let rejectsShift = !F4LauncherMonitor.unmodifiedF4(down)
                 down.flags=[]
                 result["matchesOnlyStandardF4"]=matchesPlain && rejectsShift
                 guard matchesPlain,rejectsShift else{return false}
-                down.post(tap:.cghidEventTap);up.post(tap:.cghidEventTap)
+                posts+=1;down.post(tap:.cghidEventTap);up.post(tap:.cghidEventTap)
                 return true
             }
             guard postF4() else{finish("fail_F4_post_preflight");return}
             let deadline=ProcessInfo.processInfo.systemUptime+3
             @MainActor func afterOpen(){
-                if ProcessInfo.processInfo.systemUptime<deadline,
-                   presses==0 || self.panel?.isKeyWindow != true || self.model.page != .launcher{
+                // Wait for the first native launcher transition to settle,
+                // not just the transient window becoming key. The second
+                // press is still posted only once through the same route.
+                let openSettled=self.model.page == .launcher && self.panel?.isKeyWindow==true &&
+                    (!self.model.launcherIsFullscreen || (self.launcherPhase == .visible && self.launcherCoverActive))
+                if ProcessInfo.processInfo.systemUptime<deadline,presses==0 || !openSettled{
                     DispatchQueue.main.asyncAfter(deadline:.now()+0.12,execute:afterOpen);return
                 }
-                result["opensOnce"]=presses==1 && self.model.page == .launcher && self.panel?.isKeyWindow==true
+                result["opensOnce"]=posts==1 && callbacks==1 && presses==1 && openSettled
+                result["firstLauncherSettled"]=openSettled
                 result["parkedPreferencesVisible"]=self.parkedSettings?.window===settings && settings.isVisible &&
                     settings.frame==originalFrame && self.model.preferenceSection == .launcherBehavior
                 guard !unavailable,result["opensOnce"] as? Bool==true,
                       result["parkedPreferencesVisible"] as? Bool==true,
                       postF4() else{finish("fail_F4_open_or_park");return}
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
-                    result["secondF4RestoresPreferences"]=presses==2 && self.panel===settings &&
-                        self.parkedSettings==nil && settings.isVisible && self.isShowing &&
+                let closeDeadline=ProcessInfo.processInfo.systemUptime+3
+                @MainActor func afterClose(){
+                    // Await an actual delivered callback, not a second post.
+                    // A missing event/ownership still fails the gate.
+                    let restored=self.panel===settings && self.parkedSettings==nil && settings.isVisible &&
+                        settings.isKeyWindow && self.isShowing && self.launcherPhase == .closed && !self.launcherCoverActive &&
                         settings.frame==originalFrame && self.model.page == .settings &&
                         self.model.preferenceSection == .launcherBehavior
+                    if ProcessInfo.processInfo.systemUptime<closeDeadline,!unavailable,
+                       callbacks<2 || (presses==2 && !restored){
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.12,execute:afterClose);return
+                    }
+                    result["secondF4RestoresPreferences"]=posts==2 && callbacks==2 && presses==2 && restored
+                    result["restoreState"]=["page":String(describing:self.model.page),"phase":String(describing:self.launcherPhase),
+                        "sameWindow":self.panel===settings,"parkingCleared":self.parkedSettings==nil,"visible":settings.isVisible,
+                        "key":settings.isKeyWindow,"showing":self.isShowing,"sameFrame":settings.frame==originalFrame,
+                        "sameSection":self.model.preferenceSection == .launcherBehavior,"active":NSApp.isActive]
                     guard !unavailable,result["secondF4RestoresPreferences"] as? Bool==true else{
                         finish("fail_F4_toggle_or_restore");return
                     }
@@ -1446,6 +1470,7 @@ private enum LauncherHostedHID{
                         (result["explicitCloseReleasesSettings"] as? Bool==true)
                     finish(pass ? "pass_persistent_preferences_and_owned_standard_F4":"fail_settings_explicit_close")
                 }
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.25,execute:afterClose)
             }
             DispatchQueue.main.asyncAfter(deadline:.now()+0.25,execute:afterOpen)
         }

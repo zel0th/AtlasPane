@@ -68,6 +68,10 @@ verify_adaptive(json.loads((ru/"adaptive-report.json").read_text()),ru,"ru")
 settings=launcher.get("settingsF4",{})
 assert settings.get("outcome")=="pass_persistent_preferences_and_owned_standard_F4", settings
 assert settings.get("route") in ("consuming_standard_F4","Carbon_standard_F4"), settings
+assert settings.get("postedPresses")==settings.get("callbackPresses")==settings.get("acceptedPresses")==2 and settings.get("tapUnavailable") is False,settings
+assert settings.get("firstLauncherSettled") is True,settings
+if settings.get("route")=="consuming_standard_F4":
+    assert settings.get("tapEvents",[]).count("dispatchDown")==2,settings
 for key in ("focusLossPreservesWindow","reopenPreservesFrame","matchesOnlyStandardF4",
             "opensOnce","parkedPreferencesVisible","secondF4RestoresPreferences","explicitCloseReleasesSettings"):
     assert settings.get(key) is True,(key,settings)
