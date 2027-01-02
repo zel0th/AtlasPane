@@ -393,6 +393,7 @@ private final class WorkspacePanel:NSPanel {
     @objc private func settings(){show(.settings)}
     @objc private func quit(){NSApp.terminate(nil)}
 
+    private static let preferenceContentMinimum=NSSize(width:620,height:400)
     private func makePanel(_ page:Page)->WorkspacePanel{
         let transient=page == .windows || page == .launcher
         let p=WorkspacePanel(contentRect:NSRect(x:0,y:0,width:980,height:640),
@@ -409,22 +410,24 @@ private final class WorkspacePanel:NSPanel {
         p.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary]
         p.isOpaque = !transient;p.backgroundColor=transient ? .clear:.windowBackgroundColor
         p.hasShadow=true
-        p.minSize=NSSize(width:1,height:1)
+        if transient{p.minSize=NSSize(width:1,height:1)}
         p.delegate=self
         let root:AnyView
         switch page {
         case .windows:root=AnyView(WindowSwitchSurface(model:model))
         case .launcher:root=AnyView(AppLaunchSurface(model:model))
-        case .settings:root=AnyView(PreferencesSurface(model:model))
-        case .layout:root=AnyView(PreferencesSurface(model:model))
+        case .settings,.layout:
+            root=AnyView(PreferencesSurface(model:model)
+                .frame(minWidth:Self.preferenceContentMinimum.width,minHeight:Self.preferenceContentMinimum.height))
         }
         let hosting=NSHostingController(rootView:root)
-        // The grouped view's intrinsic ideal/maximum size previously fed
-        // back into AppKit's window constraints. Preferences is a proper
-        // manually resizable window: AppKit decides size, SwiftUI fills it.
-        if !transient{hosting.sizingOptions=[]}
+        // SwiftUI can reset contentMinSize on its first layout, even with
+        // sizingOptions empty. Derive only the minimum from the explicit
+        // flexible root frame above; never impose an intrinsic or maximum
+        // size that could prevent native edge resizing.
+        if !transient{hosting.sizingOptions=[.minSize]}
         p.contentViewController=hosting
-        if !transient{p.contentMinSize=NSSize(width:620,height:400)}
+        if !transient{p.contentMinSize=Self.preferenceContentMinimum}
         return p
     }
     // AppKit presentationOptions hide the Dock whenever they hide the
@@ -1232,11 +1235,24 @@ private enum LauncherHostedHID{
             settings.setFrame(oldFrame,display:true)
             report["outcome"]=outcome;report["cases"]=cases;complete(report)
         }
-        guard fixture,settings===panel,settings.isVisible,settings.isKeyWindow,
-              settings.styleMask.contains(.resizable),settings.styleMask.contains(.titled),
-              let hosting=settings.contentViewController as? NSHostingController<AnyView>,hosting.sizingOptions.isEmpty,
-              settings.contentMinSize==NSSize(width:620,height:400),
-              let screen=settings.screen else{finish("fail_native_resize_configuration");return}
+        let hosting=settings.contentViewController as? NSHostingController<AnyView>
+        let minimum=Self.preferenceContentMinimum
+        func sizeValues(_ value:NSSize)->[Double]{[Double(value.width),Double(value.height)]}
+        func rectValues(_ value:NSRect)->[Double]{[Double(value.minX),Double(value.minY),Double(value.width),Double(value.height)]}
+        func minimumAndLevelValid()->Bool{
+            hosting?.sizingOptions == [.minSize] && settings.contentMinSize==minimum &&
+                settings.level == .normal && !settings.isFloatingPanel
+        }
+        let checks:[String:Bool]=["fixture":fixture,"ownedPanel":settings===panel,"visible":settings.isVisible,
+            "key":settings.isKeyWindow,"resizable":settings.styleMask.contains(.resizable),
+            "titled":settings.styleMask.contains(.titled),"hostingController":hosting != nil,
+            "minimumSizingOnly":hosting?.sizingOptions == [.minSize],"contentMinimum":settings.contentMinSize==minimum,
+            "normalLevel":settings.level == .normal,"notFloating":!settings.isFloatingPanel,"screenPresent":settings.screen != nil]
+        report["nativeResizeConfiguration"]=["checks":checks,"styleMask":Int(settings.styleMask.rawValue),
+            "level":settings.level.rawValue,"contentMinSize":sizeValues(settings.contentMinSize),
+            "frameMinSize":sizeValues(settings.minSize),"hostingSizingOptions":hosting.map{Int($0.sizingOptions.rawValue)} ?? -1,
+            "initialFrame":rectValues(settings.frame)] as [String:Any]
+        guard checks.values.allSatisfy({$0}),let screen=settings.screen else{finish("fail_native_resize_configuration");return}
         report["nativeResizableConfiguration"]=true
         let visible=screen.visibleFrame
         let wide=NSSize(width:min(1100,visible.width-32),height:min(680,visible.height-32))
@@ -1292,7 +1308,8 @@ private enum LauncherHostedHID{
                     finish("fail_missing_preference_geometry_"+section.rawValue);return
                 }
                 let actual=settings.frame
-                let fits=abs(actual.width-target.width)<2 && abs(actual.height-target.height)<2 &&
+                let constraintsStable=minimumAndLevelValid()
+                let fits=constraintsStable && abs(actual.width-target.width)<2 && abs(actual.height-target.height)<2 &&
                     abs(root.width-view.bounds.width)<3 && abs(root.height-view.bounds.height)<3 &&
                     horizontalInside(side,root) && horizontalInside(viewport,root) &&
                     side.maxX<=viewport.minX+2 && horizontalInside(content,viewport) &&
@@ -1313,7 +1330,11 @@ private enum LauncherHostedHID{
                 cases.append(["appearance":appearance.name,"section":section.rawValue,"size":size.name,
                               "frameWidth":Double(actual.width),"frameHeight":Double(actual.height),
                               "viewportWidth":Double(viewport.width),"contentWidth":Double(content.width),
-                              "fits":fits,"appearanceMatched":appearanceOK,"widthAdapted":changed,"exclusionControlsFit":exclusionsOK])
+                              "targetFrame":rectValues(target),"actualFrame":rectValues(actual),"hostingBounds":rectValues(view.bounds),
+                              "rootRect":rectValues(root),"sidebarRect":rectValues(side),"viewportRect":rectValues(viewport),
+                              "contentRect":rectValues(content),"contentMinSize":sizeValues(settings.contentMinSize),
+                              "constraintsStable":constraintsStable,"fits":fits,"appearanceMatched":appearanceOK,
+                              "widthAdapted":changed,"exclusionControlsFit":exclusionsOK])
                 guard fits,appearanceOK,changed,exclusionsOK else{
                     finish("fail_adaptive_preference_geometry_"+key+"."+size.name);return
                 }

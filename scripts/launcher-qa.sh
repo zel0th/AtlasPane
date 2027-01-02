@@ -48,11 +48,16 @@ def verify_adaptive(adaptive,directory,language):
     assert adaptive.get("language")==language,adaptive
     assert adaptive.get("outcome")=="pass_native_preferences_resize_and_exclusions",adaptive
     assert adaptive.get("nativeResizableConfiguration") is True and adaptive.get("exclusionAddRemoveAndLegacy") is True and adaptive.get("adaptedAllSections") is True,adaptive
+    config=adaptive.get("nativeResizeConfiguration",{})
+    expected_checks={"fixture","ownedPanel","visible","key","resizable","titled","hostingController","minimumSizingOnly","contentMinimum","normalLevel","notFloating","screenPresent"}
+    checks=config.get("checks",{})
+    assert set(checks)==expected_checks and all(v is True for v in checks.values()),config
+    assert config.get("contentMinSize")==[620,400] and config.get("level")==0,config
     cases=adaptive.get("cases",[])
     sections=("general","switcher","filters","layouts","snapping","launcher","apps","launcherBehavior")
     expected={(appearance,section,size) for appearance in ("light","dark") for section in sections for size in ("compact","wide")}
     assert len(cases)==32 and {(c.get("appearance"),c.get("section"),c.get("size")) for c in cases}==expected,cases
-    assert all(all(c.get(key) is True for key in ("fits","appearanceMatched","widthAdapted","exclusionControlsFit")) for c in cases),cases
+    assert all(all(c.get(key) is True for key in ("constraintsStable","fits","appearanceMatched","widthAdapted","exclusionControlsFit")) for c in cases),cases
     for appearance in ("light","dark"):
         for section in ("general","filters"):
             for size in ("compact","wide"):
