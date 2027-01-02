@@ -58,7 +58,41 @@ extension Placement {
     @Published var apps:[AppEntry]=[]{didSet{launcherProjection.invalidate();freeGridCache=nil}}
     @Published var organizer=Organizer(){didSet{launcherProjection.invalidate();freeGridCache=nil;persist(organizer,key:"organizer")}}
     @Published var layouts:[SavedLayout]=[]{didSet{persist(layouts,key:"layouts")}}
+    @Published private(set) var windowPresets:[WindowLayoutPreset]=[]{didSet{persist(windowPresets,key:"windowPresets")}}
+    @Published private(set) var layoutFavorites=LayoutFavoriteBook(){didSet{persist(layoutFavorites,key:"layoutFavorites")}}
+    @Published private(set) var applyingSavedLayout=false
+    var layoutFavoriteTargets:Set<LayoutFavorite>{
+        Set(windowPresets.map{LayoutFavorite(.preset,id:$0.id)} + layouts.map{LayoutFavorite(.workspace,id:$0.id)})
+    }
+    func isLayoutFavorite(_ item:LayoutFavorite)->Bool{layoutFavorites.items.contains(item)}
+    var layoutFavoriteCount:Int{let valid=layoutFavoriteTargets;return layoutFavorites.items.filter{valid.contains($0)}.count}
+    func toggleLayoutFavorite(_ item:LayoutFavorite){
+        var book=layoutFavorites
+        if book.toggle(item,valid:layoutFavoriteTargets){layoutFavorites=book}
+    }
+    func removeWindowPreset(_ id:UUID){windowPresets.removeAll{$0.id==id};pruneLayoutFavorites()}
+    func removeSavedLayout(_ id:UUID){layouts.removeAll{$0.id==id};pruneLayoutFavorites()}
+    private func pruneLayoutFavorites(){var book=layoutFavorites;book.retain(layoutFavoriteTargets);if book != layoutFavorites{layoutFavorites=book}}
+    var customFrame:FractionFrame{.init(x:customX,y:customY,width:customW,height:customH)}
+    var customPreview:FractionFrame{LayoutEditorGeometry.normalized(customFrame)}
+    func setCustomFrame(_ frame:FractionFrame){
+        guard frame.valid else{return}
+        customX=frame.x;customY=frame.y;customW=frame.width;customH=frame.height
+    }
+    @discardableResult func saveWindowPreset(_ name:String)->Bool{
+        guard windowPresets.count<40,let preset=WindowLayoutPreset(name:name,fraction:customPreview) else{return false}
+        windowPresets.append(preset);return true
+    }
+    func loadWindowPreset(_ id:UUID){
+        if let preset=windowPresets.first(where:{$0.id==id}){setCustomFrame(preset.fraction)}
+    }
+
     @Published var query=""
+    @Published private(set) var switcherSearchActive=false
+    @Published private(set) var switcherNavigationRevision:UInt64=0
+    var switcherSearchBegan:(()->Void)?
+    // Set on panel layout/render events only, not while closed or by polling.
+    var switcherGridWidth:CGFloat=0
     @Published var selectedFolder:String?=nil
     @Published private(set) var showHidden=false
     // Hidden browsing is transient and always uses the same fullscreen surface.
@@ -133,6 +167,7 @@ extension Placement {
     // Actual rendered geometry, diagnostic-only; deliberately not published.
     var qaLauncherRects:[String:CGRect]=[:]
     var qaLauncherPointerDrop:[String:Any]=[:]
+    var qaLauncherActivationID:String?
     var qaLiveWallpaperBlur=false
     func qaSetWallpaper(_ image:CGImage){
         guard fixture else{return}
@@ -170,6 +205,61 @@ extension Placement {
     @Published var launcherDismissBlank=true{didSet{saveSettings()}}
     @Published var columns=7{didSet{saveSettings()}}
     @Published var shortcutConflicts=0
+    @Published private(set) var shortcutProfile=ShortcutProfile()
+    @Published private(set) var recordingShortcut:ShortcutAction?
+    @Published private(set) var shortcutEditMessage=""
+    @Published private(set) var shortcutEditAction:ShortcutAction?
+    @Published var registeredShortcutActions=Set<ShortcutAction>()
+    @Published var switcherRouteRegistered=false
+    func shortcutLabel(_ action:ShortcutAction)->String?{shortcutProfile.binding(action)?.label}
+    func shortcutLabel(_ placement:Placement)->String?{ShortcutAction(rawValue:placement.rawValue).flatMap{shortcutLabel($0)}}
+    func shortcutHint(_ placement:Placement)->String{
+        guard let action=ShortcutAction(rawValue:placement.rawValue),let label=shortcutLabel(action) else{return L("No shortcut assigned","Сочетание не назначено")}
+        return label+(!fixture && keysEnabled && !registeredShortcutActions.contains(action) ? L(" · unavailable"," · недоступно"):"")
+    }
+    func shortcutValidationMessage(_ error:ShortcutValidation)->String{
+        switch error{
+        case .invalid:return L("Choose a supported key with Command, Control or Option.","Выбери поддерживаемую клавишу с Command, Control или Option.")
+        case .reserved:return L("This shortcut is reserved by macOS or the switcher.","Сочетание зарезервировано системой или переключателем окон.")
+        case .duplicate(let action):return L("Already assigned to: ","Уже назначено: ")+action.title
+        }
+    }
+    func beginShortcutRecording(_ action:ShortcutAction){
+        shortcutEditMessage="";shortcutEditAction=action;recordingShortcut=action
+        // Suspend this app's own global registrations while recording one
+        // chord in the focused native control. Never install a recorder tap.
+        settingsChanged?()
+    }
+    func cancelShortcutRecording(){
+        guard recordingShortcut != nil else{return}
+        recordingShortcut=nil;shortcutEditMessage="";shortcutEditAction=nil;settingsChanged?()
+    }
+    func recordShortcut(_ chord:ShortcutChord){
+        guard let action=recordingShortcut else{return}
+        applyShortcut(chord,to:action)
+    }
+    func clearShortcut(_ action:ShortcutAction){applyShortcut(nil,to:action)}
+    func restoreShortcutDefault(_ action:ShortcutAction){applyShortcut(action.defaults,to:action)}
+    private func applyShortcut(_ chord:ShortcutChord?,to action:ShortcutAction){
+        shortcutEditAction=action
+        var candidate=shortcutProfile
+        if let error=candidate.set(chord,for:action){shortcutEditMessage=shortcutValidationMessage(error);return}
+        let old=shortcutProfile
+        shortcutProfile=candidate;recordingShortcut=nil;shortcutEditMessage=""
+        settingsChanged?()
+        if !fixture,keysEnabled,chord != nil,!registeredShortcutActions.contains(action){
+            // Carbon rejected it (for instance another application owns it).
+            // Keep the user's earlier binding instead of silently losing it.
+            shortcutProfile=old;settingsChanged?()
+            shortcutEditMessage=L("macOS could not register that shortcut. The previous assignment was kept.","macOS не зарегистрировала сочетание. Предыдущее назначение сохранено.")
+            return
+        }
+        persist(shortcutProfile,key:"shortcutProfile.v1")
+    }
+    func resetCustomShortcuts(){
+        recordingShortcut=nil;shortcutEditMessage="";shortcutEditAction=nil;shortcutProfile=ShortcutProfile()
+        persist(shortcutProfile,key:"shortcutProfile.v1");settingsChanged?()
+    }
     @Published var customX:Double=0.1
     @Published var customY:Double=0.1
     @Published var customW:Double=0.8
@@ -239,10 +329,18 @@ extension Placement {
         }
         if let d=store.data(forKey:"organizer"),let o=try? JSONDecoder().decode(Organizer.self,from:d){organizer=o}
         if let d=store.data(forKey:"layouts"),let a=try? JSONDecoder().decode([SavedLayout].self,from:d){layouts=Array(a.prefix(40))}
+        if let d=store.data(forKey:"windowPresets"),let a=try? JSONDecoder().decode([WindowLayoutPreset].self,from:d){
+            var seen=Set<UUID>();windowPresets=Array(a.filter{$0.valid && seen.insert($0.id).inserted}.prefix(40))
+        }
+        if let d=store.data(forKey:"layoutFavorites"),let book=try? JSONDecoder().decode(LayoutFavoriteBook.self,from:d){
+            var cleaned=book;cleaned.retain(layoutFavoriteTargets);layoutFavorites=cleaned
+        }
+
         captureEnabled=store.object(forKey:"capture") as? Bool ?? true
         dragEnabled=store.bool(forKey:"drag")
         keysEnabled=store.object(forKey:"keys") as? Bool ?? true
         switcherShortcut=SwitcherShortcut.load(raw:store.string(forKey:"switcherShortcut"),legacyAlternative:store.bool(forKey:"alternateKeys"))
+        shortcutProfile=ShortcutProfile.load(store.data(forKey:"shortcutProfile.v1"))
         holdToSwitch=store.object(forKey:"holdToSwitch") as? Bool ?? true
         gap=min(max(store.object(forKey:"gap") as? Double ?? 8,0),40)
         columns=min(max(store.object(forKey:"columns") as? Int ?? 7,4),10)
@@ -636,10 +734,95 @@ extension Placement {
             ordering:launcherOrdering,folderPlacement:launcherFolderPlacement,usage:launcherUsage)
     }
     var launcherCanEdit:Bool{visible && page == .launcher && !showHidden && query.isEmpty}
+    // Transient organizer controls. Selection/focus are not persisted.
+    @Published private(set) var launcherFocusedID:String?
+    @Published private(set) var launcherEditing=false
+    @Published private(set) var launcherSelectedIDs:Set<String>=[]
+    @Published private var launcherUndo:LauncherUndoRecord?
+    var launcherTextEntryActive=false
+    var launcherCanSelect:Bool{visible && page == .launcher && (query.isEmpty || showHidden)}
+    var launcherCanUndo:Bool{launcherUndo?.matches(organizer,ordering:launcherOrdering)==true}
+    func resetLauncherSelection(endEditing:Bool=false){
+        if launcherFocusedID != nil{launcherFocusedID=nil}
+        if !launcherSelectedIDs.isEmpty{launcherSelectedIDs=[]}
+        if endEditing && launcherEditing{launcherEditing=false}
+    }
+    func toggleLauncherEditing(){
+        if launcherEditing{resetLauncherSelection(endEditing:true);return}
+        guard launcherCanSelect else{return}
+        launcherEditing=true;launcherSelectedIDs=[]
+    }
+    func toggleLauncherSelection(_ id:String){
+        guard launcherEditing,launcherCanSelect,launchItems.contains(where:{$0.id==id && $0.app != nil}) else{return}
+        launcherFocusedID=id
+        if launcherSelectedIDs.contains(id){launcherSelectedIDs.remove(id)}else{launcherSelectedIDs.insert(id)}
+    }
+    func moveLauncherFocus(_ direction:LauncherNavigation.Direction){
+        guard visible,page == .launcher else{return}
+        let cells:[String?]=freePlacementActive ? freeGridCells.map{$0.item?.id}:launchItems.map{Optional($0.id)}
+        let current=launcherFocusedID ?? (!launcherPaged ? launcherAnchor:nil)
+        guard let next=LauncherNavigation.target(cells:cells,focused:current,page:launcherPage,
+            columns:columns,rows:launcherRows,paged:launcherPaged,direction:direction) else{return}
+        if launcherPaged && launcherPage != next.page{launcherPage=next.page}
+        launcherFocusedID=next.id
+    }
+    @discardableResult func activateLauncherFocus()->Bool{
+        guard visible,page == .launcher else{return false}
+        let cells:[String?]=freePlacementActive ? freeGridCells.map{$0.item?.id}:launchItems.map{Optional($0.id)}
+        let capacity=min(10,max(4,columns))*min(8,max(3,launcherRows))
+        let displayed=launcherPaged ? Array(cells.dropFirst(max(0,launcherPage)*capacity).prefix(capacity)):cells
+        let id=launcherFocusedID.flatMap{displayed.contains($0) ? $0:nil} ?? displayed.compactMap{$0}.first
+        guard let id,let item=launchItems.first(where:{$0.id==id}) else{return false}
+        if launcherEditing{
+            if item.app != nil{toggleLauncherSelection(id)}
+            return true
+        }
+        if let app=item.app{open(app)}
+        else if let folder=item.folder{selectedFolder=folder;resetLauncherPosition();resetLauncherSelection()}
+        return true
+    }
+    func groupLauncherSelection(){
+        let selectedApps=launchItems.filter{launcherSelectedIDs.contains($0.id)}.compactMap(\.app)
+        guard let first=selectedApps.first,selectedApps.count>=2 else{return}
+        let names=selectedApps.dropFirst().map{LauncherFolderCategory.suggestedName(first,$0,russian:L("en","ru")=="ru")}
+        let shared=names.first.flatMap{$0}.flatMap{name in names.allSatisfy{$0==name} ? name:nil}
+        performLauncherBulk(.group(shared ?? L("New Folder","Новая папка")))
+    }
+    func performLauncherBulk(_ operation:LauncherBulkEdit.Operation){
+        guard launcherEditing,launcherCanSelect else{return}
+        let paths=launchItems.filter{launcherSelectedIDs.contains($0.id)}.compactMap{$0.app?.id}
+        guard paths.count==launcherSelectedIDs.count,
+              let next=LauncherBulkEdit.apply(operation,paths:paths,apps:apps,organizer:organizer,freePlacement:launcherFreePlacement) else{
+            message=L("The selection could not be changed.","Не удалось изменить выбранные приложения.");return
+        }
+        let custom:Bool
+        switch operation{case .hide,.reveal:custom=false;default:custom=true}
+        commitLauncherOrganizer(next,custom:custom)
+        resetLauncherSelection()
+        if let folder=selectedFolder,!organizer.folders.values.contains(folder){selectedFolder=nil;resetLauncherPosition()}
+        message=L("Changes saved. Undo is available.","Изменения сохранены. Доступна отмена.")
+    }
+    private func commitLauncherOrganizer(_ next:Organizer,custom:Bool=false){
+        guard next != organizer else{return}
+        let targetOrdering:LauncherOrdering=custom ? .custom:launcherOrdering
+        if visible && page == .launcher{
+            launcherUndo=LauncherUndoRecord(before:organizer,after:next,beforeOrdering:launcherOrdering,afterOrdering:targetOrdering)
+        }else{launcherUndo=nil}
+        organizer=next
+        if targetOrdering != launcherOrdering{launcherOrdering=targetOrdering}
+    }
+    func undoLauncherEdit(){
+        guard visible,page == .launcher,let undo=launcherUndo,undo.matches(organizer,ordering:launcherOrdering) else{return}
+        launcherUndo=nil;organizer=undo.before
+        if launcherOrdering != undo.beforeOrdering{launcherOrdering=undo.beforeOrdering}
+        if let folder=selectedFolder,!organizer.folders.values.contains(folder){selectedFolder=nil}
+        resetLauncherSelection();resetLauncherPosition()
+        message=L("Last organizer change undone.","Последнее изменение отменено.")
+    }
     func setHiddenLauncher(_ hidden:Bool){
         guard showHidden != hidden,visible,page == .launcher else{return}
         let wasFullscreen=launcherIsFullscreen
-        selectedFolder=nil;query="";resetLauncherPosition()
+        selectedFolder=nil;query="";resetLauncherPosition();resetLauncherSelection(endEditing:true)
         showHidden=hidden;freeGridCache=nil
         if launcherIsFullscreen != wasFullscreen{launcherHiddenChanged?()}
     }
@@ -665,7 +848,7 @@ extension Placement {
         next.rootOrder=Array((ordered+(next.rootOrder ?? [])).filter{seen.insert($0).inserted}.prefix(1200))
         guard let reconciled=LauncherFreeGrid.preservingInactive(active:slots,saved:organizer.freeSlots ?? [:]) else{return false}
         next.freeSlots=reconciled
-        organizer=next
+        commitLauncherOrganizer(next)
         return true
     }
     @discardableResult func dropLauncherItem(_ source:String,on target:String,zone:LauncherDropZone,freeIndex:Int?=nil)->Bool{
@@ -693,15 +876,14 @@ extension Placement {
                 }} ?? L("New Folder","Новая папка"),slots:slots,mixedItems:mixed,sparseItems:sparse) else{return false}
         // Reconciliation happens only after a real accepted root edit; merely
         // selecting an automatic or folders-first view leaves saved gaps intact.
-        organizer=next
-        if launcherOrdering != .custom{launcherOrdering = .custom}
+        commitLauncherOrganizer(next,custom:true)
         return true
     }
     @discardableResult func renameLauncherFolder(_ old:String,to proposed:String)->Bool{
         guard launcherCanEdit,
               let next=LauncherLayoutEdit.renameFolder(old,to:proposed,organizer:organizer),
               let name=LauncherLayoutEdit.normalizedFolderName(proposed) else{return false}
-        organizer=next
+        commitLauncherOrganizer(next)
         if selectedFolder==old{selectedFolder=name}
         return true
     }
@@ -718,14 +900,14 @@ extension Placement {
         }
         guard let next=LauncherLayoutEdit.moveOut(source,folder:folder,organizer:before,
                   mixedItems:mixed,sparseItems:sparse) else{return false}
-        organizer=next
-        if launcherOrdering != .custom{launcherOrdering = .custom}
+        commitLauncherOrganizer(next,custom:true)
         selectedFolder=nil;query="";resetLauncherPosition()
         return true
     }
     var folderNames:[String]{Array(Set(organizer.folders.values)).sorted()}
     func show(_ p:Page,hotkey:Bool=false,reverse:Bool=false){
         if p != .launcher && page == .launcher {
+            resetLauncherSelection(endEditing:true);launcherTextEntryActive=false
             if showHidden{showHidden=false;selectedFolder=nil;resetLauncherPosition()}
             launcherProjection.invalidate();freeGridCache=nil
             if visible {launcherLastClosed=Date()}
@@ -739,7 +921,7 @@ extension Placement {
         visible=true
         icons.setLauncherIconWork(p == .launcher)
         generation+=1
-        page=p;query="";message="";refreshPermissions()
+        page=p;query="";switcherSearchActive=false;message="";refreshPermissions()
         if fixture{
 #if ATLAS_SWITCH_QA
             if qaFocus != nil,p == .windows,hotkey,let index=SwitcherSelection.index(start:0,steps:reverse ? -1:1,count:filtered.count){
@@ -772,6 +954,7 @@ extension Placement {
         }
     }
     func closePanel(){
+        resetLauncherSelection(endEditing:true);launcherTextEntryActive=false
         launcherProjection.invalidate();freeGridCache=nil
         if visible && page == .launcher {launcherLastClosed=Date()}
         if showHidden{showHidden=false;selectedFolder=nil;resetLauncherPosition()}
@@ -781,7 +964,7 @@ extension Placement {
 #else
         if !fixture{releaseTransientPanelContent()}
 #endif
-        query="";pendingSteps=0
+        query="";switcherSearchActive=false;pendingSteps=0
     }
     private func releaseTransientPanelContent(){
         clearPreviewDisplay();windows.removeAll();selected=nil;icons.clear()
@@ -949,18 +1132,44 @@ extension Placement {
             if outcome == .noPermission,!self.fixture{self.refreshPermissions()}
         })
     }
+    func beginSwitcherSearch(){
+        guard page == .windows,!switcherSearchActive else{return}
+        // The controller disarms release before the query/focus changes.
+        switcherSearchBegan?();switcherSearchActive=true
+    }
+    func setSwitcherQuery(_ value:String){
+        guard page == .windows else{return}
+        beginSwitcherSearch()
+        let bounded=String(value.prefix(512))
+        guard query != bounded else{return}
+        // A later search edit also cancels an Enter buffered during loading.
+        switcherSearchBegan?()
+        query=bounded
+        if loadingWindows{desiredStartOffset=0;pendingSteps=0}
+        let rows=filtered
+        if !rows.contains(where:{$0.id==selected}){selected=rows.first?.id}
+    }
+    func leaveSwitcherSearch(){switcherSearchActive=false}
+    func moveSwitcherSelection(_ direction:SwitcherArrow){
+        guard page == .windows,!loadingWindows else{return}
+        let rows=filtered
+        let columns=SwitcherGrid.columns(count:rows.count,width:switcherGridWidth,style:switcherStyle,thumbnailPercent:switcherThumbnailPercent)
+        if let index=SwitcherSpatialNavigation.index(current:rows.firstIndex(where:{$0.id==selected}),direction:direction,count:rows.count,columns:columns){
+            selected=rows[index].id;switcherNavigationRevision &+= 1
+        }
+    }
     func cycle(_ delta:Int){
         // Buffer the step before computing/filtering/sorting any old catalog.
         // The current generation's completed query applies each step exactly once.
         if loadingWindows {pendingSteps=SwitcherSelection.accumulate(pendingSteps,delta:delta);return}
         let a=filtered
         let current=a.firstIndex(where:{$0.id==selected}) ?? 0
-        if let index=SwitcherSelection.index(start:current,steps:delta,count:a.count){selected=a[index].id}
+        if let index=SwitcherSelection.index(start:current,steps:delta,count:a.count){selected=a[index].id;switcherNavigationRevision &+= 1}
     }
     func focusSelection(){
         guard !loadingWindows else{return}
         let a=filtered
-        if let w=a.first(where:{$0.id==selected}) ?? a.first{focus(w)}
+        if let w=a.first(where:{$0.id==selected}){focus(w)}
     }
     func focus(_ w:WindowEntry){
         if fixture{
@@ -987,12 +1196,18 @@ extension Placement {
         }
         return report(engine.place(w,placement,gap:gap))
     }
-    func moveCustom(){
-        guard !fixture else{return}
+    func moveCustom(){_ = applyCustomFraction(customFrame,fromMenu:false)}
+    @discardableResult func applyCustomPreview()->Bool{applyCustomFraction(customPreview,fromMenu:false)}
+    @discardableResult func applyWindowPreset(_ id:UUID,fromMenu:Bool)->Bool{
+        guard let preset=windowPresets.first(where:{$0.id==id}) else{return false}
+        return applyCustomFraction(preset.fraction,fromMenu:fromMenu)
+    }
+    private func applyCustomFraction(_ fraction:FractionFrame,fromMenu:Bool)->Bool{
+        guard !fixture,fraction.valid else{return false}
         refreshPermissions()
-        guard trusted else{message=missingWindowAccessMessage;return}
-        guard let w=target() else{message=L("No accessible target window.","Нет доступного окна.");return}
-        report(engine.custom(w,.init(x:customX,y:customY,width:customW,height:customH),gap:gap))
+        guard trusted else{message=missingWindowAccessMessage;return false}
+        guard let w=(fromMenu ? engine.focused():target()) else{message=L("No accessible target window.","Нет доступного окна.");return false}
+        return report(engine.custom(w,fraction,gap:gap))
     }
     @discardableResult func report(_ ok:Bool)->Bool{
         message=ok ? L("Window updated.","Окно изменено.") : L("Window could not reach this position. Check app-specific access, full screen or size constraints.","Не удалось разместить окно. Проверьте доступ к этому приложению, полноэкранный режим и ограничения размеров.")
@@ -1004,13 +1219,33 @@ extension Placement {
         guard !layout.slots.isEmpty else {message=L("No eligible windows to save.","Нет подходящих окон для сохранения.");return}
         layouts.append(layout);message=L("Layout saved.","Раскладка сохранена.")
     }
-    func apply(_ layout:SavedLayout) {
-        guard !fixture else{return}
-        refreshPermissions();guard trusted else{message=missingWindowAccessMessage;return}
-        let (moved,skipped)=engine.applyLayout(layout,entries:windows)
-        message=L("Moved: \(moved). Skipped: \(skipped).","Размещено: \(moved). Пропущено: \(skipped).")
+    func apply(_ layout:SavedLayout) { applySavedLayout(layout.id) }
+    // A menu can be used while the settings catalog is closed/empty. Query
+    // once on explicit apply, re-check permission and the saved record, then
+    // delegate the same exact window/display matching to WindowEngine.
+    func applySavedLayout(_ id:UUID,completion:((Bool)->Void)?=nil){
+        guard !fixture else{completion?(false);return}
+        guard !applyingSavedLayout else{message=L("A layout is already being applied.","Раскладка уже применяется.");completion?(false);return}
+        refreshPermissions();guard trusted else{message=missingWindowAccessMessage;completion?(false);return}
+        guard let saved=layouts.first(where:{$0.id==id}) else{completion?(false);return}
+        applyingSavedLayout=true
+        engine.list{[weak self] entries in
+            guard let self else{return}
+            self.applyingSavedLayout=false
+            self.refreshPermissions()
+            guard self.trusted,self.layouts.contains(saved) else{
+                self.message=self.trusted ? L("Saved layout is no longer available.","Сохранённая раскладка больше недоступна."):self.missingWindowAccessMessage
+                completion?(false);return
+            }
+            let (moved,skipped)=self.engine.applyLayout(saved,entries:entries)
+            self.message=L("Moved: \(moved). Skipped: \(skipped).","Размещено: \(moved). Пропущено: \(skipped).")
+            completion?(moved>0 && skipped==0)
+        }
     }
     func open(_ app:AppEntry){
+#if ATLAS_LAUNCHER_QA
+        if fixture{qaLauncherActivationID=app.id}
+#endif
         guard !fixture,apps.contains(where:{$0.id==app.id}),app.path.hasSuffix(".app"),
               FileManager.default.fileExists(atPath:app.path) else{return}
         let config=NSWorkspace.OpenConfiguration();config.activates=true
@@ -1032,8 +1267,8 @@ extension Placement {
     func moveApp(_ source:String,before target:String){
         _=dropLauncherItem("app:"+source,on:"app:"+target,zone:.before)
     }
-    func favorite(_ app:AppEntry){if organizer.favorites.contains(app.id){organizer.favorites.remove(app.id)}else{organizer.favorites.insert(app.id)}}
-    func hideApp(_ app:AppEntry){if organizer.hidden.contains(app.id){organizer.hidden.remove(app.id)}else{organizer.hidden.insert(app.id)}}
+    func favorite(_ app:AppEntry){var next=organizer;if next.favorites.contains(app.id){next.favorites.remove(app.id)}else{next.favorites.insert(app.id)};commitLauncherOrganizer(next)}
+    func hideApp(_ app:AppEntry){var next=organizer;if next.hidden.contains(app.id){next.hidden.remove(app.id)}else{next.hidden.insert(app.id)};commitLauncherOrganizer(next)}
     func assign(_ app:AppEntry,folder:String){
         let trimmed=folder.trimmingCharacters(in:.whitespacesAndNewlines)
         let destination=trimmed.isEmpty ? nil:LauncherLayoutEdit.normalizedFolderName(String(trimmed.prefix(60)))
@@ -1045,10 +1280,10 @@ extension Placement {
         let sparse=before.freeSlots.map{_ in mixed}
         guard let next=LauncherLayoutEdit.assignMembership(app.id,to:destination,organizer:before,
                                                            mixedItems:mixed,sparseItems:sparse) else{return}
-        organizer=next
+        commitLauncherOrganizer(next)
         if let selectedFolder,!organizer.folders.values.contains(selectedFolder){self.selectedFolder=nil;query="";resetLauncherPosition()}
     }
-    func alias(_ app:AppEntry,name:String){let n=name.trimmingCharacters(in:.whitespacesAndNewlines);if n.isEmpty{organizer.aliases.removeValue(forKey:app.id)}else{organizer.aliases[app.id]=String(n.prefix(80))}}
+    func alias(_ app:AppEntry,name:String){let n=name.trimmingCharacters(in:.whitespacesAndNewlines);var next=organizer;if n.isEmpty{next.aliases.removeValue(forKey:app.id)}else{next.aliases[app.id]=String(n.prefix(80))};commitLauncherOrganizer(next)}
     private static func examplePreview(index:Int,title:String)->NSImage {
         let size=NSSize(width:320,height:200)
         return NSImage(size:size,flipped:false){rect in

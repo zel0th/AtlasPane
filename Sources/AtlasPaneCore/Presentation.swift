@@ -90,8 +90,8 @@ public enum SwitcherGrid {
         let rows=(n-1)/cols+1
         let minimum:CGFloat=style == .thumbnails ? max(240,340*SwitcherThumbnailSize.scale(thumbnailPercent)):340
         let width:CGFloat=style == .titles ? 560:max(minimum,CGFloat(cols)*ideal+24)
-        let row:CGFloat=style == .icons ? 116:(style == .titles ? 44:52+previewHeight(thumbnailPercent:thumbnailPercent))
-        let sizeControls:CGFloat=style == .thumbnails && count>0 ? 30:0
+        let row:CGFloat=style == .icons ? 150:(style == .titles ? 58:76+previewHeight(thumbnailPercent:thumbnailPercent))
+        let sizeControls:CGFloat=style == .thumbnails && count>0 ? 50:0
         return CGSize(width:min(maxWidth,width),height:min(maxHeight,min(CGFloat(rows),style == .titles ? 9:3)*row+52+sizeControls+(searchable ? 38:0)))
     }
 }

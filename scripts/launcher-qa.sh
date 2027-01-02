@@ -65,6 +65,10 @@ def verify_adaptive(adaptive,directory,language):
 verify_adaptive(launcher.get("adaptivePreferences",{}),root,"en")
 ru=root/"preferences-ru"
 verify_adaptive(json.loads((ru/"adaptive-report.json").read_text()),ru,"ru")
+recorder=launcher.get("editableShortcutRecorder",{})
+assert recorder.get("outcome")=="pass_owned_recorder_validation_and_registration",recorder
+for key in ("focusedRecorder","actualDuplicateRejected","actualChordRecorded","actualCarbonRegistration","actualEscapePreservedBinding","clearUnassigns","defaultRestores"):
+    assert recorder.get(key) is True,(key,recorder)
 settings=launcher.get("settingsF4",{})
 assert settings.get("outcome")=="pass_persistent_preferences_and_owned_standard_F4", settings
 assert settings.get("route") in ("consuming_standard_F4","Carbon_standard_F4"), settings
@@ -82,6 +86,12 @@ assert launcher.get("menuBarAppInactiveAfterOwnHide") is True, launcher
 assert launcher.get("menuBarScopedAboveMenuLevel") is True and launcher.get("presentationOptionsUnchanged") is True, launcher
 assert launcher.get("menuBarStackingOutcome")!="fail_menu_layer_order", launcher
 assert launcher.get("pagedFolderOutcome")=="pass_folder_page_and_reset", launcher
+assert launcher.get("keyboardEditOutcome")=="pass_owned_keyboard_selection_group_undo_pages_reveal",launcher
+assert launcher.get("keyboardEditCaptured") is True and (root/"launcher-keyboard-edit.png").stat().st_size>4096,launcher
+for key in ("keyboardFolderAndActivation","keyboardSearchActivation","keyboardMultiSelection","keyboardGroupActionAccepted","keyboardUndoExact","keyboardPageCrossing","keyboardHiddenReveal"):
+    assert launcher.get(key) is True,(key,launcher)
+for key in ("keyboardSearchField","keyboardClearSearch","keyboardEditButton","keyboardGroupAction","keyboardUndoAction","keyboardHiddenEdit","keyboardRevealAction"):
+    assert launcher.get(key,{}).get("deliveredOwnedPanel") is True,(key,launcher)
 assert launcher.get("hiddenOutcome")=="pass_hidden_only_restore_back_escape", launcher
 assert launcher.get("hiddenOnlyFullscreen") is True and launcher.get("hiddenRestoreAndReturnToWindow") is True and launcher.get("hiddenEscapeReturnedToLauncher") is True, launcher
 assert launcher.get("nativeDragOutcome")=="pass_pointer_create_join_and_edge_reorder", launcher

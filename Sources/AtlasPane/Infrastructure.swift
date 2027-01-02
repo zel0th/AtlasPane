@@ -17,36 +17,32 @@ extension SwitcherShortcut {
 }
 enum Command: UInt32,CaseIterable {
     case windows=1, launcher, layout, left, right, top, bottom, maximize, restore, nextDisplay, previousDisplay, windowsBack, launcherF4, shrink, enlarge
+    case upperLeft,upperRight,lowerLeft,lowerRight,leftThird,middleThird,rightThird,leftTwoThirds,rightTwoThirds,center
     var placement:Placement? {
         switch self {
         case .left:return .left;case .right:return .right;case .top:return .top;case .bottom:return .bottom
         case .maximize:return .maximize;case .restore:return .restore;case .nextDisplay:return .nextDisplay
-        case .previousDisplay:return .previousDisplay;case .shrink:return .shrink;case .enlarge:return .enlarge;default:return nil
+        case .previousDisplay:return .previousDisplay;case .shrink:return .shrink;case .enlarge:return .enlarge
+        case .upperLeft:return .upperLeft;case .upperRight:return .upperRight;case .lowerLeft:return .lowerLeft;case .lowerRight:return .lowerRight
+        case .leftThird:return .leftThird;case .middleThird:return .middleThird;case .rightThird:return .rightThird
+        case .leftTwoThirds:return .leftTwoThirds;case .rightTwoThirds:return .rightTwoThirds;case .center:return .center;default:return nil
         }
     }
 }
-struct Shortcut {
-    let command:Command,key:UInt32,modifiers:UInt32
-    // Keep the registered Carbon keycode and its human-readable hint together.
-    static let placements:[(binding:Shortcut,label:String)]={
-        let opt=UInt32(optionKey),ctrl=UInt32(controlKey),cmd=UInt32(cmdKey)
-        let base=ctrl|opt
-        return [
-            (.init(command:.left,key:UInt32(kVK_LeftArrow),modifiers:base),"⌃⌥←"),
-            (.init(command:.right,key:UInt32(kVK_RightArrow),modifiers:base),"⌃⌥→"),
-            (.init(command:.top,key:UInt32(kVK_UpArrow),modifiers:base),"⌃⌥↑"),
-            (.init(command:.bottom,key:UInt32(kVK_DownArrow),modifiers:base),"⌃⌥↓"),
-            (.init(command:.maximize,key:UInt32(kVK_Return),modifiers:base),"⌃⌥↩"),
-            (.init(command:.restore,key:UInt32(kVK_Delete),modifiers:base),"⌃⌥⌫"),
-            (.init(command:.nextDisplay,key:UInt32(kVK_RightArrow),modifiers:base|cmd),"⌘⌃⌥→"),
-            (.init(command:.previousDisplay,key:UInt32(kVK_LeftArrow),modifiers:base|cmd),"⌘⌃⌥←"),
-            (.init(command:.shrink,key:UInt32(kVK_ANSI_Minus),modifiers:base),"⌃⌥−"),
-            (.init(command:.enlarge,key:UInt32(kVK_ANSI_Equal),modifiers:base),"⌃⌥=")
-        ]
-    }()
+extension Command {
+    init?(action:ShortcutAction){
+        switch action{case .launcher:self = .launcher;case .layout:self = .layout
+        default:guard let p=action.placement,let value=Self.allCases.first(where:{$0.placement==p}) else{return nil};self=value}
+    }
 }
+extension ShortcutAction {
+    var title:String{
+        switch self{case .launcher:return L("Application launcher","Меню приложений");case .layout:return L("Open layout settings","Настройки раскладок");default:return placement?.text ?? rawValue}
+    }
+}
+struct Shortcut {let command:Command,key:UInt32,modifiers:UInt32}
 extension Placement {
-    var shortcutLabel:String?{Shortcut.placements.first(where:{$0.binding.command.placement == self})?.label}
+    var shortcutLabel:String?{ShortcutAction(rawValue:rawValue)?.defaults?.label}
     var shortcutHint:String{shortcutLabel ?? L("No shortcut assigned","Сочетание не назначено")}
 }
 final class HotKeys {
@@ -56,7 +52,7 @@ final class HotKeys {
     private let onPress:(Command)->Void
     init(onPress:@escaping(Command)->Void){self.onPress=onPress}
     deinit{stop()}
-    @discardableResult func start(shortcut:SwitcherShortcut,launcherF4:Bool=false,switcherOnly:Bool=false,launcherF4Only:Bool=false)->Int {
+    @discardableResult func start(shortcut:SwitcherShortcut,launcherF4:Bool=false,switcherOnly:Bool=false,launcherF4Only:Bool=false,profile:ShortcutProfile=ShortcutProfile(),onlyAction:ShortcutAction?=nil)->Int {
         stop()
         var spec=EventTypeSpec(eventClass:OSType(kEventClassKeyboard),eventKind:UInt32(kEventHotKeyPressed))
         let code=InstallEventHandler(GetApplicationEventTarget(),{ _,event,userData in
@@ -70,17 +66,19 @@ final class HotKeys {
             return noErr
         },1,&spec,Unmanaged.passUnretained(self).toOpaque(),&handler)
         guard code==noErr else{return Command.allCases.count}
-        let opt=UInt32(optionKey), ctrl=UInt32(controlKey), cmd=UInt32(cmdKey), shift=UInt32(shiftKey)
+        let opt=UInt32(optionKey), ctrl=UInt32(controlKey), shift=UInt32(shiftKey)
         let switcherModifiers=shortcut == .controlOption ? ctrl|opt : opt
         var shortcutList:[Shortcut]=[
             .init(command:.windows,key:UInt32(kVK_Tab),modifiers:switcherModifiers),
-            .init(command:.windowsBack,key:UInt32(kVK_Tab),modifiers:switcherModifiers|shift),
-            .init(command:.launcher,key:UInt32(kVK_Space),modifiers:ctrl|opt),
-            .init(command:.layout,key:UInt32(kVK_ANSI_L),modifiers:ctrl|opt)]
-        shortcutList.append(contentsOf:Shortcut.placements.map{ $0.binding })
+            .init(command:.windowsBack,key:UInt32(kVK_Tab),modifiers:switcherModifiers|shift)]
+        shortcutList.append(contentsOf:ShortcutAction.allCases.compactMap{action->Shortcut? in
+            guard let command=Command(action:action),let chord=profile.binding(action) else{return nil}
+            return .init(command:command,key:chord.key,modifiers:chord.modifiers)
+        })
         if launcherF4 {shortcutList.append(.init(command:.launcherF4,key:UInt32(kVK_F4),modifiers:0))}
         if switcherOnly {shortcutList=shortcutList.filter{$0.command == .windows || $0.command == .windowsBack}}
         if launcherF4Only {shortcutList=shortcutList.filter{$0.command == .launcherF4}}
+        if let onlyAction{guard let command=Command(action:onlyAction) else{stop();return 1};shortcutList=shortcutList.filter{$0.command==command}}
         // Command-Tab is owned by macOS, not a Carbon registration. Only
         // the explicit Command mode installs the isolated event tap below.
         if shortcut == .command {shortcutList.removeAll{$0.command == .windows || $0.command == .windowsBack}}

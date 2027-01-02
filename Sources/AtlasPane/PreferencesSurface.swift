@@ -17,6 +17,18 @@ enum PreferenceSection:String,CaseIterable,Hashable,Identifiable {
         case .launcherBehavior:return L("Behavior & layout data","Поведение и макет")
         }
     }
+    var searchTerms:[String]{
+        switch self{
+        case .general:return [L("Permissions, Accessibility, Window management, Screen recording, Input monitoring, Login items, global shortcuts","Разрешения, универсальный доступ, управление окнами, запись экрана, мониторинг ввода, запуск, сочетания")]
+        case .switcher:return [L("Window switcher, thumbnails, style, hold to switch, Command-Tab, Option-Tab", "Переключатель окон, миниатюры, оформление, стиль, клавиши, сочетания, Command-Tab, Option-Tab")]
+        case .filters:return [L("Excluded apps, hidden windows, minimized windows, sort", "Исключённые приложения, фильтры, скрытые, свёрнутые окна, сортировка")]
+        case .layouts:return [L("Resize, center, move, halves, fullscreen, layouts, restore, saved layouts", "Раскладки, размеры, центр, половина, перемещение, восстановление, шаблоны, окна")]
+        case .snapping:return [L("Record shortcuts, default, reset, change key, window placement, snap, gap", "Запись сочетаний, назначить, клавиатура, горячие клавиши, изменить, сброс, привязка, отступы")]
+        case .launcher:return [L("Application launcher, full screen, grid, icon size, wallpaper, layout, folders", "Меню приложений, полноэкранный, сетка, значки, обои, фон, папки")]
+        case .apps:return [L("Application sources, hidden applications, folders", "Источники приложений, скрытые приложения, папки")]
+        case .launcherBehavior:return [L("F4, Fn+F4, Spotlight, launcher shortcut, resume, import, export, backup", "F4, Fn+F4, Spotlight, сочетание меню, поведение, импорт, экспорт, резервная копия")]
+        }
+    }
     var symbol:String {
         switch self{
         case .general:return "gearshape"
@@ -64,6 +76,9 @@ private extension View {
 struct PreferencesSurface:View {
     @ObservedObject var model:AtlasModel
     @State private var layoutName=""
+    @State private var presetName=""
+    @State private var workspacePreviewID:UUID?
+    @State private var settingsSearch=""
     var body:some View {
         GeometryReader{geo in
             let sidebarWidth=min(260,max(176,geo.size.width*0.25))
@@ -89,12 +104,20 @@ struct PreferencesSurface:View {
                     .background(.thinMaterial).preferenceProbe("sidebar",model:model)
                 Divider()
                 VStack(alignment:.leading,spacing:0){
-                    Text(model.preferenceSection.title).font(.title2.weight(.semibold))
-                        .fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading)
-                        .padding(.horizontal,18).padding(.top,16).padding(.bottom,12)
+                    VStack(alignment:.leading,spacing:9){
+                        HStack(spacing:8){
+                            Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                            TextField(L("Search settings","Поиск в настройках"),text:$settingsSearch)
+                                .textFieldStyle(.plain).accessibilityIdentifier("preferences.search")
+                            if !settingsSearch.isEmpty{Button{settingsSearch=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.borderless)}
+                        }.padding(8).background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:8))
+                        Text(settingsSearch.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ? model.preferenceSection.title:L("Search results","Результаты поиска"))
+                            .font(.title2.weight(.semibold)).fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading)
+                    }.padding(.horizontal,18).padding(.top,16).padding(.bottom,12)
                     ScrollView {
                         VStack(alignment:.leading,spacing:18){
-                            switch model.preferenceSection{
+                            if !settingsSearch.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty{searchResults}
+                            else{switch model.preferenceSection{
                             case .general:generalSection
                             case .switcher:switcherSection
                             case .filters:filtersSection
@@ -103,7 +126,7 @@ struct PreferencesSurface:View {
                             case .launcher:launcherSection
                             case .apps:appSection
                             case .launcherBehavior:behaviorSection
-                            }
+                            }}
                         }.toggleStyle(.switch).frame(maxWidth:.infinity,alignment:.leading)
                             .preferenceProbe("content."+model.preferenceSection.rawValue,model:model)
                             .padding(.horizontal,18).padding(.bottom,18)
@@ -120,19 +143,35 @@ struct PreferencesSurface:View {
         }.coordinateSpace(name:"atlas.preferences")
             .background(Color(nsColor:.windowBackgroundColor))
             .onAppear{loadSection()}
-            .onChange(of:model.preferenceSection){_,_ in model.message="";loadSection()}
+            .onChange(of:model.preferenceSection){_,_ in model.cancelShortcutRecording();model.message="";loadSection()}
+            .onChange(of:settingsSearch){_,_ in model.cancelShortcutRecording()}
+            .onDisappear{model.cancelShortcutRecording()}
     }
     private func heading(_ title:String)->some View {
         Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.leading,10).padding(.top,7)
     }
     private func nav(_ section:PreferenceSection)->some View{
-        Button{model.preferenceSection=section}label:{
+        Button{settingsSearch="";model.preferenceSection=section}label:{
             Label(section.title,systemImage:section.symbol).font(.system(size:12,weight:model.preferenceSection==section ? .semibold:.regular))
                 .frame(maxWidth:.infinity,alignment:.leading).padding(9)
                 .foregroundStyle(model.preferenceSection==section ? Color.accentColor:Color.primary)
                 .background(model.preferenceSection==section ? Color.accentColor.opacity(0.13):Color.clear,in:RoundedRectangle(cornerRadius:8))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain)
+    }
+    private var searchResults:some View {
+        let matched=PreferenceSection.allCases.filter{SettingsSearch.matches(query:settingsSearch,fields:[$0.title]+$0.searchTerms)}
+        return VStack(alignment:.leading,spacing:10){
+            if matched.isEmpty{Text(L("No matching settings","Настройки не найдены")).foregroundStyle(.secondary)}
+            ForEach(matched){section in
+                Button{settingsSearch="";model.preferenceSection=section}label:{
+                    HStack(alignment:.top,spacing:10){Image(systemName:section.symbol).frame(width:22)
+                        VStack(alignment:.leading,spacing:4){Text(section.title).font(.headline);Text(section.searchTerms.joined(separator:" · ")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)}
+                        Spacer(minLength:4);Image(systemName:"chevron.right").foregroundStyle(.secondary)
+                    }.padding(10).frame(maxWidth:.infinity,alignment:.leading).background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:8))
+                }.buttonStyle(.plain).accessibilityIdentifier("preferences.search.result."+section.rawValue)
+            }
+        }.frame(maxWidth:.infinity,alignment:.leading)
     }
     private func loadSection(){
         if model.preferenceSection == .general{model.refreshLoginItem();model.refreshPermissions()}
@@ -141,13 +180,20 @@ struct PreferencesSurface:View {
     }
     @ViewBuilder private var generalSection:some View{
         PreferenceCard(L("Permissions","Разрешения")){
-            permissionRow(model.windowAccessTitle,detail:model.windowAccessDetail,kind:.accessibility,granted:model.trusted,request:model.requestAX,settings:model.openAXSettings)
-            permissionRow(L("Window management","Управление окнами"),detail:L("Uses the same access; only authorized apps can be controlled.","Использует тот же доступ; управление только разрешёнными приложениями."),kind:.accessibility,granted:model.trusted,request:model.requestAX,settings:model.openAXSettings)
-            permissionRow(L("Screen recording (optional)","Запись экрана (необязательно)"),detail:model.screenAccessDetail,kind:.screenCapture,granted:model.screenGranted,request:model.requestScreen,settings:model.openScreenSettings)
-            Toggle(L("Show window thumbnails","Показывать миниатюры окон"),isOn:$model.captureEnabled)
-            if model.switcherShortcut == .command || model.launcherF4 {
-                permissionRow(L("Input Monitoring (optional)","Мониторинг ввода (необязательно)"),detail:L("Optional for Command-Tab and standard F4 interception.","Для необязательного перехвата ⌘Tab и обычной клавиши F4."),kind:.inputMonitoring,granted:model.inputGranted,request:model.requestInput,settings:model.openInputSettings)
+            Text(L("The launcher works without permissions. Window features use only the access you grant in macOS.","Меню приложений работает без разрешений. Функции окон используют только предоставленный в macOS доступ.")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            permissionRow(L("Switch and arrange windows","Переключение и управление окнами"),detail:model.windowAccessScope.permitsWindowActions ? model.windowAccessDetail:model.windowAccessShortDetail,kind:.accessibility,granted:model.trusted,request:model.requestAX,settings:model.openAXSettings)
+            if model.windowAccessScope != .allApplications{
+                Text(L("Global title-bar snapping and Command-Tab interception require wider verified access. Layout commands still work for authorized apps.","Глобальная привязка за заголовок и перехват ⌘Tab требуют более широкого подтверждённого доступа. Раскладки работают для разрешённых приложений.")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
+            Divider()
+            Toggle(L("Show window thumbnails","Показывать миниатюры окон"),isOn:$model.captureEnabled)
+            if model.captureEnabled{
+                permissionRow(L("Screen recording · previews only","Запись экрана · только миниатюры"),detail:model.screenGranted ? L("Temporary previews, never saved to disk.","Временные миниатюры не сохраняются на диск."):model.screenAccessDetail,kind:.screenCapture,granted:model.screenGranted,request:model.requestScreen,settings:model.openScreenSettings)
+            }else{Text(L("Previews are disabled; the switcher can show app icons.","Миниатюры выключены; переключатель показывает значки приложений.")).font(.caption).foregroundStyle(.secondary)}
+            Divider()
+            if model.keysEnabled && (model.switcherShortcut == .command || model.launcherF4){
+                permissionRow(L("Input Monitoring · optional interception","Мониторинг ввода · необязательный перехват"),detail:L("Only for your selected Command-Tab or standard F4 route. Other keys are not recorded.","Только для выбранного ⌘Tab или обычной F4. Другие клавиши не записываются."),kind:.inputMonitoring,granted:model.inputGranted,request:model.requestInput,settings:model.openInputSettings)
+            }else{Text(L("Input Monitoring is not needed for the current shortcut mode.","Для текущего режима сочетаний мониторинг ввода не требуется.")).font(.caption).foregroundStyle(.secondary)}
             Button(L("Refresh permissions","Проверить разрешения")){model.checkPermissions()}
         }
         PreferenceCard(L("Launch","Запуск")){
@@ -169,15 +215,16 @@ struct PreferencesSurface:View {
     private func permissionRow(_ title:String,detail:String,kind:PrivacyPermission,granted:Bool,request:@escaping()->Void,settings:@escaping()->Void)->some View {
         let allGranted=kind == .accessibility ? model.windowAccessScope == .allApplications:granted
         let partial=kind == .accessibility && model.windowAccessScope == .selectedApplications
-        let status=kind == .accessibility ? model.windowAccessStatus:(granted ? L("Granted","Разрешено"):L("Not confirmed","Не подтверждено"))
+        let status=kind == .accessibility ? model.windowAccessStatus:(granted ? L("Granted","Разрешено"):L("Unavailable until granted","Недоступно без разрешения"))
+        let tint:Color=allGranted ? .green:(partial ? .orange:.secondary)
         return VStack(alignment:.leading,spacing:6){
             HStack(alignment:.top,spacing:10){
                 Image(systemName:allGranted ? "checkmark.circle.fill":(partial ? "exclamationmark.circle":"lock.shield"))
-                    .foregroundStyle(allGranted ? Color.green:(partial ? Color.orange:Color.secondary))
+                    .foregroundStyle(tint)
                     .frame(width:18).accessibilityHidden(true)
                 VStack(alignment:.leading,spacing:4){
                     Text(title).fixedSize(horizontal:false,vertical:true)
-                    Text(status).font(.caption).foregroundStyle(allGranted ? Color.green:(partial ? Color.orange:Color.secondary))
+                    Text(status).font(.caption).foregroundStyle(tint)
                     Text(detail).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal:false,vertical:true)
                 }.frame(maxWidth:.infinity,alignment:.leading)
@@ -210,14 +257,17 @@ struct PreferencesSurface:View {
             Toggle(L("Capture thumbnails while the switcher is visible","Создавать миниатюры при открытом переключателе"),isOn:$model.captureEnabled)
             Text(L("Thumbnails require optional screen recording permission.","Для миниатюр требуется отдельное разрешение записи экрана.")).font(.caption).foregroundStyle(.secondary)
             if model.captureEnabled && !model.screenGranted {
-                if model.canRequest(.screenCapture){Button(L("Request screen recording","Запросить запись экрана")){model.requestScreen()}}
-                Button(L("Open screen recording settings","Открыть настройки записи экрана")){model.openScreenSettings()}
-                Text(model.screenAccessDetail).font(.caption).foregroundStyle(.secondary)
+                Button(L("Open permissions","Открыть разрешения")){model.preferenceSection = .general}
             }
         }
         PreferenceCard(L("Controls","Управление")){
             Picker(L("Switcher shortcut","Сочетание переключателя"),selection:$model.switcherShortcut){
                 ForEach(SwitcherShortcut.allCases,id:\.self){mode in Text(mode.label).tag(mode)}
+            }
+            if model.keysEnabled && model.switcherRouteRegistered{
+                Label(L("Window cycling registered","Переключение окон зарегистрировано"),systemImage:"checkmark.circle.fill").foregroundStyle(.green).font(.caption)
+            }else if model.keysEnabled && model.switcherShortcut != .command && !model.fixture{
+                Label(L("Window cycling shortcut unavailable. Another app may own it.","Сочетание переключения недоступно. Его могло занять другое приложение."),systemImage:"exclamationmark.circle").foregroundStyle(.orange).font(.caption)
             }
             if model.switcherShortcut == .command {
                 Text(L("Command-Tab replaces the macOS switcher only while AtlasPane is running and authorized. Protected input or system restrictions may keep the macOS switcher active.","⌘Tab заменяет переключатель macOS только при запущенном AtlasPane с разрешениями. При защищённом вводе или ограничениях системы может работать системный переключатель.")).font(.caption).foregroundStyle(.secondary)
@@ -296,19 +346,23 @@ struct PreferencesSurface:View {
             if model.windowAccessScope != .allApplications{
                 Text(model.trusted ? L("Only authorized apps are shown.","Показаны только разрешённые приложения."):model.windowAccessShortDetail)
                     .font(.caption).foregroundStyle(.secondary)
-                if model.canRequest(.accessibility){Button(L("Request Accessibility","Запросить управление окнами")){model.requestAX()}}
-                Button(model.usesGranularAX ? L("Choose apps in Settings","Выбрать приложения в настройках"):L("Open Accessibility settings","Открыть настройки управления окнами")){model.openAXSettings()}
+                Button(L("Open permissions","Открыть разрешения")){model.preferenceSection = .general}
             }
+            Text(L("Choose a standard layout to preview it, then apply below.","Выберите стандартную раскладку для предпросмотра, затем примените её ниже."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             LazyVGrid(columns:[GridItem(.adaptive(minimum:88,maximum:190),spacing:8)],spacing:8){
                 ForEach(Placement.grid){p in
-                    Button{model.move(p)}label:{
+                    Button{if let f=p.fraction{model.setCustomFrame(f)}}label:{
                         VStack(spacing:4){
                             LayoutGlyph(fraction:p.fraction!).frame(width:44,height:28)
                             Text(p.text).font(.caption).lineLimit(2).multilineTextAlignment(.center)
-                            Text(p.shortcutLabel ?? "—").font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            Text(model.shortcutLabel(p) ?? "—").font(.caption2.monospaced()).foregroundStyle(.secondary)
                         }
                         .frame(maxWidth:.infinity,minHeight:76).padding(5).background(.quaternary,in:RoundedRectangle(cornerRadius:8))
-                    }.buttonStyle(.plain).disabled(!model.trusted).help(p.shortcutHint)
+                        .overlay{RoundedRectangle(cornerRadius:8).strokeBorder(model.customPreview==p.fraction ? Color.accentColor:Color.clear,lineWidth:2)}
+                    }.buttonStyle(.plain).help(model.shortcutHint(p))
+                        .accessibilityLabel(L("Preview ","Предпросмотр: ")+p.text)
+                        .accessibilityAddTraits(model.customPreview==p.fraction ? .isSelected:[])
                 }
             }
             Text(L("— means no shortcut is assigned. Configured shortcuts work when global shortcuts are enabled and available.",
@@ -316,10 +370,19 @@ struct PreferencesSurface:View {
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             LazyVGrid(columns:[GridItem(.adaptive(minimum:118,maximum:280),spacing:8)],spacing:8){
                 ForEach([Placement.previousDisplay,.nextDisplay,.restore]){p in
-                    Button{model.move(p)}label:{VStack(spacing:2){Text(p.text).multilineTextAlignment(.center);Text(p.shortcutHint).font(.caption2.monospaced()).foregroundStyle(.secondary)}}
+                    Button{model.move(p)}label:{VStack(spacing:2){Text(p.text).multilineTextAlignment(.center);Text(model.shortcutHint(p)).font(.caption2.monospaced()).foregroundStyle(.secondary)}}
                         .disabled(!model.trusted)
                 }
             }
+        }
+        PreferenceCard(L("Placement preview","Предпросмотр размещения")){
+            LayoutProportionEditor(fraction:model.customFrame,change:model.setCustomFrame)
+            Text(L("The preview shows proportional placement before applying. Window gaps and the target app’s size limits may affect the final frame.",
+                   "Предпросмотр показывает пропорции до применения. Отступы и ограничения размеров приложения влияют на итоговое окно."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            Button(L("Apply preview","Применить раскладку")){model.applyCustomPreview()}
+                .buttonStyle(.borderedProminent).disabled(!model.trusted)
+                .accessibilityIdentifier("preferences.layouts.applyPreview")
         }
         PreferenceCard(L("Resize around the center","Размер относительно центра")){
             LazyVGrid(columns:[GridItem(.adaptive(minimum:144,maximum:280),spacing:8)],spacing:8){
@@ -327,7 +390,7 @@ struct PreferencesSurface:View {
                     Button{model.move(p)}label:{
                         HStack{
                             Image(systemName:p.menuSymbol)
-                            VStack(alignment:.leading,spacing:2){Text(p.text);Text(p.shortcutHint).font(.caption2.monospaced()).foregroundStyle(.secondary)}
+                            VStack(alignment:.leading,spacing:2){Text(p.text);Text(model.shortcutHint(p)).font(.caption2.monospaced()).foregroundStyle(.secondary)}
                         }
                     }.disabled(!model.trusted)
                 }
@@ -336,28 +399,80 @@ struct PreferencesSurface:View {
                    "Центр и пропорции окна сохраняются в пределах рабочей области экрана и ограничений приложения."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
-        PreferenceCard(L("Custom size & position","Свой размер и позиция")){
-            LazyVGrid(columns:[GridItem(.adaptive(minimum:72,maximum:150),spacing:10)],spacing:8){
-                field("X",value:$model.customX);field("Y",value:$model.customY)
-                field("W",value:$model.customW);field("H",value:$model.customH)
-            }
-            Button(L("Apply","Применить")){model.moveCustom()}.disabled(!FractionFrame(x:model.customX,y:model.customY,width:model.customW,height:model.customH).valid || !model.trusted)
-            Text(L("Fractions of the usable display; Y begins at top.","Доли рабочей области экрана, Y отсчитывается сверху.")).foregroundStyle(.secondary).font(.caption)
-        }
-        PreferenceCard(L("Saved layouts","Сохранённые раскладки")){
-            TextField(L("Layout name","Имя раскладки"),text:$layoutName)
-            Button(L("Save current","Сохранить текущую")){model.saveLayout(layoutName);layoutName=""}.disabled(layoutName.trimmingCharacters(in:.whitespaces).isEmpty || !model.trusted)
-            ForEach(model.layouts){layout in
-                HStack{Text(layout.name);Text("\(layout.slots.count)").foregroundStyle(.secondary);Spacer()
-                    Button(L("Apply","Применить")){model.apply(layout)}.disabled(!model.trusted)
-                    Button{model.layouts.removeAll{$0.id==layout.id}}label:{Image(systemName:"trash")}.buttonStyle(.borderless)
+        PreferenceCard(L("Reusable window presets","Сохранённые шаблоны окна")){
+            TextField(L("Preset name","Имя шаблона"),text:$presetName)
+            Button(L("Save preview as preset","Сохранить предпросмотр как шаблон")){
+                if model.saveWindowPreset(presetName){presetName=""}
+            }.disabled(presetName.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || presetName.trimmingCharacters(in:.whitespacesAndNewlines).count>96 || model.windowPresets.count>=40)
+            ForEach(model.windowPresets){preset in
+                VStack(alignment:.leading,spacing:6){
+                    HStack(alignment:.top,spacing:8){
+                        LayoutGlyph(fraction:preset.fraction).frame(width:42,height:28)
+                        Text(preset.name).fontWeight(.medium).fixedSize(horizontal:false,vertical:true)
+                        Spacer(minLength:0)
+                    }
+                    HStack(spacing:8){
+                        Button(L("Preview","Предпросмотр")){model.loadWindowPreset(preset.id)}
+                        favoriteLayoutButton(.init(.preset,id:preset.id),name:preset.name)
+                        Button{model.removeWindowPreset(preset.id)}label:{Image(systemName:"trash")}
+                            .buttonStyle(.borderless).accessibilityLabel(L("Delete preset: ","Удалить шаблон: ")+preset.name)
+                    }
                 }
+                Divider()
             }
-            Text(L("Only unique, existing windows and displays are matched.","Сопоставляются только однозначные открытые окна и экраны.")).font(.caption).foregroundStyle(.secondary)
+            Text(L("Star up to eight presets and workspaces for direct menu bar access.",
+                   "Отметьте звёздочкой до восьми шаблонов и раскладок для быстрого доступа из строки меню."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }
+        PreferenceCard(L("Saved workspaces","Сохранённые раскладки окон")){
+            TextField(L("Layout name","Имя раскладки"),text:$layoutName)
+            Button(L("Save current","Сохранить текущую")){model.saveLayout(layoutName);layoutName=""}
+                .disabled(layoutName.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || !model.trusted || model.loadingWindows || model.layouts.count>=40)
+            ForEach(model.layouts){layout in
+                VStack(alignment:.leading,spacing:6){
+                    Text(layout.name).fontWeight(.medium).fixedSize(horizontal:false,vertical:true)
+                    Text(L("\(layout.slots.count) saved windows","Окон в раскладке: \(layout.slots.count)"))
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing:8){
+                        Button(L("Preview","Предпросмотр")){workspacePreviewID=layout.id}
+                        favoriteLayoutButton(.init(.workspace,id:layout.id),name:layout.name)
+                        Button{model.removeSavedLayout(layout.id);if workspacePreviewID==layout.id{workspacePreviewID=nil}}label:{Image(systemName:"trash")}
+                            .buttonStyle(.borderless).accessibilityLabel(L("Delete workspace: ","Удалить раскладку: ")+layout.name)
+                    }
+                }
+                Divider()
+            }
+            if let layout=model.layouts.first(where:{$0.id==workspacePreviewID}){
+                Text(layout.name).font(.headline).fixedSize(horizontal:false,vertical:true)
+                ForEach(Array(layout.slots.prefix(16))){slot in
+                    HStack(alignment:.top,spacing:8){
+                        if slot.fraction.valid{LayoutGlyph(fraction:slot.fraction).frame(width:54,height:34)}
+                        VStack(alignment:.leading,spacing:2){
+                            Text(slot.title).fixedSize(horizontal:false,vertical:true)
+                            Text(L("Saved display: \(slot.displayIndex+1)","Сохранённый экран: \(slot.displayIndex+1)"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength:0)
+                    }
+                }
+                if layout.slots.count>16{
+                    Text(L("And \(layout.slots.count-16) more windows","И ещё окон: \(layout.slots.count-16)")).font(.caption).foregroundStyle(.secondary)
+                }
+                Button(L("Apply workspace","Применить раскладку окон")){model.apply(layout)}
+                    .buttonStyle(.borderedProminent).disabled(!model.trusted || model.applyingSavedLayout)
+            }
+            Text(L("The preview shows saved geometry. On apply, only unique existing windows and the exact saved displays are matched.",
+                   "Предпросмотр показывает сохранённую геометрию. При применении сопоставляются только однозначные открытые окна и точные сохранённые экраны."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
     }
-    private func field(_ label:String,value:Binding<Double>)->some View{
-        HStack{Text(label).font(.caption.bold());TextField(label,value:value,format:.number.precision(.fractionLength(2))).frame(minWidth:48,maxWidth:.infinity)}
+    private func favoriteLayoutButton(_ item:LayoutFavorite,name:String)->some View {
+        let favorite=model.isLayoutFavorite(item)
+        return Button{model.toggleLayoutFavorite(item)}label:{Image(systemName:favorite ? "star.fill":"star")}
+            .buttonStyle(.borderless).foregroundStyle(favorite ? Color.accentColor:Color.secondary)
+            .disabled(!favorite && model.layoutFavoriteCount>=LayoutFavoriteBook.limit)
+            .accessibilityLabel((favorite ? L("Remove favorite: ","Убрать из избранного: "):L("Add favorite: ","В избранное: "))+name)
+            .help(favorite ? L("Remove from menu favorites","Убрать из избранного меню"):L("Show directly in menu bar menu","Показать прямо в меню строки меню"))
     }
     @ViewBuilder private var snapSection:some View{
         PreferenceCard(L("Snap areas","Области привязки")){
@@ -381,13 +496,42 @@ struct PreferencesSurface:View {
                 Text(L("Some shortcut registrations are unavailable: ","Число недоступных сочетаний: ")+String(model.shortcutConflicts))
                     .font(.caption).foregroundStyle(.orange)
             }
-            ForEach(Placement.allCases.filter{$0.shortcutLabel != nil}){p in
-                shortcut(p.text,p.shortcutHint)
-            }
-            shortcut(L("Open layout settings","Настройки раскладок"),"⌃⌥L")
-            Text(L("Other placement commands have no assigned global shortcut. Use the menu or layout buttons.",
-                   "Для остальных раскладок сочетания не назначены. Используйте меню или кнопки раскладок."))
+            shortcutEditor
+            Text(L("Window cycling has dedicated Tab modes; standard F4 is configured under launcher behavior. All other global commands below are editable. Physical key positions use standard ANSI labels.","Для переключения окон предусмотрены отдельные режимы Tab; обычная F4 настраивается в поведении меню. Остальные глобальные команды можно менять. Обозначения клавиш соответствуют физическим позициям ANSI."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }
+    }
+    private var shortcutEditor:some View{
+        VStack(alignment:.leading,spacing:8){
+            Button(L("Reset all editable shortcuts","Сбросить все редактируемые сочетания")){model.resetCustomShortcuts()}
+                .disabled(model.recordingShortcut != nil)
+
+            ForEach(ShortcutAction.allCases){action in
+                shortcutEditorRow(action)
+                if action != ShortcutAction.allCases.last{Divider()}
+            }
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+    private func shortcutEditorRow(_ action:ShortcutAction)->some View{
+        let chord=model.shortcutLabel(action),recording=model.recordingShortcut==action
+        let state:String=chord==nil ? L("Not assigned","Не назначено"):model.recordingShortcut != nil ? L("Paused for recording","Пауза для записи"):!model.keysEnabled ? L("Global shortcuts off","Глобальные сочетания выключены"):model.fixture ? L("Fixture · not registered","Тест · не зарегистрировано"):model.registeredShortcutActions.contains(action) ? L("Registered","Зарегистрировано"):L("Unavailable","Недоступно")
+        let available=model.keysEnabled && model.recordingShortcut==nil && model.registeredShortcutActions.contains(action)
+        return VStack(alignment:.leading,spacing:6){
+            HStack(alignment:.top){VStack(alignment:.leading,spacing:3){Text(action.title).fixedSize(horizontal:false,vertical:true);Text(state).font(.caption).foregroundStyle(available ? Color.green:Color.secondary)};Spacer(minLength:4);Text(chord ?? "—").font(.body.monospaced()).foregroundStyle(.secondary)}
+            if model.shortcutEditAction==action,!model.shortcutEditMessage.isEmpty{Text(model.shortcutEditMessage).font(.caption).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)}
+            if recording{
+                VStack(alignment:.leading,spacing:5){
+                    HStack{Label(L("Press a modified key…","Нажми сочетание клавиш…"),systemImage:"keyboard").font(.caption);Spacer();Button(L("Cancel","Отмена")){model.cancelShortcutRecording()}}
+                    ShortcutCaptureView(active:{model.recordingShortcut==action},record:{model.recordShortcut($0)},cancel:{if model.recordingShortcut==action{model.cancelShortcutRecording()}})
+                        .frame(height:24).accessibilityLabel(L("Record shortcut for ","Записать сочетание для ")+action.title)
+                }.padding(8).background(.quaternary,in:RoundedRectangle(cornerRadius:6))
+            }else{
+                HStack{
+                    Button(L("Record…","Записать…")){model.beginShortcutRecording(action)}.accessibilityLabel(L("Record shortcut for ","Записать сочетание для ")+action.title).accessibilityIdentifier("preferences.shortcut.record."+action.rawValue)
+                    Button(L("Clear","Убрать")){model.clearShortcut(action)}.disabled(chord==nil)
+                    Button(L("Default","По умолчанию")){model.restoreShortcutDefault(action)}.disabled(model.shortcutProfile.binding(action)==action.defaults)
+                }.disabled(model.recordingShortcut != nil).controlSize(.small)
+            }
         }
     }
     private func shortcut(_ label:String,_ keys:String)->some View{
@@ -453,7 +597,8 @@ struct PreferencesSurface:View {
         PreferenceCard(L("Launch and behavior","Запуск и поведение")){
             Button{model.navigate?(.launcher)}label:{Label(L("Open application launcher","Открыть меню приложений"),systemImage:"square.grid.3x3")}
                 .accessibilityIdentifier("preferences.launcher.open")
-            shortcut(L("Global launcher shortcut","Глобальное сочетание меню"),"⌃⌥Space")
+            shortcut(L("Global launcher shortcut","Глобальное сочетание меню"),model.shortcutLabel(.launcher) ?? L("Not assigned","Не назначено"))
+            Button(L("Edit shortcuts","Изменить сочетания")){model.preferenceSection = .snapping}
             if !model.keysEnabled || !model.launcherShortcutReady{
                 Text(L("The launcher is always available from the AtlasPane menu bar icon, even when global shortcuts are disabled or conflict.","Меню приложений всегда доступно через значок AtlasPane в строке меню, даже если сочетания выключены или заняты."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
@@ -465,7 +610,7 @@ struct PreferencesSurface:View {
                 if !model.keysEnabled {
                     Label(L("Global shortcuts are disabled.","Глобальные сочетания выключены."),systemImage:"exclamationmark.circle").foregroundStyle(.orange).font(.caption)
                 }else if model.launcherF4Ready{
-                    Label(L("Standard F4 is registered. On Apple keyboards with system functions, hold Fn (Globe) and press F4.","Обычная F4 зарегистрирована. На клавиатуре Apple с системными функциями удерживайте Fn (глобус) и нажмите F4."),systemImage:"checkmark.circle.fill")
+                    Label(model.launcherF4UsesTap ? L("Standard F4 interception active (Fn+F4 on media keyboards).","Перехват обычной F4 активен (Fn+F4 в режиме медиаклавиш).") : L("Standard F4 registered by macOS shortcut fallback (Fn+F4 on media keyboards).","Обычная F4 зарегистрирована резервным системным способом (Fn+F4 в режиме медиаклавиш)."),systemImage:"checkmark.circle.fill")
                         .foregroundStyle(.green).font(.caption).fixedSize(horizontal:false,vertical:true)
                 }else{
                     Label(L("Standard F4 is unavailable. Use the launcher button above or the menu bar icon.","Обычная F4 недоступна. Используйте кнопку выше или значок в строке меню."),systemImage:"exclamationmark.circle")

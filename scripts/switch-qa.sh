@@ -16,7 +16,7 @@ for name in SwitchDriver FocusTarget; do
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.zel0th.AtlasPane.QA$name" "$app/Contents/Info.plist"
   /usr/bin/codesign --force --sign - --timestamp=none "$app"
 done
-mkdir -p dist/switch-report/command
+mkdir -p dist/switch-report/command dist/switch-report/search
 ATLAS_QA_FIXTURE=1 ATLAS_SWITCH_QA=1 ATLAS_SWITCH_TARGET="$scratch/AtlasPaneFocusTarget.app/Contents/MacOS/AtlasPane" \
   "$scratch/AtlasPaneSwitchDriver.app/Contents/MacOS/AtlasPane" --qa-dir "$PWD/dist/switch-report"
 test -s dist/switch-report/report.json
@@ -25,6 +25,10 @@ ATLAS_QA_FIXTURE=1 ATLAS_SWITCH_QA=1 ATLAS_SWITCH_COMMAND=1 ATLAS_SWITCH_TARGET=
   "$scratch/AtlasPaneSwitchDriver.app/Contents/MacOS/AtlasPane" --qa-dir "$PWD/dist/switch-report/command"
 test -s dist/switch-report/command/report.json
 cat dist/switch-report/command/report.json
+ATLAS_QA_FIXTURE=1 ATLAS_SWITCH_QA=1 ATLAS_SWITCH_SEARCH=1 ATLAS_SWITCH_TARGET="$scratch/AtlasPaneFocusTarget.app/Contents/MacOS/AtlasPane" \
+  "$scratch/AtlasPaneSwitchDriver.app/Contents/MacOS/AtlasPane" --qa-dir "$PWD/dist/switch-report/search"
+test -s dist/switch-report/search/report.json
+cat dist/switch-report/search/report.json
 
 # Acceptance: a failed/missing report must fail CI. A genuinely denied
 # Screen Recording preflight is separate from failure with granted access.
@@ -33,6 +37,13 @@ import json,math,pathlib
 root=pathlib.Path("dist/switch-report")
 option=json.loads((root/"report.json").read_text())
 command=json.loads((root/"command/report.json").read_text())
+search=json.loads((root/"search/report.json").read_text())
+assert search.get("mode")=="search" and search.get("outcome")=="pass_spatial_search_release_enter_exact_B",search
+assert search.get("launchServicesTarget") is True and search.get("targetLaunchDateVerified") is True,search
+assert search.get("exactBFrontAfterEnter") is True and search.get("releaseCommits")==0,search
+assert search.get("searchGridRows")==7 and 2<=search.get("searchGridColumns",0)<7,search
+assert len(search.get("spatialTrace",[]))==4,search
+assert all(search.get(k) is True for k in ("spatialArrowDelivery","heldSearchTypedAndSelectedB","searchReleaseNoCommit","escapeClearedQueryKeptPanel","escapeLeftSearchKeptPanel","plainSearchTypedAgain","committedB")),search
 for mode,report in (("option",option),("command",command)):
     assert report.get("mode")==mode, report
     assert report.get("launchServicesTarget") is True and report.get("targetLaunchDateVerified") is True, report
